@@ -27,6 +27,7 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 
 | Skill | Does | Needs |
 |---|---|---|
+| [`release-train-check`](skills/release-train-check) | read-only audit of the last cycle of a staged release train (cut, RC, promote, tag, back-merge, ramp): facts collector plus a checklist that tells a failure from a hold from noise | bash, gh, jq |
 | [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks, `STOP <pr>: <reason>` otherwise; tested against a fake `gh` | bash, gh, jq |
 
 [`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule.
