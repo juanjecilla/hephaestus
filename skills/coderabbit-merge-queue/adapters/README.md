@@ -1,0 +1,61 @@
+# Harness adapters
+
+The queue's logic lives in [RUNBOOK.md](../RUNBOOK.md) (markdown, any agent) and the scripts
+(bash, gh, jq). An **adapter** is the thin part that starts one agent run for one event on one
+harness. Only the Claude Code adapter ([claude/](claude/)) exists today.
+
+## The contract
+
+An adapter is an executable `adapters/<harness>/run.sh` that the queue calls as
+
+```
+run.sh <profile> <message>
+```
+
+where `<profile>` is a file in `~/.config/mq/profiles/` and `<message>` is the queue's notify
+line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), or `answer` /
+`manual` when `mq` or a person starts it. The adapter must:
+
+1. **Load the profile and the state** (`bin/mqlib.sh`'s `load_profile`). State lives in
+   `~/.local/state/mq/<profile>/`; never write anywhere else.
+2. **Take the profile lock** (`take_lock` in `bin/mqlib.sh`, a `mkdir` lock) before it starts
+   anything, and release it on exit. Two events must never run at once. A run that calls `mq`
+   has `MQ_LOCK_OWNER` set so `mq` does not wait on its own lock. If the lock stays held past
+   `LOCK_WAIT`, exit 75 and log the skip; do not run.
+3. **Run `RUNBOOK.md` headless**, as the agent's instructions, with the event, the profile, the
+   state path, the run copy and a worktree in the prompt. It must be a single non-interactive
+   invocation that exits when the run is done.
+4. **Not bypass permissions.** Use the harness's own allowlist and a mode in which anything not
+   allowed is denied rather than asked. No "skip all permissions" flag, ever. Allow the build
+   commands the profile names (`BUILD_ALLOW`), `gh`, `git`, `jq`, `mq` and the read tools, and
+   nothing else. Give it no MCP servers and no ambient configuration.
+5. **Choose the model from strikes** the way the Claude adapter does: a cheap model for the first
+   stops on a PR, the strong one from the second, and BLOCKED from the third; a `needs-advice`
+   on the cheap model runs once more on the strong one. The rule is in RUNBOOK.md ("Model and
+   strikes"); an adapter for another harness keeps it, with that harness's model names.
+6. **Bound the run in wall-clock time** (`MQ_RUN_TIMEOUT`). A timed-out run is BLOCKED, not retried.
+7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.
+8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, or runs out of
+   escalation, and tell them (a notification). Leave the queue stopped.
+9. **Return quickly to the queue** if it was started from a notify hook: launch the run detached,
+   so the queue's own exit is not held up. The queue never waits for an agent.
+
+The adapter must not restart the queue itself except through `mq start`, and must not change
+the queue scripts, which are frozen per start in `~/.cache/merge-queue-run/`.
+
+## Checklist for a new adapter
+
+- [ ] `run.sh` loads the profile and takes the lock (use `bin/mqlib.sh`)
+- [ ] the prompt is RUNBOOK.md plus the run's variables, and nothing about the harness
+- [ ] the harness's allowlist, with no bypass mode
+- [ ] model from strikes, with the escalation rules
+- [ ] wall-clock timeout, one `runs.log` line, BLOCKED on failure
+- [ ] tests in `extras/test/queue-test.sh` with a fake of the harness's CLI, like `fake-claude`:
+      the right profile, event and model; the lock; a timeout; a run log line
+
+## Claude Code
+
+[claude/run.sh](claude/run.sh) runs `claude -p` with `--settings` pointing at a per-state copy
+of [claude/settings.json](claude/settings.json) with the profile's `BUILD_ALLOW` added,
+`--strict-mcp-config`, `--permission-mode dontAsk` and `--no-session-persistence`, from the
+worktree. Its tests use `extras/test/fake-claude`.

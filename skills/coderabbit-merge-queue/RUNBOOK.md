@@ -53,7 +53,7 @@ Read the STOP line's reason and match the row. `N` is the PR.
 
 The queue finished. Do two things and nothing else:
 
-1. **Bot PRs** (only when the profile's `BOT_PRS` is `merge-when-green`; `ignore` skips this). CodeRabbit skips bot-authored PRs, so the queue never merges them. For each open bot PR (Dependabot, Renovate), one at a time: if its required checks are green (`gh pr checks <n> --required`), approve and squash-merge it (`gh pr review <n> --approve`, then `gh pr merge <n> --squash`); after each merge re-read the others, since they can now conflict. If a required check is red, run the profile's regeneration recipe for it (the `REGEN_*` lines in the profile) on the bot's branch, push, and wait for green; if it stays red, BLOCKED with the failing check. A bot PR is never queued.
+1. **Bot PRs** (only when the profile's `BOT_PRS` is `merge-when-green`; `ignore` skips this). CodeRabbit skips bot-authored PRs, so the queue never merges them. For each open bot PR (Dependabot, Renovate), one at a time: if its required checks are green (`gh pr checks <n> --required`), approve and squash-merge it (`gh pr review <n> --approve`, then `gh pr merge <n> --squash`); after each merge re-read the others, since they can now conflict. If a required check is red, run the profile's regeneration recipe whose name matches the failing check (`REGEN_YARN_LOCK` for a lockfile check, `REGEN_LICENSES` for a license check; empty means none) on the bot's branch, push, and wait for green; if it stays red, or no recipe matches, BLOCKED with the failing check. A bot PR is never queued.
 2. **Suggest drafts.** List the open PRs that are not drafts and not in the queue, and suggest them, in merge order, in `state.md`. **Do not start the queue for them and do not mark anything ready.** The person chooses the order with `mq start` or `mq add`.
 
 Do not restart the queue. Exit.
@@ -73,6 +73,7 @@ These apply to every fix above.
 - Fix every valid finding in **one** push. Run the touched modules' tests first (the profile's `BUILD_CMD`).
 - Reply to every root inline comment only **after** the push has landed. A reply that names a commit not on GitHub misleads the reviewer.
 - File an issue for anything valid but out of scope (`gh issue create`).
+- If the profile sets `MIGRATION_DIR` and the PR adds a numbered migration whose number a merged or queued PR already takes on the base branch, renumber it to the next free number in the PR before any push, and say so in the reply. Do not renumber a migration that is already on the base branch.
 
 **Ask, don't guess.** Return `needs-advice` **without pushing** when:
 - you would dispute a CodeRabbit finding;
