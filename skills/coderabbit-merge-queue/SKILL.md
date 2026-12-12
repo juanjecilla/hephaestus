@@ -40,7 +40,7 @@ QUEUE_TRACKED=1 BASE_BRANCH=develop "$Q/extras/fullqueue.sh" 620 624 base:648 59
 ```
 
 To run it with notifications and an agent on every stop, use `mq start <profile>
-<steps>` instead (see the Layout section of the repo README). On a `STOP` line,
+<steps>` instead (see "Merge queue: usage" in the repo README). On a `STOP` line,
 follow [RUNBOOK.md](RUNBOOK.md) from the top.
 
 ## Tests
