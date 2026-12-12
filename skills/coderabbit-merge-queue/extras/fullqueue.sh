@@ -6,7 +6,7 @@
 # Stops at the first failure and prints `REMAINING: …`, so a restart is that one line.
 D="$(cd "$(dirname "$0")" && pwd)"
 # Only a tracked background task wakes the session when the queue stops. A `nohup … &` start
-# returns at once and its STOP fires nothing (a Muviss queue sat stopped for hours that way).
+# returns at once and its STOP fires nothing (a queue sat stopped for hours that way).
 # The documented start line sets QUEUE_TRACKED=1; QUEUE_DETACHED_OK=1 is the deliberate opt-out.
 if [ "${QUEUE_TRACKED:-}" != 1 ] && [ "${QUEUE_DETACHED_OK:-}" != 1 ]; then
   echo "refusing to start: run this as a background command (run_in_background: true) with QUEUE_TRACKED=1," >&2
