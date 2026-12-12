@@ -20,8 +20,8 @@ The prompt that started you names these. The adapter exports the same as environ
 
 ## Steps
 
-1. **Read the profile and the state.** `$STATE/state.md` (the last 200 lines are enough, but read the last BLOCKED or answer entry in full), `$STATE/last-exit` (or `"$RUN/extras/status.sh" "$STATE/last-exit"`), and the tail of `$STATE/queue.log`.
-2. **Confirm the event.** `status.sh` should say `STOPPED` for `stop`, `DONE` for `done`, `DIED` for `died`. If it says something else, the event is stale: write a one-line note to `state.md`, do not restart anything, and exit.
+1. **Read the profile and the state.** `$STATE/state.md` (the last 200 lines are enough, but read the last BLOCKED or answer entry in full), and the tail of `$STATE/queue.log`. `mq status $PROFILE` prints the queue's verdict from `$STATE/last-exit`.
+2. **Confirm the event.** `mq status` should say `STOPPED` for `stop`, `DONE` for `done`, `DIED` for `died`. If it says something else, the event is stale: write a one-line note to `state.md`, do not restart anything, and exit.
 3. **Find the matching row** in the STOP table below and follow it. The stop line's reason is the key; `done` and `died` have their own rows.
 4. **Act** within the fixer rules below.
 5. **Write the report** (the fixed shape at the end) to `state.md`, under a `## <UTC time> <EVENT> <PR>` heading.

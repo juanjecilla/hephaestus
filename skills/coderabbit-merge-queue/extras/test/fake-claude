@@ -1,0 +1,28 @@
+#!/bin/bash
+# A stand-in for `claude -p` (the Claude adapter's only harness). It records its arguments and
+# the prompt in $FAKE_DIR, then reports what FAKE_CLAUDE_OUTCOME says, as the run would:
+#   ok (default)  a clean report, no needs-advice, no needs-user
+#   needs-advice  a report whose needs-advice is a question
+#   needs-user    a report whose needs-user is a question
+#   sleep         runs past any timeout (the adapter kills it)
+#   fail          exits 3
+# FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
+set -u
+n=$(( $(cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_DIR/claude-count"
+printf '%s\n' "$@" >"$FAKE_DIR/claude-args-$n"
+prompt=""; prev=""
+for a in "$@"; do [ "$prev" = -p ] && prompt="$a"; prev="$a"; done
+printf '%s\n' "$prompt" >"$FAKE_DIR/claude-prompt-$n"
+echo "start" >>"$FAKE_DIR/overlap.log"
+echo "PROFILE=${MQ_PROFILE:-} STATE=${MQ_STATE:-} PATH_HAS_MQ=$(command -v mq >/dev/null && echo yes || echo no)" >"$FAKE_DIR/claude-env-$n"
+case "${FAKE_CLAUDE_OUTCOME:-ok}" in
+  sleep) sleep 30 ;;
+  fail) exit 3 ;;
+esac
+[ -n "${FAKE_CLAUDE_SLEEP:-}" ] && sleep "$FAKE_CLAUDE_SLEEP"
+case "${FAKE_CLAUDE_OUTCOME:-ok}" in
+  needs-advice) printf '\npr: 20\npushed: none\nreplies: 0\nissues: none\nready-to-restart: no\nneeds-advice: is the rename safe?\nneeds-user: none\n' >>"$MQ_STATE/state.md" ;;
+  needs-user) printf '\npr: 21\npushed: none\nreplies: 0\nissues: none\nready-to-restart: no\nneeds-advice: none\nneeds-user: which branch should win?\n' >>"$MQ_STATE/state.md" ;;
+  *) printf '\npr: 12\npushed: none\nreplies: 0\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none\n' >>"$MQ_STATE/state.md" ;;
+esac
+echo "end" >>"$FAKE_DIR/overlap.log"
