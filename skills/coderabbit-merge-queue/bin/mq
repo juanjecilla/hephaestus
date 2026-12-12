@@ -1,0 +1,143 @@
+#!/bin/bash
+# mq: run a merge queue as event-driven agent runs (see RUNBOOK.md, docs/adr/0001).
+#   mq start  <profile> <step>...   start the queue from a frozen copy; refuses while one runs
+#   mq add    <profile> <step>...   stop the queue and start it again with the pending steps + these
+#   mq status <profile>             the queue's verdict (status.sh) and the end of state.md
+#   mq answer <profile> <text>      append an answer to a BLOCKED question and launch a run
+# Steps are the ones fullqueue.sh takes: N, base:N, close:N:M.
+# Profile: ~/.config/mq/profiles/<profile>.env (see profiles/example.env in the skill).
+# State:   ~/.local/state/mq/<profile>/   (state.md, last-exit, queue.steps, queue.log, runs.log)
+# Runs:    a new frozen copy of this skill per start under ~/.cache/merge-queue-run/
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+
+die() { echo "mq: $*" >&2; exit 1; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+record_field() { sed -n "s/^$1=//p" "$STATE/last-exit" 2>/dev/null | head -1; }
+
+# Kill a process and its children (nextpr.sh sleeps in a child of fullqueue.sh).
+kill_tree() {
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+  kill "$1" 2>/dev/null
+}
+
+# The steps of queue.steps not yet done, judged from queue.log: a PR is done once `merged N`
+# (or `closed N`) is logged, a base:N once `retargeted N` or `already on <base>: N` is.
+pending_steps() {
+  local s n
+  while read -r s; do
+    case "$s" in
+      base:*) n=${s#base:}
+        grep -qE "^(retargeted $n\$|already on [^:]*: $n( |\$))" "$STATE/queue.log" 2>/dev/null && continue ;;
+      close:*) n=${s#close:}; n=${n%%:*}
+        grep -qE "^closed $n\$" "$STATE/queue.log" 2>/dev/null && continue ;;
+      *) n=$s
+        grep -qE "^merged $n\$" "$STATE/queue.log" 2>/dev/null && continue ;;
+    esac
+    printf '%s\n' "$s"
+  done <"$STATE/queue.steps" 2>/dev/null
+}
+
+queue_is_running() {
+  case "$("$SKILL/extras/status.sh" "$STATE/last-exit" 2>/dev/null | head -1)" in
+    RUNNING*) return 0 ;; *) return 1 ;;
+  esac
+}
+
+# launch STEPS…: a frozen copy, the state, the queue, and the watchdog. Caller holds the lock.
+launch() {
+  local run ts notify qpid
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$CACHE" || die "cannot create $CACHE"
+  run="$CACHE/$PROFILE-$ts-$$"
+  mkdir "$run" || die "run copy $run already exists"
+  cp -R "$SKILL/." "$run/" && rm -rf "$run/.git"
+  printf '%s\n' "$@" >"$STATE/queue.steps"
+  # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
+  # detached, so the queue's own exit is not held up by a long run.
+  notify="nohup $(printf %q "$run/adapters/claude/run.sh") $(printf %q "$PROFILE") \"\$1\" </dev/null >>$(printf %q "$STATE/runs.out") 2>&1 &"
+  printf '%s' "$notify" >"$STATE/notify.cmd"
+  printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md"
+  env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
+    STAMP="$STATE/last-request" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" \
+    nohup "$run/extras/fullqueue.sh" "$@" >>"$STATE/queue.log" 2>&1 </dev/null &
+  qpid=$!
+  nohup "$SKILL/bin/mq" _watch "$PROFILE" "$qpid" >/dev/null 2>&1 </dev/null &
+  echo "started $PROFILE: queue pid $qpid, run copy $run"
+  echo "steps: $*"
+}
+
+cmd_start() {
+  [ $# -ge 2 ] || usage
+  load_profile "$1" || exit $?; shift
+  take_lock || die "the $PROFILE lock is held by another run; try again"
+  trap release_lock EXIT
+  queue_is_running && die "the $PROFILE queue is already running; use mq add"
+  launch "$@"
+}
+
+cmd_add() {
+  [ $# -ge 2 ] || usage
+  load_profile "$1" || exit $?; shift
+  take_lock || die "the $PROFILE lock is held by another run; try again"
+  trap release_lock EXIT
+  local pending=() line
+  while IFS= read -r line; do pending+=("$line"); done < <(pending_steps)
+  if queue_is_running; then
+    local pid; pid="$(record_field pid)"
+    printf 'status=stopped\nat=%s\nstop=stopped by mq add\nremaining=%s\n' "$(stamp)" "${pending[*]:-}" >"$STATE/last-exit"
+    [ -n "$pid" ] && kill_tree "$pid"
+    sleep 1
+    echo "stopped the running queue (pid ${pid:-?})"
+  fi
+  launch "${pending[@]}" "$@"
+}
+
+cmd_status() {
+  [ $# -eq 1 ] || usage
+  load_profile "$1" || exit $?
+  "$SKILL/extras/status.sh" "$STATE/last-exit" || true
+  [ -r "$STATE/queue.steps" ] && echo "steps: $(tr '\n' ' ' <"$STATE/queue.steps")"
+  if [ -r "$STATE/state.md" ]; then echo "--- state.md (last 20 lines)"; tail -20 "$STATE/state.md"; fi
+  exit 0
+}
+
+cmd_answer() {
+  [ $# -ge 2 ] || usage
+  load_profile "$1" || exit $?; shift
+  take_lock || die "the $PROFILE lock is held by another run; try again"
+  printf '\n## %s answer\n\n%s\n' "$(stamp)" "$*" >>"$STATE/state.md"
+  release_lock
+  nohup "$SKILL/adapters/claude/run.sh" "$PROFILE" answer </dev/null >>"$STATE/runs.out" 2>&1 &
+  echo "answer recorded; run launched for $PROFILE"
+}
+
+# _watch PROFILE PID: one per queue. Speaks only when the queue died without its own record.
+cmd_watch() {
+  load_profile "$1" || exit $?
+  local pid="$2" rec_pid rec_status
+  while sleep "${MQ_WATCH_INTERVAL:-60}"; do
+    rec_pid="$(record_field pid)"; rec_status="$(record_field status)"
+    [ "$rec_pid" = "$pid" ] || exit 0           # superseded by a later queue
+    [ "$rec_status" = running ] || exit 0       # the queue wrote its own exit: already notified
+    if ! kill -0 "$pid" 2>/dev/null; then
+      local msg="DIED: the $PROFILE queue (pid $pid) stopped without a record; see $STATE/queue.log"
+      printf '\n## %s died: pid %s\n' "$(stamp)" "$pid" >>"$STATE/state.md"
+      bash -c "$(cat "$STATE/notify.cmd")" _ "$msg" >/dev/null 2>&1 || true
+      exit 0
+    fi
+  done
+}
+
+case "${1:-}" in
+  start)  shift; cmd_start "$@" ;;
+  add)    shift; cmd_add "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  answer) shift; cmd_answer "$@" ;;
+  _watch) shift; cmd_watch "$@" ;;
+  *) usage ;;
+esac

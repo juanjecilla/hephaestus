@@ -1,0 +1,129 @@
+# Merge-queue runbook
+
+You are one **run** of a merge queue. Something happened (an **event**): the queue stopped on a PR, or it finished, or it died. You act on that event, record what you did, restart the queue if that is the right move, and exit. You hold no state between runs; everything you need is on disk. Nothing is waiting on you in a live session, so do not wait for anyone. If you need a person, use **BLOCKED** (below).
+
+The queue waits one CodeRabbit review window per PR, because the free plan gives about one review an hour and every push to a ready PR spends one. Keep that in mind on every push.
+
+## Inputs
+
+The prompt that started you names these. The adapter exports the same as environment variables.
+
+| Name | Meaning |
+|---|---|
+| `EVENT` | `stop` (queue stopped on a PR), `done` (queue finished), `died` (queue process is gone), `answer` (a person answered a BLOCKED question), or `manual` |
+| `MESSAGE` | the notify line, e.g. `STOP 1234: CI failing (left: 1234 1240)` |
+| `PROFILE` | the repo profile name; its settings are the `MQ_*`, `REPO`, `BASE_BRANCH`… variables in the environment |
+| `STATE` | the profile's state directory: `state.md`, `last-exit`, `queue.log`, `runs.log` |
+| `RUN` | the frozen copy of this skill the queue runs from (`extras/`, `queue.sh`, `RUNBOOK.md`) |
+| `WORKTREE` | a git worktree of the repo, for every checkout and push you make |
+| `MODEL` | the model you were started on; the adapter chose it from strikes |
+
+## Steps
+
+1. **Read the profile and the state.** `$STATE/state.md` (the last 200 lines are enough, but read the last BLOCKED or answer entry in full), and the tail of `$STATE/queue.log`. `mq status $PROFILE` prints the queue's verdict from `$STATE/last-exit`.
+2. **Confirm the event.** `mq status` should say `STOPPED` for `stop`, `DONE` for `done`, `DIED` for `died`. If it says something else, the event is stale: write a one-line note to `state.md`, do not restart anything, and exit.
+3. **Find the matching row** in the STOP table below and follow it. The stop line's reason is the key; `done` and `died` have their own rows.
+4. **Act** within the fixer rules below.
+5. **Write the report** (the fixed shape at the end) to `state.md`, under a `## <UTC time> <EVENT> <PR>` heading.
+6. **Restart or block.** If the row says restart, run `mq start $PROFILE <steps>` with the steps still to do (the `left:` part of the stop line, starting from the PR you fixed). If the row says BLOCKED, write it (below) and do not restart. Then exit.
+
+## STOP table
+
+Read the STOP line's reason and match the row. `N` is the PR.
+
+| Reason | Do |
+|---|---|
+| `review state=CHANGES_REQUESTED inline=N` | Read the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
+| `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠). Fix them; there is nothing to reply to inline. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
+| `merge conflict with base` | Merge the base into the branch, resolve (usually both sides, plus the base's new helpers), run the touched modules' tests, push. Restart from N. |
+| `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
+| `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
+| `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
+| `CI failing` | Read `gh run view <id> --log-failed` and grep for `e: `, `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
+| `rate limited` / `no review in N min` | Nothing to fix. Restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
+| `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
+| `merge refused` | Check branch protection and the required checks (`gh pr checks N --required`). Never `--admin`. If the cause is a conflict, handle it as above. Otherwise BLOCKED. |
+| `required checks still pending after Ns` | Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
+| `nextpr.sh missing in <dir>` | The scripts were deleted under the queue. Use `$RUN` as the queue directory, and restart from the first step that was left. |
+| `done` (`Merge queue: all done`) | See **Done** below. |
+| `died` | See **Died** below. |
+| anything else | BLOCKED, with the stop line quoted. |
+
+### Done
+
+The queue finished. Do two things and nothing else:
+
+1. **Bot PRs** (only when the profile's `BOT_PRS` is `merge-when-green`; `ignore` skips this). CodeRabbit skips bot-authored PRs, so the queue never merges them. For each open bot PR (Dependabot, Renovate), one at a time: if its required checks are green (`gh pr checks <n> --required`), approve and squash-merge it (`gh pr review <n> --approve`, then `gh pr merge <n> --squash`); after each merge re-read the others, since they can now conflict. If a required check is red, run the profile's regeneration recipe whose name matches the failing check (`REGEN_YARN_LOCK` for a lockfile check, `REGEN_LICENSES` for a license check; empty means none) on the bot's branch, push, and wait for green; if it stays red, or no recipe matches, BLOCKED with the failing check. A bot PR is never queued.
+2. **Suggest drafts.** List the open PRs that are not drafts and not in the queue, and suggest them, in merge order, in `state.md`. **Do not start the queue for them and do not mark anything ready.** The person chooses the order with `mq start` or `mq add`.
+
+Do not restart the queue. Exit.
+
+### Died
+
+The queue process is gone without recording an exit (killed, or crashed). Read `queue.log`: find the last `merged N`, `retargeted N` or `closed N` line, and the steps after it in the list recorded in `$STATE/queue.steps`. If the last completed step is clear, restart from the next step with `mq start $PROFILE <steps>`, after checking with `gh pr view` that the next PR is not already merged. If it is not clear, BLOCKED.
+
+## Fixer rules
+
+These apply to every fix above.
+
+**Do**
+- Copy in the repo-local config the build needs that the worktree does not have: the profile's `COPY_FILES` are copied from `REPO_DIR` by the adapter; check they are present.
+- Check the PR is a **draft** (`gh pr view N --json isDraft`). If not, `gh pr ready N --undo` **before** any push. A push to a ready PR spends a review.
+- Check out the PR branch in `WORKTREE`. Verify each finding against the code before acting.
+- Fix every valid finding in **one** push. Run the touched modules' tests first (the profile's `BUILD_CMD`).
+- Reply to every root inline comment only **after** the push has landed. A reply that names a commit not on GitHub misleads the reviewer.
+- File an issue for anything valid but out of scope (`gh issue create`).
+- If the profile sets `MIGRATION_DIR` and the PR adds a numbered migration whose number a merged or queued PR already takes on the base branch, renumber it to the next free number in the PR before any push, and say so in the reply. Do not renumber a migration that is already on the base branch.
+
+**Ask, don't guess.** Return `needs-advice` **without pushing** when:
+- you would dispute a CodeRabbit finding;
+- the fix changes a design or a public API, or touches more than about three files beyond the ones the review named;
+- a CI failure is still not understood after one read of the failing log;
+- a merge conflict is outside docs, a changelog or the version catalog;
+- anything touches security, migrations or user data.
+
+Use `needs-user` only for something no run can decide for the person (a product choice, a credential, a decision to ship).
+
+**Never**
+- Start, stop or restart a queue by any means except `mq start` (and only to restart from a PR you fixed, or the steps in the Done/Died rows);
+- merge a PR other than the one in the event (except the bot PRs in Done);
+- merge without a CodeRabbit approval and green required checks, or use `--admin`;
+- mark a PR ready (other than `gh pr ready N --undo`), or touch a PR outside the event;
+- request a review (`@coderabbitai` in a comment) other than `@coderabbitai resolve` when a row says so;
+- print, paste or commit secrets, tokens or local config.
+
+## Model and strikes
+
+The adapter chose your model before it started you. A **strike** is an earlier stop run on the same PR (counted from `runs.log`). Haiku handles strikes 0 and 1; Opus handles strikes 2 and more, or a PR whose last run returned `needs-advice`. A run that returns `needs-advice` on Haiku is run again on Opus by the adapter, so you do not restart the queue for that. If Opus returns `needs-advice`, or the PR has three strikes, the adapter writes BLOCKED for you.
+
+## Report
+
+Append this to `state.md`, exactly this shape, and nothing else in the final message:
+
+```
+pr: N
+pushed: <sha|none>
+replies: <count>
+issues: <#N, #M|none>
+ready-to-restart: yes|no
+needs-advice: <question + minimal excerpt|none>
+needs-user: <question|none>
+```
+
+## BLOCKED
+
+When the event cannot be settled without a person, write one line to `state.md`, starting with `BLOCKED:`, that gives the question and the options, in this order:
+
+```
+BLOCKED: <question>. Options: (a) …; (b) …. Context: <PR, stop line, what you checked>.
+```
+
+Do not restart the queue. Do not leave a PR ready that the queue would not have marked ready. Exit. The adapter notifies the person. They answer with `mq answer $PROFILE "<answer>"`, which relaunches a run with `EVENT=answer`; on `answer`, read the BLOCKED entry and the answer, carry out the answer, then do the restart the original event called for.
+
+## Before a restart
+
+- Draft every queued PR that is not up next (`gh pr ready N --undo`), and check `gh pr list --json number,isDraft` afterwards. New PRs keep arriving as ready.
+- Order: dependencies first (stacked or conflicting PRs after what they build on), then cheapest to review.
+- A PR stacked on a branch that merged: retarget it (`gh pr edit M --base $BASE_BRANCH`), checking `baseRefName` first, since GitHub often retargets it a few seconds after the merge.
+- A stacked PR whose base was **squash**-merged still carries the base's commits. Rebuild it: `git checkout --detach origin/$BASE_BRANCH`, cherry-pick only its own commits, `git push --force-with-lease=<branch>:<old sha>`, and say so in a PR comment.
+- Hold PRs that must not ship yet out of the list entirely (a migration a merge would auto-deploy).
