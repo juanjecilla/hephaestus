@@ -1,8 +1,9 @@
 # hephaestus
 
-Skills and tools to build with AI agents. Two modules so far:
+Skills and tools to build with AI agents. Three modules so far:
 
 - **Android accessibility**: audit an app, fix what you find, test it so it stays fixed, and hear what a screen reader hears.
+- **UI design**: audit Web, Android, and iOS interfaces against a source-backed UI catalog, fix safe issues, and propose risky removals.
 - **Agent workflow**: merge a backlog of agent-written PRs behind a rate-limited AI reviewer, one at a time, and stop the moment something needs judgement.
 
 > Hephaestus, the Greek god of the forge, was lame, and built his own assistive technology: golden maidens who helped him walk (Iliad 18). Build what you need.
@@ -23,6 +24,14 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 | [`talkback-speak`](skills/talkback-speak) | approximates what TalkBack says, as text | python3 |
 | [`contrast-check`](skills/contrast-check) | WCAG contrast of a pair, of Material colour schemes, of hard-coded colours | python3 |
 
+### UI design
+
+| Skill | Does | Needs |
+|---|---|---|
+| [`ui-design`](skills/ui-design) | audits Web, Android, and iOS UI against a source-backed catalog of 68 rules; fixes safe issues and proposes risky removals; supports `--report-only`, `--platform web\|android\|ios`, `--scope <path\|screen>`, and `--deep` | python3; optional browser for runtime web measurements (Chrome/Playwright/DevTools) |
+
+The canonical knowledge lives inside the skill: [catalog](skills/ui-design/references/catalog.md), [rules](skills/ui-design/references/rules.md), [source register and maps](skills/ui-design/references/sources.md), [profile notes](skills/ui-design/references/profile-tips.md), and platform layers for [Web](skills/ui-design/references/web.md), [Android](skills/ui-design/references/android.md), and [iOS](skills/ui-design/references/ios.md). The static scanners (`scan_web.py`, `scan_compose_ui.py`, `scan_swiftui.py`) are advisory by default and support `--json`, `--only`, and `--strict`. `audit_browser.js` returns advisory browser measurements; `validate_kb.py` checks catalog traceability.
+
 ### Agent workflow
 
 | Skill | Does | Needs |
@@ -40,11 +49,11 @@ Claude Code:
 /plugin marketplace add juanjecilla/hephaestus
 /plugin install hephaestus@hephaestus
 ```
-*Checked 2026-11-21: both lines install v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes.*
+*Checked 2026-11-21: both lines installed v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes. This tree declares v0.2.0 with the UI design module added.*
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
 
-Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh`.
+Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` (uses headless Chrome when available for `audit_browser.js`; skips that test if Chrome is missing). Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh`.
 
 ## Try it in two minutes
 
@@ -60,6 +69,8 @@ Then ask your agent: *"Use the a11y-audit skill on this app, then a11y-fix on th
 ## Honest limits
 
 The scripts are heuristics. They find missing labels, small targets, gesture-only controls and bad text sizes. They cannot judge whether a label is **good**, whether the reading order makes sense, or whether a person can finish a task. A clean run is not a pass: test with TalkBack and with people who use it.
+
+The `ui-design` checkers are heuristics too. Static scanners use text patterns; `audit_browser.js` reads computed styles and geometry, not intent. They find candidates, not verdicts, and cannot judge copy quality, hierarchy, or whether an exception is deliberate. The skill verifies findings in context and still requires agent review of states, accessibility, and platform fit.
 
 ## Roadmap
 

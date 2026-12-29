@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>UI audit negative fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #ffffff;
+      color: #111827;
+      font-family: Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+    }
+    main { padding: 24px; max-width: 720px; }
+    h1 { font-size: 28px; margin: 0 0 8px; }
+    p { margin: 0 0 12px; }
+    form { margin: 0; }
+    label { display: block; margin: 0 0 4px; }
+    input {
+      display: block;
+      width: 240px;
+      margin: 0;
+      padding: 6px 8px;
+      font: inherit;
+      border: 1px solid #9ca3af;
+      border-radius: 4px;
+    }
+    button { display: block; margin: 8px 0 0; font: inherit; }
+    .primary {
+      background: #1f6feb;
+      color: #ffffff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 12px;
+    }
+    .secondary {
+      background: transparent;
+      color: #1f6feb;
+      border: 0;
+      padding: 8px 0;
+    }
+    table { border-collapse: collapse; margin-top: 16px; }
+    th, td { padding: 4px 8px; white-space: nowrap; }
+    th { font-size: 14px; text-align: left; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Workspace</h1>
+    <p>Create a task and assign an owner.</p>
+    <form>
+      <label for="task">Task name</label>
+      <input id="task" name="task">
+      <button class="primary" type="submit">Create task</button>
+      <button class="secondary" type="button">Cancel</button>
+    </form>
+    <table>
+      <thead>
+        <tr><th>Name</th><th class="num">Amount</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Alpha</td><td class="num">1,200.50</td></tr>
+        <tr><td>Beta</td><td class="num">99.00</td></tr>
+      </tbody>
+    </table>
+  </main>
+</body>
+</html>

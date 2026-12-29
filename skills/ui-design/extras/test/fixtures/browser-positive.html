@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>UI audit positive fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #f7f2e7;
+      color: #1f2937;
+      font-family: Inter, sans-serif;
+      font-size: 16px;
+      line-height: 1.4;
+    }
+    main { padding: 20px; max-width: 760px; }
+    h1 { font-family: Georgia, serif; font-size: 32px; margin: 0; }
+    h2 { font-size: 24px; margin: 0; }
+    h3 { font-size: 20px; margin: 0; }
+    .fs14 { font-size: 14px; }
+    .fs13 { font-size: 13px; }
+    .fs11 { font-size: 11px; }
+    .eyebrow {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+    }
+    .align-offset { margin-left: 4px; }
+    .quiet {
+      background: transparent;
+      border: 0;
+      color: #1d4ed8;
+      font: inherit;
+      padding: 2px;
+    }
+    .primary {
+      background: #2563eb;
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font: inherit;
+    }
+    .accent {
+      border-left: 4px solid #e11d48;
+      padding: 8px;
+      border-radius: 12px;
+    }
+    .gradient {
+      background-image: linear-gradient(90deg, #fde68a, #fca5a5);
+      padding: 4px;
+    }
+    .glow {
+      box-shadow: 0 0 18px rgba(255, 0, 128, 0.5);
+      padding: 4px;
+    }
+    .grid-pattern {
+      background-image: repeating-linear-gradient(0deg, #e5e7eb 0 1px, transparent 1px 16px);
+      height: 30px;
+    }
+    .pulse {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #dc2626;
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse {
+      from { opacity: 1; }
+      to { opacity: 0.35; }
+    }
+    .fadein { animation: fadein 0.3s ease; }
+    @keyframes fadein {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    .outer-border { border: 1px solid #d1d5db; padding: 8px; }
+    .inner-border { border: 1px solid #9ca3af; padding: 8px; }
+    .radius-parent {
+      background: #fff;
+      border: 1px solid #d1d5db;
+      border-radius: 24px;
+      padding: 4px;
+    }
+    .radius-child {
+      background: #eee;
+      border-radius: 4px;
+      height: 24px;
+    }
+    .terracotta { background: #c65d3b; color: #fff; padding: 4px; }
+    table { border-collapse: collapse; margin-top: 8px; }
+    td, th { padding: 2px 4px; vertical-align: top; }
+    .wrap-table {
+      table-layout: fixed;
+      width: 60px;
+      font-size: 16px;
+      line-height: 18px;
+    }
+    .wrap-table td { padding: 0; white-space: normal; }
+    .numeric-table td, .numeric-table th { white-space: nowrap; }
+    .num-left { text-align: left; }
+    .squeezed {
+      width: 48px;
+      white-space: nowrap;
+      overflow: hidden;
+      margin: 0;
+    }
+    .weak-row {
+      width: 320px;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0;
+    }
+    .weak-row a { display: inline-block; width: 40px; height: 16px; flex: none; }
+    .scrollbox {
+      width: 120px;
+      height: 24px;
+      overflow: auto;
+      scrollbar-width: none;
+    }
+    ::-webkit-scrollbar { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Good morning, Alex</h1>
+    <span class="eyebrow">NEW FEATURE</span>
+    <h2>Seamless workflows that supercharge your team</h2>
+    <p>Trusted by 10,000+ happy customers.</p>
+    <p>Fast · Simple</p>
+    <span class="step">01</span>
+    <p>Oops! Something went wrong.</p>
+    <h3>Workspace overview</h3>
+    <span class="fs14">Fourteen pixel label</span>
+    <span class="fs13">Thirteen pixel label</span>
+    <span class="fs11">Eleven pixel label</span>
+
+    <form>
+      <label for="name">Task name</label>
+      <input id="name" class="align-offset" name="name">
+    </form>
+
+    <div>
+      <button class="quiet" type="button">Submit</button>
+      <button class="quiet" type="button">🚀 Launch</button>
+      <button class="quiet" type="button">Next →</button>
+    </div>
+    <div>
+      <button class="primary" type="button">Save invoice</button>
+      <button class="primary" type="button">Publish report</button>
+    </div>
+
+    <div class="accent">Accent panel</div>
+    <div class="gradient">Gradient panel</div>
+    <div class="glow">Glow panel</div>
+    <div class="grid-pattern"></div>
+    <div class="pulse" aria-label="Pulsing dot"></div>
+    <div class="terracotta">Brand swatch</div>
+    <svg class="lucide lucide-sparkles" width="16" height="16" viewBox="0 0 16 16" aria-label="Sparkles">
+      <title>Sparkles</title>
+    </svg>
+
+    <div class="outer-border">
+      <div class="inner-border">Nested border panel</div>
+    </div>
+    <div class="radius-parent">
+      <div class="radius-child">Nested radius</div>
+    </div>
+
+    <ul>
+      <li class="weak-row"><a href="#open">Open</a><span>case details</span></li>
+    </ul>
+
+    <div class="fadein">Fade one</div>
+    <div class="fadein">Fade two</div>
+    <div class="fadein">Fade three</div>
+
+    <table class="numeric-table">
+      <thead>
+        <tr><th>Name</th><th>Amount</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Alpha</td><td class="num-left">1,200.50</td></tr>
+        <tr><td>Beta</td><td class="num-left">99.00</td></tr>
+      </tbody>
+    </table>
+
+    <table class="wrap-table">
+      <tbody>
+        <tr><td>September 2026</td></tr>
+      </tbody>
+    </table>
+
+    <table>
+      <tbody>
+        <tr><td><input class="cell-input" aria-label="Amount" value="42" style="border: 1px solid #999; width: 60px;"></td></tr>
+      </tbody>
+    </table>
+
+    <img id="unsized" alt="Unsized preview" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23ccc'/%3E%3C/svg%3E">
+
+    <p class="squeezed">This text is much too long for its tiny fixed-width box</p>
+
+    <div class="scrollbox"><div style="height: 80px;">Scroll content</div></div>
+  </main>
+</body>
+</html>
