@@ -1,0 +1,36 @@
+# CodeRabbit configuration for hephaestus.
+# Owner steps that pair with this file (Sourcery, the main ruleset) are in docs/repo-setup.md.
+language: en-US
+early_access: false
+reviews:
+  profile: chill
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+      - "feat/.*"
+  path_filters:
+    - "!**/*.lock"
+    - "!**/package-lock.json"
+    - "!**/pnpm-lock.yaml"
+    - "!**/yarn.lock"
+    - "!**/Cargo.lock"
+    - "!**/gradle.lockfile"
+  path_instructions:
+    - path: "**/*.sh"
+      instructions: "POSIX/bash safety: quoting, set -euo pipefail where intended, NUL-delimited git path reads (-z), gh api list calls need --paginate, never treat a failed read as empty, re-read live state before acting; never print tokens."
+    - path: "**/bin/*"
+      instructions: "POSIX/bash safety: quoting, set -euo pipefail where intended, NUL-delimited git path reads (-z), gh api list calls need --paginate, never treat a failed read as empty, re-read live state before acting; never print tokens."
+    - path: "**/adapters/**"
+      instructions: "Headless agent adapters: no permission-bypass flags, explicit tool allow-list, no network tools, no secrets in env."
+    - path: "skills/**/SKILL.md"
+      instructions: "Skills are portable markdown: no repo- or machine-specific names, no infra references; claims must match the scripts."
+    - path: "**/test/**"
+      instructions: "Tests must fail if the behaviour they pin is removed."
+chat:
+  auto_reply: true
