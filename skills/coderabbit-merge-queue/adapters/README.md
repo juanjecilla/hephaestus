@@ -81,5 +81,28 @@ and RUNBOOK.md "Guards":
 
 [claude/fix.sh](claude/fix.sh) does this with [claude/fix-settings.json](claude/fix-settings.json),
 `--tools`, `--disallowedTools`, `--max-budget-usd`, `--max-turns` (when the CLI has it) and `env -i`.
-Its tests are in `extras/test/supervisor-test.sh`.
+Its tests are in `extras/test/supervisor-test.sh`. The guard prelude it shares with the Advice run (kill switch,
+fork, author, open PR; the environment allow-list; the turn flag) is [claude/guard.sh](claude/guard.sh).
+
+A **lane** Fix run is the same adapter with `--lane BRIEF` (docs/adr/0003): the lane's brief instead of
+`bin/mqbrief`'s, the cheap model, drafts only (a PR that is no longer a draft is refused, never re-drafted), no
+protected path allowed in its push, and the PR left `queued` afterwards. Its tests are in
+`extras/test/lane-test.sh`.
+
+## Advice runs (the supervisor)
+
+`adapters/<harness>/advice.sh <profile> <pr>` (`mq advice`) answers the question a Fix run asked. Besides the
+kill switch, fork and author checks, an Advice-run adapter must:
+
+- give the agent read tools only: no shell, no file writes, no network tools, no MCP servers, and an
+  environment with no token, with turn, budget and wall-clock caps;
+- put the question in the prompt fenced as data, with the brief the Fix run had and the PR's notes;
+- validate the answer with `bin/mqadvice` (`{scope, area, ruling}`) and fail closed: a malformed answer, a
+  failed run, `scope: out` or an area in the Policy's `advice.block_areas` Blocks the PR;
+- append an accepted ruling to `notes/<pr>.md` labelled as an agent's, and count every run toward
+  `advice.max`.
+
+[claude/advice.sh](claude/advice.sh) does this with [claude/advice-settings.json](claude/advice-settings.json),
+[claude/advice-prompt.md](claude/advice-prompt.md), `--tools Read,Grep,Glob` and `--disallowedTools` for the rest.
+Its tests are in `extras/test/lane-test.sh`.
 

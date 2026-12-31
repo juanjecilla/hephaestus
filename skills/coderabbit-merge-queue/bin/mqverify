@@ -5,9 +5,9 @@
 #   - move no other branch (with --refs-before: `git ls-remote --heads origin` taken before the run);
 #   - carry only commits authored by the Profile's MQ_COMMIT_EMAIL (the noreply identity). Commits that came in
 #     from the base branch (a merge of the base) are not the run's and are not checked;
-#   - change nothing under the Policy's protected_paths (default .github/*) or .merge-queue/*, unless the path is
-#     one the brief's findings name ($MQ_RUN/briefs/PR.paths). A protected file whose content now equals the
-#     base branch's came in with a base merge and is allowed.
+#   - change nothing under the Policy's protected_paths (default .github/*) or .merge-queue/*, unless a finding
+#     names it ($MQ_RUN/briefs/PR.paths, or the file MQ_VERIFY_PATHS names: empty for a lane run). A protected
+#     file whose content now equals the base branch's came in with a base merge and is allowed.
 # A violation is never reverted here: with --block the PR is marked Blocked, an inbox entry is written and the
 # person is notified. Prints `PASS|FAIL verify-push: <text>` lines.
 # Env (set by bin/mq): REPO, BASE_BRANCH, STATE, MQ_RUN, MQ_COMMIT_EMAIL; MQ_VERIFY_GIT_DIR (default WORKTREE,
@@ -83,7 +83,7 @@ fi
 pol="$(policy_file)" || { fail "could not read the Policy on $base"; finish; }
 globs="$("$SKILL/bin/mqpolicy" --file "$pol" list protected_paths --default '.github/*')"
 globs="$globs"$'\n'".merge-queue/*"
-allowed="$MQ_RUN/briefs/$pr.paths"
+allowed="${MQ_VERIFY_PATHS:-$MQ_RUN/briefs/$pr.paths}"
 while IFS= read -r -d '' f; do
   hit=""
   while IFS= read -r g; do

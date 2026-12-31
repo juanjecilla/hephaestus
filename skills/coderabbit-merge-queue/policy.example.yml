@@ -47,9 +47,37 @@ explicit_review_after: 5
 bots:
   merge_when_green: true
 
-# Documented. Other AI reviewers the queue should wait for or ignore.
+# Read by: the lane (bin/mqlane). Optional second reviewer on lane PRs, off by default. When `sourcery` is true
+# and `sourcery_request_cmd` is set, the lane runs the command once per head SHA of a lane PR, as
+# `bash -c "$cmd" _ <owner/repo> <pr>`, waits up to `sourcery_wait` seconds (over later ticks, never by sleeping)
+# for a comment by `sourcery_login`, and puts that login's comments in the lane brief, fenced like CodeRabbit's.
+# Comments by any other login are dropped. The command runs on the supervisor's machine with its credentials,
+# unsandboxed: it comes from the base branch's Policy, so only what is merged can set it. No command, no request.
+# Why it is off by default: over one month of one backlog (170 Sourcery findings), 4% were later raised again by
+# CodeRabbit, and rounds per PR did not measurably drop. Turn it on where that is different.
 reviewers:
   sourcery: false
+  sourcery_request_cmd: ""
+  sourcery_wait: 600
+  sourcery_login: "sourcery-ai[bot]"
+
+# Read by: the lane (bin/mqlane). While one PR holds the CodeRabbit slot, the next `k` queued drafts get the
+# pre-review checks (Preflight, which runs prereview) and, on findings, a lane Fix run that pushes to the draft.
+# No review is spent: drafts draw none. Each PR is looked at once per head SHA and gets at most `max_runs` lane
+# Fix runs. The lane never marks a PR ready and never asks for a review. k: 0 turns the lane off.
+lane:
+  k: 3
+  max_runs: 2
+
+# Read by: mq fix, mq advice and the supervisor. A Fix run that reports needs-advice gets one read-only Advice run
+# (Read, Grep and Glob only, the strong model) before the person is asked. The Advice run answers
+# {scope: in|out, area, ruling}. An in-scope ruling in an area not listed in `block_areas` is appended to
+# notes/<pr>.md and a fresh Fix run starts. Anything else Blocks the PR. `max` Advice runs per PR (mq resume starts
+# the count again). An empty or absent `block_areas` means the defaults below; the other areas an Advice run
+# may pick are code, tests, docs, tooling and ci.
+advice:
+  max: 2
+  block_areas: ["product behaviour", "data", "sync", "migrations", "security", "another PR"]
 
 # Read by: preflight (author), mq fix and mq brief. When non-empty, a PR whose author is not listed fails
 # preflight. A Fix run is refused for an author not listed here (the repository's owner is always allowed), and
