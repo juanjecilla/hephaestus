@@ -22,11 +22,13 @@
 # or pending one is a WARN.
 required_checks: [build, test]
 
-# Documented. The round cap: CodeRabbit rounds a PR may take before the final-round rule applies. Today the
-# queue's MAX_ROUNDS environment variable sets it (default 10).
+# Read by: the supervisor and mq brief. The round cap: from this round on only Major/Critical findings are fixed.
+# A round is one CodeRabbit review carrying a Run ID, counted over the PR's lifetime. v1 (mq start) reads the
+# MAX_ROUNDS environment variable instead (default 10).
 round_cap: 10
 
-# Documented. Rounds 1 to this one fix every valid finding, whatever its severity.
+# Read by: the supervisor and mq brief. Rounds 1 to this one fix every valid finding, whatever its severity; later
+# rounds with no Major become one issue per finding and the PR is resolved and merged. v1 reads FIX_ALL_THROUGH.
 fix_all_through_round: 5
 
 # Documented. What happens at the cap: `majors-only` (fix Major/Critical, file the rest as issues) or
@@ -34,8 +36,12 @@ fix_all_through_round: 5
 final_round_rule: majors-only
 
 # Documented. The review-window stamp is shared per repository (`repo`), since CodeRabbit's limit is per
-# repository and two queues on one repo must not both spend it.
+# repository and two queues on one repo must not both spend it. The supervisor and mq start always use `repo`.
 stamp_scope: repo
+
+# Read by: the supervisor. After this many reviewed pushes CodeRabbit pauses its automatic reviews, so the window's
+# request becomes one explicit `@coderabbitai full review` comment.
+explicit_review_after: 5
 
 # Documented. Bot PRs (Dependabot, Renovate) get no CodeRabbit review. Today the Profile's BOT_PRS decides.
 bots:
@@ -45,10 +51,21 @@ bots:
 reviewers:
   sourcery: false
 
-# Read by: preflight (author). When non-empty, a PR whose author is not listed fails preflight.
+# Read by: preflight (author), mq fix and mq brief. When non-empty, a PR whose author is not listed fails
+# preflight. A Fix run is refused for an author not listed here (the repository's owner is always allowed), and
+# comments by these logins may reach a brief.
 allow_logins: []
 
-# Read by: preflight (protected). A PR touching these is a WARN: the owner reviews it, no agent merges it alone.
+# Read by: mq brief. The reviewer bots whose comments may reach a brief, compared by exact login (REST form, with
+# [bot]). Absent: coderabbitai[bot] and sourcery-ai[bot]. Every other login's text is dropped from the brief.
+reviewer_logins: ["coderabbitai[bot]", "sourcery-ai[bot]"]
+
+# Read by: mq fix. Build and test commands a Fix run may run, as permission prefixes ("./gradlew:*"). Absent: the
+# Profile's BUILD_ALLOW.
+build_allow: ["./gradlew:*"]
+
+# Read by: preflight (protected) and mq verify-push. A PR touching these is a preflight WARN. A Fix run's push that
+# changes one of them (or .merge-queue/*) is rejected and Blocks the PR, unless a finding in its brief named the path.
 protected_paths:
   - ".github/*"
   - "scripts/release/*"

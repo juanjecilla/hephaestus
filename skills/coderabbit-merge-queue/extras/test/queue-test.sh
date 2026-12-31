@@ -367,6 +367,19 @@ pr 52 CHANGES_REQUESTED; checks 52 "$REQ_PASS"
 out="$(MAX_ROUNDS=2 REPO=o/r "$X/fullreview.sh" 52 "$SINCE")"
 expect_has "at the cap with a Major only the Majors are fixed; the rest become issues" "$out" "FINAL majors=1: fix ONLY the Major/Critical findings"
 
+setup; mkdir "$FAKE_DIR/api"; findings_reset; add_find 1 10 "Minor** · x"; add_find 2 20 "Minor** · y"; write_find 56
+pr 56 CHANGES_REQUESTED; checks 56 "$REQ_PASS"
+out="$(MAX_ROUNDS=10 FIX_ALL_THROUGH=1 REPO=o/r "$X/fullreview.sh" 56 "$SINCE")"
+expect_has "past fix_all_through_round with no Major the stop says to file issues" "$out" "ISSUES majors=0: past round 1 with no Major"
+add_find 3 20 "Major** · z"; write_find 56
+out="$(MAX_ROUNDS=10 FIX_ALL_THROUGH=1 REPO=o/r "$X/fullreview.sh" 56 "$SINCE")"
+expect_has "past it with a Major every valid finding is fixed" "$out" "round=2/10"
+setup; mkdir "$FAKE_DIR/api"; findings_reset; add_find 1 10 "Minor** · x"; add_find 2 20 "Minor** · y"; add_reply 3 1; add_reply 4 2; write_find 57; echo 0 >"$FAKE_DIR/stamp"
+pr 57 CHANGES_REQUESTED; checks 57 "$REQ_PASS"; echo '{"reviews":[],"comments":[],"reviewDecision":"APPROVED","headRefOid":"abc","baseRefName":"develop"}' >"$FAKE_DIR/pr-57.json"
+out="$(MAX_ROUNDS=10 FIX_ALL_THROUGH=1 REPO=o/r "$X/nextpr.sh" 57 3600)"
+expect_has "past it with no Major and every finding answered nextpr resolves and merges" "$out" "merged 57"
+expect "with no further review" "$(grep -c 'full review' "$FAKE_DIR/log")" "0"
+
 fresh() { jq '.reviews[0].submittedAt = "2099-01-01T00:00:00Z"' "$FAKE_DIR/pr-$1.json" >"$FAKE_DIR/t" && mv "$FAKE_DIR/t" "$FAKE_DIR/pr-$1.json"; }
 setup; mkdir "$FAKE_DIR/api"; findings_reset; add_find 1 10 "Minor** · x"; add_find 2 20 "Minor** · y"; write_find 53; echo 0 >"$FAKE_DIR/stamp"
 pr 53 CHANGES_REQUESTED; checks 53 "$REQ_PASS"
@@ -679,9 +692,9 @@ mq_setup
 mkdir -p "$STATE_DIR"; printf 'status=done\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
 expect_has "mq status prints the verdict" "$("$MQ" status example-test 2>&1)" "DONE"
 
-# The Policy, Preflight and pre-review suites run in their own shells (they build their own fakes and git repos);
+# The Policy, Preflight, supervisor and pre-review suites run in their own shells (they build their own fakes and git repos);
 # their counts are added to this one's.
-for suite in "$HERE/policy-preflight-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
+for suite in "$HERE/policy-preflight-test.sh" "$HERE/supervisor-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
   if [ ! -x "$suite" ]; then
     # The pre-review skill is a sibling; a copy of this skill alone has no such suite, and that is not a failure.
     case "$suite" in */coderabbit-pre-review/*) echo; echo "  skipped: coderabbit-pre-review is not installed beside this skill"; continue ;; esac

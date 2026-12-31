@@ -26,12 +26,17 @@ hands control back the moment anything needs judgement.
 - [agents/](agents/): two fixer agents (`merge-queue-fixer`, and the `-opus`
   upgrade) for a session that orchestrates the queue itself; see **Fixers**.
 - [GLOSSARY.md](GLOSSARY.md): the terms (Window, Step, Stop, Run, Strike,
-  Profile, Policy, Preflight, Blocked, Stack, Round, Extra check).
+  Profile, Policy, Preflight, Blocked, Stack, Round, Round cap, Reviewed push,
+  Family, Supervisor, Skip-ahead, Brief, Fix run, Inbox, Kill switch, Extra check).
 - [policy.example.yml](policy.example.yml): the schema of a repository's
   Policy, `.merge-queue/config.yml`; [bin/mqpolicy](bin/mqpolicy) reads it.
   [bin/preflight](bin/preflight) is the gate before a review is requested.
 - [bin/mq](bin/mq): the CLI that starts a queue, adds to it, shows its status
-  and answers a BLOCKED question. It runs a queue from a frozen copy of this
+  and answers a BLOCKED question. `mq supervisor` runs the queue with no agent
+  between Stops: skip-ahead at a per-repository window, guarded headless Fix
+  runs (`mq fix`), their briefs (`mq brief`), push checks (`mq verify-push`)
+  and the inbox (`mq resume`, `mq requeue`, `mq hold`, `mq stop-all`). See
+  RUNBOOK.md "Supervisor", "Guards" and "Inbox", and docs/adr/0002. It runs a queue from a frozen copy of this
   skill and launches an agent run (see [adapters/](adapters/)) on every stop.
 - [references/lessons.md](references/lessons.md): the incident behind each rule.
   Read it before changing a script. [references/ci-token-patterns.md](references/ci-token-patterns.md)
@@ -116,7 +121,9 @@ A STOP is fixed by a **fresh** fixer, never a resumed one: a resumed fixer
 re-reads its whole history on every turn. The fixer owns one PR's fix and
 returns a fixed report (`pr`, `pushed`, `replies`, `issues`, `ready-to-restart`,
 `needs-advice`, `needs-user`); the orchestrator alone starts and stops queue
-processes. Fixers never wait for CI or a review. `merge-queue-fixer` runs on a
+processes. Rounds 1 to 5 (`fix_all_through_round`) fix every valid finding;
+later rounds follow RUNBOOK.md's Round cap table. Under the supervisor a fixer
+is a guarded Fix run that never mentions `@coderabbitai`. Fixers never wait for CI or a review. `merge-queue-fixer` runs on a
 cheap model, and `merge-queue-fixer-opus` is the upgrade for a hard finding or
 after two strikes. Install them once with
 `cp "$Q"/agents/*.md ~/.claude/agents/`. The event-driven runs in
@@ -131,7 +138,8 @@ Q=<this skill's directory>
 ```
 
 It also runs `extras/test/policy-preflight-test.sh` (mqpolicy, preflight and
-the `MQ_PREFLIGHT` hook) and the pre-review skill's `test/prereview-test.sh`,
+the `MQ_PREFLIGHT` hook), `extras/test/supervisor-test.sh` (the supervisor, the
+brief, the Fix-run guards, verify-push against local git repos, the inbox) and the pre-review skill's `test/prereview-test.sh`,
 and adds their counts. `extras/test/queue-test.sh` runs every script with every pause set to zero. The
 fake `gh` (`extras/test/fake-gh`) answers `--json … -q FILTER` by running FILTER
 over a JSON fixture, and returns the k-th fixture on the k-th call, for checks

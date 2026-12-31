@@ -59,3 +59,27 @@ the queue scripts, which are frozen per start in `~/.cache/merge-queue-run/`.
 of [claude/settings.json](claude/settings.json) with the profile's `BUILD_ALLOW` added,
 `--strict-mcp-config`, `--permission-mode dontAsk` and `--no-session-persistence`, from the
 worktree. Its tests use `extras/test/fake-claude`.
+
+## Fix runs (the supervisor)
+
+The supervisor (`mq supervisor`) starts a second kind of run: a **Fix run** on one PR,
+`adapters/<harness>/fix.sh [--preflight FILE] <profile> <pr>` (`mq fix`). Besides the rules above, a
+Fix-run adapter must keep the guard set of [docs/adr/0002](../../../docs/adr/0002-supervisor-headless-guards.md)
+and RUNBOOK.md "Guards":
+
+- check the kill switch (`stop_all_set` in `bin/mqlib.sh`) before every spawn;
+- refuse a fork PR and an author outside the Policy's `allow_logins` and the owner;
+- give the agent the brief `bin/mqbrief` wrote, and nothing it read from GitHub itself;
+- name the built-in tools, allow no network tools, limit the shell to git, read-only gh, issue
+  creation, the PR's own review-comment endpoint and the build commands (never a generic `gh api`),
+  and cap turns, budget and wall clock;
+- refuse to start without a checkout to verify a push in;
+- run the agent in an environment built from an allow-list, so no token passes;
+- validate the final report with `bin/mqreport`, verify any push with `bin/mqverify --block`, and
+  check that the PR is still open and nothing posted during the run mentions `@coderabbitai`, and
+  record the outcome in `$MQ_RUN/pr/<pr>` and the inbox.
+
+[claude/fix.sh](claude/fix.sh) does this with [claude/fix-settings.json](claude/fix-settings.json),
+`--tools`, `--disallowedTools`, `--max-budget-usd`, `--max-turns` (when the CLI has it) and `env -i`.
+Its tests are in `extras/test/supervisor-test.sh`.
+

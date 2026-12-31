@@ -1,0 +1,326 @@
+#!/bin/bash
+# mqsupervisor: the deterministic queue owner (run as `mq supervisor PROFILE [--once] [PR...]`).
+# One instance per profile ($STATE/supervisor.lock). Each tick, in order:
+#   1. the kill switch ($MQ_RUN/STOP_ALL or MQ_STOP_ALL=1) ends the loop before anything is spawned;
+#   2. merged and closed PRs leave the order file ($MQ_RUN/order);
+#   3. the PR in the review slot is read: only a CodeRabbit review carrying a Run ID, newer than the request,
+#      counts; a COMMENTED one is re-read after SETTLE_WAIT (10 s). Approved: it waits for its required checks
+#      and merges. Findings: it is drafted and a Fix run takes it. A rate limit puts it back and moves the window;
+#   4. a PR whose findings were answered with no push is resolved (`@coderabbitai resolve`) outside the window,
+#      since that spends no review; approved PRs whose checks went green merge (after a resolve, the approval
+#      is awaited for RESOLVE_WAIT, 300 s, twice); a red one goes to a Fix run with the failure;
+#   5. Fix runs are spawned for PRs waiting on one (adapters/claude/fix.sh, detached unless MQ_FIX_SYNC=1);
+#   6. when the per-repository window is open and the slot is free, skip-ahead picks the next PR: a PR whose Fix
+#      run pushed and whose required checks are green first; else the first PR in
+#      the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and that passes
+#      Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run; the window goes to the next one. A
+#      PR that is not ready never holds the window. Every other queued PR is drafted. The review is requested by
+#      marking the PR ready (a ready draws a review); after `explicit_review_after` (5) reviewed pushes, or when
+#      CodeRabbit paused reviews, or when the PR was already ready, by one `@coderabbitai full review` comment.
+#      The supervisor never posts `@coderabbitai approve`.
+# Env: the Profile (REPO, BASE_BRANCH, MERGE_FLAGS, WINDOW 3600, MARGIN 180), POLL (60), SETTLE_WAIT (10),
+#      REVIEW_TIMEOUT (5400 s), PREFLIGHT (path of bin/preflight), MQ_FIX_SYNC, MQ_POLICY.
+# Exit (--once): 0 a tick ran; 3 the kill switch is on; 1 the lock is held or GitHub failed.
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+once=""
+[ "${1:-}" = --once ] && { once=1; shift; }
+: "${REPO:?REPO is not set (run through mq)}" "${STATE:?STATE is not set (run through mq)}" "${PROFILE:?}"
+run_dir >/dev/null
+export MQ_RUN
+ORDER="$MQ_RUN/order"; touch "$ORDER" "$MQ_RUN/held"
+SLOG="$MQ_RUN/supervisor.log"
+WINDOW="${WINDOW:-3600}"; MARGIN="${MARGIN:-180}"; [ "$WINDOW" -eq 0 ] && MARGIN=0
+BASE="${BASE_BRANCH:-main}"
+STAMP="$(repo_stamp)"
+say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$SLOG" >&2; }
+now() { date +%s; }
+iso_ago() { date -u -d "@$(( $(now) - $1 ))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$(( $(now) - $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
+
+order_edit() { # FILTER-COMMAND...: rewrite the order file through a command, under the order lock
+  dir_lock "$MQ_RUN/order.lock" || { say "order lock held; edit skipped"; return 1; }
+  local t; t="$(mktemp "$MQ_RUN/.order.XXXXXX")"
+  # A filter that keeps nothing (grep -v of the last PR) exits 1 and is still an answer; 2 and up is an error.
+  "$@" <"$ORDER" >"$t"
+  if [ $? -le 1 ]; then mv "$t" "$ORDER"; else rm -f "$t"; fi
+  dir_unlock "$MQ_RUN/order.lock"
+}
+add_tail() { cat; local n; for n in "${ADD[@]}"; do printf '%s\n' "$n"; done; }
+keep_open() { local n; while read -r n; do if [ -n "$n" ] && grep -qxF -- "$n" <<<"$OPEN"; then printf '%s\n' "$n"; fi; done; }
+order_list() { grep -E '^[0-9]+$' "$ORDER"; }
+held() { grep -qxF -- "$1" "$MQ_RUN/held"; }
+
+# checks_state N: green | pending | failing | unknown (a failed read). No required checks at all is green.
+checks_state() {
+  local out rc
+  out="$(gh pr checks "$1" -R "$REPO" --required --json name,bucket --jq '.[]|"\(.bucket)\t\(.name)"' 2>&1)"; rc=$?
+  if grep -qE $'^(fail|cancel)\t' <<<"$out"; then
+    awk -F'\t' '$1 ~ /fail|cancel/ {print $2}' <<<"$out" | paste -sd, - >"$MQ_RUN/reports/$1.ci"; echo failing
+  elif [ "$rc" -ne 0 ] && ! grep -qE 'no (required )?checks reported' <<<"$out"; then echo unknown
+  elif grep -qE $'^pending\t' <<<"$out"; then echo pending
+  else echo green; fi
+}
+
+summary() { # N [SINCE]: the review history in numbers ($MQ_RUN/briefs/N.summary.json is the brief's own copy)
+  local d; d="$(mktemp -d)"
+  if ! fetch_review_data "$1" "$d"; then rm -rf "$d"; return 1; fi
+  python3 -I "$SKILL/lib/mqreview.py" summary --dir "$d" --trusted "$TRUSTED" --since "${2:-}" \
+    --fix-all "$FIXALL" --cap "$CAP"
+  local rc=$?; rm -rf "$d"; return "$rc"
+}
+
+to_fix() { # N REASON [GATE_FILE]: draft it and queue a Fix run
+  gh pr ready "$1" -R "$REPO" --undo >/dev/null 2>&1
+  pset "$1" status fix-queued; pset "$1" gate "${3:-}"
+  say "fix-queued $1: $2"
+}
+
+spawn_fix() { # N
+  local n="$1" gate; gate="$(pget "$n" gate)"
+  if stop_all_set; then say "kill switch on: no Fix run for $n"; return 1; fi
+  pset "$n" status fixing
+  if [ "${MQ_FIX_SYNC:-0}" = 1 ]; then
+    "$SKILL/adapters/claude/fix.sh" ${gate:+--preflight "$gate"} "$PROFILE" "$n" >>"$SLOG" 2>&1
+    say "fix run $n ended (exit $?)"
+  else
+    nohup "$SKILL/adapters/claude/fix.sh" ${gate:+--preflight "$gate"} "$PROFILE" "$n" </dev/null >>"$SLOG" 2>&1 &
+    pset "$n" fix_pid "$!"; say "fix run $n started (pid $!)"
+  fi
+}
+
+# --- 3. the review slot -------------------------------------------------------------------------------
+read_review() { # N
+  local n="$1" req s state decision
+  req="$(pget "$n" requested_at)"
+  s="$(summary "$n" "$req")" || { say "review $n: GitHub read failed; next tick"; return 0; }
+  if [ "$(jq -r '.new_review != null' <<<"$s")" = true ]; then
+    state="$(jq -r .new_review.state <<<"$s")"
+    [ "$state" = COMMENTED ] && sleep "${SETTLE_WAIT:-10}"
+    decision="$(gh pr view "$n" -R "$REPO" --json reviewDecision --jq .reviewDecision 2>/dev/null)" \
+      || { say "review $n: decision read failed; next tick"; return 0; }
+    say "review $n: $state decision=$decision round=$(jq -r .rounds <<<"$s") rule=$(jq -r .rule <<<"$s")"
+    if [ "$decision" = APPROVED ]; then pset "$n" status merging; return 0; fi
+    if [ "$(jq -r .new_review.findings <<<"$s")" = true ]; then
+      family_strike "$n" "$s"
+      to_fix "$n" "round $(jq -r .rounds <<<"$s") findings"
+    else
+      pset "$n" status resolve; say "review $n: no findings and not approved: resolve next"
+    fi
+    return 0
+  fi
+  if [ "$(jq -r .rate_limited <<<"$s")" = true ]; then
+    local w; w="$(jq -r '.rate_wait // empty' <<<"$s")"; w="${w:-$WINDOW}"
+    printf '%s\n' "$(( $(now) + w ))" >"$STAMP.not-before"
+    pset "$n" status queued; say "review $n: rate limited; the window moves ${w}s on"
+    return 0
+  fi
+  if [ "$(jq -r .no_actionable <<<"$s")" = true ]; then pset "$n" status resolve; say "review $n: no actionable comments"; return 0; fi
+  if [ $(( $(now) - $(pget "$n" requested_epoch) )) -ge "${REVIEW_TIMEOUT:-5400}" ]; then
+    pset "$n" status queued; say "review $n: no review in ${REVIEW_TIMEOUT:-5400}s; back in the order"
+  fi
+}
+
+# A Strike: the newest round flags again a Family path that the last Fix run claimed to have fixed.
+family_strike() { # N SUMMARY
+  local n="$1" s="$2" claimed run hit p
+  run="$(jq -r .latest_run_id <<<"$s")"
+  [ "$(pget "$n" strike_run)" = "$run" ] && return 0
+  claimed="$(pget "$n" claimed_paths)"; [ -n "$claimed" ] || return 0
+  hit=""
+  while IFS= read -r p; do
+    [ -n "$p" ] && tr ',' '\n' <<<"$claimed" | grep -qxF -- "$p" && hit="$p"
+  done < <(jq -r '.family_in_latest[]' <<<"$s")
+  if [ -n "$hit" ]; then
+    pset "$n" strikes $(( $(pnum "$n" strikes) + 1 ))
+    pset "$n" strike_run "$run"
+    say "strike $n: round $(jq -r .rounds <<<"$s") flags the Family $hit again after a claimed fix"
+  fi
+}
+
+merge_ready() { # N: approved; merge once the required checks are green and the decision still reads APPROVED
+  local n="$1" cs decision
+  cs="$(checks_state "$n")"
+  case "$cs" in
+    pending|unknown) return 0 ;;
+    failing) to_fix "$n" "CI failing after approval" "$MQ_RUN/reports/$n.ci"; return 0 ;;
+  esac
+  decision="$(gh pr view "$n" -R "$REPO" --json reviewDecision --jq .reviewDecision 2>/dev/null)" || return 0
+  if [ "$decision" != APPROVED ]; then
+    # After a resolve CodeRabbit takes a minute or two to approve: wait RESOLVE_WAIT before giving up on it.
+    local at; at="$(pnum "$n" resolved_epoch)"
+    if [ "$at" -gt 0 ] && [ $(( $(now) - at )) -lt "${RESOLVE_WAIT:-300}" ]; then return 0; fi
+    if [ "$at" -gt 0 ] && [ "$(pnum "$n" resolves)" -lt 2 ]; then
+      pset "$n" status resolve; say "merge $n: not approved ${RESOLVE_WAIT:-300}s after the resolve; resolving again"
+    else
+      pset "$n" status queued; pset "$n" resolved_epoch 0; pset "$n" resolves 0; say "merge $n: decision is $decision; back in the order for a review"
+    fi
+    return 0
+  fi
+  # shellcheck disable=SC2086 # MERGE_FLAGS is a word list
+  if gh pr merge "$n" -R "$REPO" ${MERGE_FLAGS:---squash} >/dev/null 2>&1; then
+    pset "$n" status merged; pset "$n" resolves 0; say "merged $n"
+    order_edit grep -vxF -- "$n"
+  else
+    write_inbox "$n" blocked "GitHub refused to merge approved #$n (branch protection or a conflict)." \
+      "(a) merge the base in and push, then mq resume $n" "(b) check the required checks"
+  fi
+}
+
+# --- 6. the window ---------------------------------------------------------------------------------
+window_open() {
+  local last nb t
+  last="$(cat "$STAMP" 2>/dev/null)"; nb="$(cat "$STAMP.not-before" 2>/dev/null)"
+  t="$(now)"
+  if [[ "$last" =~ ^[0-9]+$ ]] && [ "$t" -lt $(( last + WINDOW + MARGIN )) ]; then return 1; fi
+  if [[ "$nb" =~ ^[0-9]+$ ]] && [ "$t" -lt "$nb" ]; then return 1; fi
+  return 0
+}
+
+# ready_now N: 0 when N may take the window now; prints why not otherwise
+ready_now() {
+  local n="$1" st base parent pf
+  st="$(pget "$n" status)"
+  [ -e "$MQ_RUN/inbox/$n.md" ] && { echo "in the inbox"; return 1; }
+  held "$n" && { echo held; return 1; }
+  case "$st" in fixing|fix-queued|blocked|needs-advice|needs-user|merging|reviewing|merged|resolve) echo "$st"; return 1 ;; esac
+  base="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.baseRefName' <<<"$PRS")"
+  if [ -n "$base" ] && [ "$base" != "$BASE" ]; then
+    parent="$(jq -r --arg b "$base" '.[]|select(.headRefName == $b)|.number' <<<"$PRS" | head -1)"
+    if [ -n "$parent" ]; then echo "stacked on open #$parent"; return 1; fi
+    gh pr edit "$n" -R "$REPO" --base "$BASE" >/dev/null 2>&1 && say "retargeted $n onto $BASE"
+  fi
+  pf="$MQ_RUN/reports/$n.preflight"
+  "${PREFLIGHT:-$SKILL/bin/preflight}" "$n" >"$pf" 2>&1 && return 0
+  if ! grep '^FAIL ' "$pf" | grep -qv '^FAIL github:'; then echo "preflight could not read GitHub"; return 1; fi
+  to_fix "$n" "preflight failed: $(grep -m1 '^FAIL ' "$pf" | sed 's/^FAIL //')" "$pf"
+  echo "preflight failed"; return 1
+}
+
+open_window() {
+  local n pick="" why cs order
+  order="$(cat "$ORDER")"
+  # D6: a PR whose Fix run pushed takes the next slot once its required checks are green.
+  for n in $order; do
+    case "$(pget "$n" status)" in
+      fixed) cs="$(checks_state "$n")"
+        [ -e "$MQ_RUN/inbox/$n.md" ] || held "$n" && continue
+        [ "$cs" = green ] && { pick="$n"; break; }
+        [ "$cs" = failing ] && to_fix "$n" "CI failing after the fix" "$MQ_RUN/reports/$n.ci" ;;
+    esac
+  done
+  if [ -z "$pick" ]; then
+    for n in $order; do
+      case "$(pget "$n" status)" in fixed|resolve) continue ;; esac
+      if why="$(ready_now "$n")"; then pick="$n"; break; fi
+      say "skip $n: $why"
+    done
+  fi
+  [ -n "$pick" ] || return 0
+  dir_lock "$STAMP.lock" || { say "window lock for $REPO held"; return 0; }
+  if ! window_open; then dir_unlock "$STAMP.lock"; return 0; fi   # another queue on this repo took it
+  # Draft every other queued PR: a ready PR spends a review on any push.
+  for n in $order; do
+    [ "$n" = "$pick" ] && continue
+    case "$(pget "$n" status)" in merging) continue ;; esac
+    if [ "$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.isDraft' <<<"$PRS")" = false ]; then
+      gh pr ready "$n" -R "$REPO" --undo >/dev/null 2>&1 && say "drafted $n"
+    fi
+  done
+  request "$pick"
+  dir_unlock "$STAMP.lock"
+}
+
+request() { # N: spend the window on N
+  local n="$1" s draft explicit=""
+  draft="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.isDraft' <<<"$PRS")"
+  now >"$STAMP"
+  s="$(summary "$n")" || { say "window: could not read #$n's reviews; the window is spent anyway"; s='{}'; }
+  if [ "$(jq -r '.reviewed_pushes // 0' <<<"$s")" -ge "$EXPLICIT_AFTER" ] || [ "$(jq -r '.paused // false' <<<"$s")" = true ] \
+     || [ "$draft" != true ]; then
+    explicit=1
+  fi
+  pset "$n" requested_at "$(iso_ago 60)"; pset "$n" requested_epoch "$(now)"; pset "$n" status reviewing
+  if [ "$draft" = true ] && ! gh pr ready "$n" -R "$REPO" >/dev/null 2>&1; then
+    pset "$n" status queued; say "window: could not mark $n ready"; return 0
+  fi
+  if [ -n "$explicit" ]; then
+    gh pr comment "$n" -R "$REPO" --body "@coderabbitai full review" >/dev/null 2>&1 \
+      || { pset "$n" status queued; say "window: could not ask for #$n's review"; return 0; }
+    say "window: $n ready, explicit full review ($(jq -r '.reviewed_pushes // 0' <<<"$s") reviewed pushes)"
+  else
+    say "window: $n ready (the ready draws the review)"
+  fi
+}
+
+# A PR whose findings were answered with no push (issues only, or every finding disputed) spends no review: its
+# threads are resolved outside the window and it merges once CodeRabbit approves and the checks are green.
+resolve_now() { # N
+  local n="$1" draft
+  [ -e "$MQ_RUN/inbox/$n.md" ] && return 0
+  held "$n" && return 0
+  draft="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.isDraft' <<<"$PRS")"
+  if [ "$draft" = true ] && ! gh pr ready "$n" -R "$REPO" >/dev/null 2>&1; then say "resolve $n: could not mark it ready"; return 0; fi
+  if ! gh pr comment "$n" -R "$REPO" --body "@coderabbitai resolve" >/dev/null 2>&1; then say "resolve $n: comment failed"; return 0; fi
+  pset "$n" resolves $(( $(pnum "$n" resolves) + 1 )); pset "$n" resolved_epoch "$(now)"
+  pset "$n" status merging; say "resolve $n: asked CodeRabbit to resolve; no review spent"
+}
+
+tick() {
+  if stop_all_set; then say "kill switch on: the supervisor stops"; return 3; fi
+  POL="$(policy_file)" || { say "could not read the Policy; next tick"; return 1; }
+  CAP="$("$SKILL/bin/mqpolicy" --file "$POL" get round_cap --default "${MAX_ROUNDS:-10}")"
+  FIXALL="$("$SKILL/bin/mqpolicy" --file "$POL" get fix_all_through_round --default 5)"
+  EXPLICIT_AFTER="$("$SKILL/bin/mqpolicy" --file "$POL" get explicit_review_after --default 5)"
+  TRUSTED="$(trusted_logins "$POL" | grep . | sort -u | paste -sd, -)"
+  if ! PRS="$(gh pr list -R "$REPO" --state open --limit 500 --json number,headRefName,baseRefName,isDraft 2>/dev/null)" \
+     || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$PRS"; then
+    say "gh pr list failed; next tick"; return 1
+  fi
+  OPEN="$(jq -r '.[].number' <<<"$PRS")"
+  local n gone
+  gone="$(grep -vxF -f <(printf '%s\n' "$OPEN") "$ORDER" | grep . | paste -sd' ' -)"
+  if [ -n "$gone" ]; then order_edit keep_open; say "left the order (merged or closed): $gone"; fi
+  for n in $(order_list); do
+    case "$(pget "$n" status)" in
+      reviewing) read_review "$n" ;;
+    esac
+  done
+  for n in $(order_list); do
+    [ "$(pget "$n" status)" = resolve ] && resolve_now "$n"
+  done
+  for n in $(order_list); do
+    case "$(pget "$n" status)" in
+      merging) merge_ready "$n" ;;
+      fixing) local pid; pid="$(pget "$n" fix_pid)"
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && [ "$(pget "$n" status)" = fixing ]; then
+          write_inbox "$n" blocked "The Fix run on #$n (pid $pid) vanished without an outcome." "(a) mq resume $n to run it again"
+        fi ;;
+    esac
+  done
+  local busy=""
+  for n in $(order_list); do [ "$(pget "$n" status)" = reviewing ] && busy=1; done
+  [ -z "$busy" ] && window_open && open_window
+  for n in $(order_list); do
+    if [ "$(pget "$n" status)" = fix-queued ]; then spawn_fix "$n" || return 3; fi
+  done
+  return 0
+}
+
+lock="$STATE/supervisor.lock"
+DIR_LOCK_WAIT=0 dir_lock "$lock" || { echo "mq supervisor: another supervisor holds $lock (pid $(cat "$lock/pid" 2>/dev/null))" >&2; exit 1; }
+trap 'dir_unlock "$lock"' EXIT
+ADD=()
+for n in "$@"; do
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "mq supervisor: not a PR number: $n" >&2; exit 2; }
+  grep -qxF -- "$n" "$ORDER" || ADD+=("$n")
+done
+[ "${#ADD[@]}" -gt 0 ] && order_edit add_tail
+if [ -n "$once" ]; then tick; exit $?; fi
+say "supervisor started for $PROFILE ($REPO), order: $(paste -sd' ' - <"$ORDER")"
+while :; do
+  tick; rc=$?
+  [ "$rc" -eq 3 ] && exit 0
+  sleep "${POLL:-60}"
+done

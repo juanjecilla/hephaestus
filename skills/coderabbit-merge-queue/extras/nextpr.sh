@@ -4,6 +4,7 @@
 #      MARGIN (seconds added to the window, 180: CodeRabbit starts its hour at its own reply, not at ours),
 #      MERGEABLE_POLL (seconds between asks while GitHub reports mergeable UNKNOWN, 10),
 #      MAX_ROUNDS (CHANGES_REQUESTED reviews a PR may take before its findings become issues, 10),
+#      FIX_ALL_THROUGH (rounds that fix every valid finding, 5; past it a round with no Major becomes issues),
 #      MQ_PREFLIGHT (1 runs bin/preflight before the review is requested; a FAIL stops with no review spent; default 0).
 #
 # The window runs from the last review request, not from the last merge. Sleeping a full WINDOW after
@@ -41,8 +42,17 @@ if [ "$m" = CONFLICTING ]; then echo "STOP $pr: merge conflict with base (no rev
 rinfo="$("$D/rounds.sh" "$pr" 2>/dev/null)"
 rn=$(sed -n 's/.*rounds=\([0-9]*\).*/\1/p' <<<"$rinfo"); mj=$(sed -n 's/.*majors=\([0-9]*\).*/\1/p' <<<"$rinfo"); un=$(sed -n 's/.*unanswered=\([0-9]*\).*/\1/p' <<<"$rinfo")
 [ -n "${FINAL_ISSUES_ONLY:-}" ] && mj=0   # owner ruling: past the cap every finding becomes an issue, no more fixing
-if [ -n "$rn" ] && [ "$rn" -ge "${MAX_ROUNDS:-10}" ]; then
-  [ "${un:-0}" -gt 0 ] && { echo "STOP $pr: round cap ${MAX_ROUNDS:-10} reached, $un findings unanswered: fix the Major ones, file an issue per Minor/nit, reply to each (no review spent)"; exit 1; }
+# Past FIX_ALL_THROUGH (default 5), below the cap, a latest review with no Major is handled the same way: its
+# findings became issues, so it is resolved and merged with no further review.
+if [ -n "$rn" ] && { [ "$rn" -ge "${MAX_ROUNDS:-10}" ] || { [ "$rn" -gt "${FIX_ALL_THROUGH:-5}" ] && [ "${mj:-0}" -eq 0 ]; }; }; then
+  if [ "${un:-0}" -gt 0 ]; then
+    if [ "$rn" -ge "${MAX_ROUNDS:-10}" ]; then
+      echo "STOP $pr: round cap ${MAX_ROUNDS:-10} reached, $un findings unanswered: fix the Major ones, file an issue per Minor/nit, reply to each (no review spent)"
+    else
+      echo "STOP $pr: round $rn past ${FIX_ALL_THROUGH:-5} with no Major, $un findings unanswered: file an issue per finding, reply to each (no review spent)"
+    fi
+    exit 1
+  fi
   if [ "${mj:-0}" -eq 0 ]; then
     gh pr ready "$pr" --repo "$R" >/dev/null 2>&1 || { echo "STOP $pr: could not mark it ready (GitHub unreachable? no review spent)"; exit 1; }
     since=$(date -u -d '-1 min' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1M +%Y-%m-%dT%H:%M:%SZ)

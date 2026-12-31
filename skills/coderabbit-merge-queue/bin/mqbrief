@@ -1,0 +1,39 @@
+#!/bin/bash
+# mqbrief: build a Fix run's brief for one PR (run as `mq brief [-p PROFILE] [--preflight FILE] PR`).
+# Writes $MQ_RUN/briefs/PR.md (the brief), PR.paths (the paths its findings name, for mqverify) and
+# PR.summary.json (the review history in numbers), and prints the model the Fix run takes: the cheap one,
+# the strong one on a first strike or a Family in the newest round, or BLOCKED from the third strike.
+# Only comments and reviews by trusted logins reach the brief (Policy reviewer_logins, default the CodeRabbit
+# and Sourcery bots, plus allow_logins and the repository's owner), each pinned by its id and updated_at and
+# fenced as untrusted data under a per-brief nonce. Everything else is dropped and only counted.
+# Env (set by bin/mq): REPO, BASE_BRANCH, STATE, MQ_RUN; MQ_POLICY overrides the base branch's Policy.
+# Exit: 0 written; 1 GitHub or the Policy could not be read (nothing written); 2 bad usage.
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+preflight=""
+[ "${1:-}" = --preflight ] && { preflight="$2"; shift 2; }
+pr="${1:-}"
+[[ "$pr" =~ ^[0-9]+$ ]] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+: "${REPO:?REPO is not set (run through mq)}" "${STATE:?STATE is not set (run through mq)}"
+run_dir >/dev/null
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+if ! fetch_review_data "$pr" "$tmp"; then
+  echo "mqbrief: could not read the review history of #$pr: $(cat "$tmp"/*.err 2>/dev/null | head -1)" >&2; exit 1
+fi
+pol="$(policy_file)" || { echo "mqbrief: could not read the Policy on ${BASE_BRANCH:-main}" >&2; exit 1; }
+mqp() { "$SKILL/bin/mqpolicy" --file "$pol" "$@"; }
+cap="$(mqp get round_cap --default "${MAX_ROUNDS:-10}")" || exit 1
+fixall="$(mqp get fix_all_through_round --default 5)" || exit 1
+trusted="$(trusted_logins "$pol" | grep . | sort -u | paste -sd, -)"
+strikes="$(pget "$pr" strikes)"
+nonce="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
+out="$MQ_RUN/briefs/$pr.md"
+python3 -I "$SKILL/lib/mqreview.py" summary --dir "$tmp" --trusted "$trusted" --fix-all "$fixall" --cap "$cap" \
+  >"$MQ_RUN/briefs/$pr.summary.json" || exit 1
+python3 -I "$SKILL/lib/mqreview.py" brief --dir "$tmp" --trusted "$trusted" --fix-all "$fixall" --cap "$cap" \
+  --pr "$pr" --strikes "${strikes:-0}" --notes "$MQ_RUN/notes/$pr.md" --preflight "$preflight" --nonce "$nonce" \
+  --out "$out" --paths "$MQ_RUN/briefs/$pr.paths" \
+  --cheap "${MQ_MODEL_CHEAP:-haiku}" --strong "${MQ_MODEL_STRONG:-opus}" || exit 1

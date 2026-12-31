@@ -4,6 +4,16 @@
 #   mq add    <profile> <step>...   stop the queue and start it again with the pending steps + these
 #   mq status <profile>             the queue's verdict (status.sh) and the end of state.md
 #   mq answer <profile> <text>      append an answer to a BLOCKED question and launch a run
+# The supervisor (RUNBOOK.md "Supervisor"; P is -p PROFILE, else $MQ_PROFILE):
+#   mq supervisor <profile> [--once] [PR...]   the loop (one instance); PRs are added to the order's tail
+#   mq brief [P] [--preflight F] PR      build $MQ_RUN/briefs/PR.md; prints the model (or BLOCKED)
+#   mq fix [P] [--preflight F] PR        one guarded headless Fix run (adapters/claude/fix.sh)
+#   mq verify-push [P] [--refs-before F] [--block] PR SHA_BEFORE   check what a Fix run pushed
+#   mq report-check FILE PR              check a Fix run's report against its schema
+#   mq requeue [P] [--wait] N            once N's required checks are green, put it at the head of the order
+#   mq resume [P] N                      clear N's inbox entry after the ruling is in notes/N.md
+#   mq hold|unhold [P] N                 keep N out of the window, or let it back in
+#   mq stop-all [P] [--clear]            the kill switch: no Fix run is spawned and the supervisor stops
 # Steps are the ones fullqueue.sh takes: N, base:N, close:N:M.
 # Profile: ~/.config/mq/profiles/<profile>.env (see profiles/example.env in the skill).
 # State:   ~/.local/state/mq/<profile>/   (state.md, last-exit, queue.steps, queue.log, runs.log)
@@ -14,7 +24,7 @@ SKILL="$(cd "$(dirname "$0")/.." && pwd)"
 . "$SKILL/bin/mqlib.sh"
 
 die() { echo "mq: $*" >&2; exit 1; }
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 record_field() { sed -n "s/^$1=//p" "$STATE/last-exit" 2>/dev/null | head -1; }
 
@@ -65,7 +75,7 @@ launch() {
   printf '%s' "$notify" >"$STATE/notify.cmd"
   printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md"
   env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
-    STAMP="$STATE/last-request" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" \
+    STAMP="$(repo_stamp)" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" \
     nohup "$run/extras/fullqueue.sh" "$@" >>"$STATE/queue.log" 2>&1 </dev/null &
   qpid=$!
   nohup "$SKILL/bin/mq" _watch "$PROFILE" "$qpid" >/dev/null 2>&1 </dev/null &
@@ -135,7 +145,98 @@ cmd_watch() {
   done
 }
 
+# with_profile ARGS...: load -p PROFILE (or $MQ_PROFILE) and set REST to the other arguments.
+with_profile() {
+  local name="${MQ_PROFILE:-}"
+  REST=()
+  while [ $# -gt 0 ]; do
+    case "$1" in -p|--profile) name="${2:-}"; shift 2 ;; *) REST+=("$1"); shift ;; esac
+  done
+  [ -n "$name" ] || die "no profile: pass -p PROFILE or set MQ_PROFILE"
+  load_profile "$name" || exit $?
+  export PROFILE STATE
+  run_dir >/dev/null; export MQ_RUN
+}
+
+# order_put N: N at the head of the order, merged/closed PRs dropped (one `gh pr list`), under the order lock.
+order_put() {
+  local n="$1" open t
+  open="$(gh pr list -R "$REPO" --state open --limit 500 --json number --jq '.[].number' 2>/dev/null)" \
+    || die "gh pr list failed; the order is unchanged"
+  dir_lock "$MQ_RUN/order.lock" || die "the order lock is held"
+  t="$(mktemp "$MQ_RUN/.order.XXXXXX")"
+  touch "$MQ_RUN/order"
+  { printf '%s\n' "$n"; grep -vxF -- "$n" "$MQ_RUN/order"; } | while read -r p; do
+    [ -n "$p" ] && grep -qxF -- "$p" <<<"$open" && printf '%s\n' "$p"
+  done >"$t"
+  mv "$t" "$MQ_RUN/order"
+  dir_unlock "$MQ_RUN/order.lock"
+}
+
+cmd_requeue() {
+  with_profile "$@"; set -- ${REST[@]+"${REST[@]}"}
+  local wait=""; [ "${1:-}" = --wait ] && { wait=1; shift; }
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || usage
+  local n="$1"
+  if [ -z "$wait" ]; then
+    nohup "$SKILL/bin/mq" requeue -p "$PROFILE" --wait "$n" </dev/null >>"$MQ_RUN/supervisor.log" 2>&1 &
+    echo "requeue $n: waiting for its required checks in the background (pid $!)"; return 0
+  fi
+  local out rc start=$SECONDS
+  while :; do
+    out="$(gh pr checks "$n" -R "$REPO" --required --json bucket --jq '.[].bucket' 2>&1)"; rc=$?
+    if [ "$rc" -eq 0 ] && ! grep -qvx pass <<<"$out"; then break; fi
+    if [ "$rc" -ne 0 ] && grep -qE 'no (required )?checks reported' <<<"$out"; then break; fi
+    [ $((SECONDS - start)) -ge "${REQUEUE_TIMEOUT:-10800}" ] && die "requeue $n: required checks not green after $((SECONDS - start))s"
+    sleep "${POLL:-60}"
+  done
+  order_put "$n"
+  case "$(pget "$n" status)" in reviewing|merging) ;; *) [ -e "$MQ_RUN/inbox/$n.md" ] || pset "$n" status queued ;; esac
+  echo "requeued $n at the head of the order"
+}
+
+cmd_resume() {
+  with_profile "$@"; set -- ${REST[@]+"${REST[@]}"}
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || usage
+  local n="$1" inbox="$MQ_RUN/inbox/$1.md" notes="$MQ_RUN/notes/$1.md"
+  [ -e "$inbox" ] || die "#$n has no inbox entry"
+  [ -s "$notes" ] && [ "$notes" -nt "$inbox" ] || die "write the ruling in $notes first (it must be newer than the inbox entry)"
+  mkdir -p "$MQ_RUN/inbox/done"
+  mv "$inbox" "$MQ_RUN/inbox/done/$n.$(date -u +%Y%m%dT%H%M%SZ).md"
+  pset "$n" status queued; pset "$n" strikes 0
+  echo "resumed $n: back in the order, strikes cleared"
+}
+
+cmd_hold() { # hold|unhold
+  local what="$1"; shift
+  with_profile "$@"; set -- ${REST[@]+"${REST[@]}"}
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || usage
+  touch "$MQ_RUN/held"
+  local t; t="$(mktemp "$MQ_RUN/.held.XXXXXX")"
+  grep -vxF -- "$1" "$MQ_RUN/held" >"$t"
+  [ "$what" = hold ] && printf '%s\n' "$1" >>"$t"
+  mv "$t" "$MQ_RUN/held"; echo "${what}: $1"
+}
+
+cmd_stop_all() {
+  with_profile "$@"; set -- ${REST[@]+"${REST[@]}"}
+  if [ "${1:-}" = --clear ]; then rm -f "$MQ_RUN/STOP_ALL"; echo "kill switch off"
+  else date -u +%Y-%m-%dT%H:%M:%SZ >"$MQ_RUN/STOP_ALL"; echo "kill switch on: $MQ_RUN/STOP_ALL"; fi
+}
+
 case "${1:-}" in
+  supervisor) shift; [ $# -ge 1 ] || usage; load_profile "$1" || exit $?; shift
+    export PROFILE STATE; exec "$SKILL/bin/mqsupervisor" "$@" ;;
+  brief) shift; with_profile "$@"; exec "$SKILL/bin/mqbrief" ${REST[@]+"${REST[@]}"} ;;
+  fix) shift; with_profile "$@"; set -- ${REST[@]+"${REST[@]}"}
+    if [ "${1:-}" = --preflight ]; then exec "$SKILL/adapters/claude/fix.sh" --preflight "$2" "$PROFILE" "$3"; fi
+    exec "$SKILL/adapters/claude/fix.sh" "$PROFILE" "$@" ;;
+  verify-push) shift; with_profile "$@"; exec "$SKILL/bin/mqverify" ${REST[@]+"${REST[@]}"} ;;
+  report-check) shift; exec "$SKILL/bin/mqreport" "$@" ;;
+  requeue) shift; cmd_requeue "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
+  hold|unhold) cmd_hold "$@" ;;
+  stop-all) shift; cmd_stop_all "$@" ;;
   start)  shift; cmd_start "$@" ;;
   add)    shift; cmd_add "$@" ;;
   status) shift; cmd_status "$@" ;;

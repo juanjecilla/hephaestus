@@ -1,0 +1,60 @@
+#!/bin/bash
+# mqreport: check a Fix run's report against its schema (run as `mq report-check FILE PR`).
+#   mqreport FILE PR
+# The report is the seven lines RUNBOOK.md's "Report" names, each exactly once, after the last `pr:` line:
+#   pr: N (must be PR)                 pushed: <7-40 hex sha>|none     replies: <integer>
+#   issues: #N[, #M…]|none             ready-to-restart: yes|no
+#   needs-advice: <text>|none          needs-user: <text>|none
+# Any other `key:` line inside the block, a missing or repeated key, or a value of the wrong shape is
+# malformed. Prints the normalised report (the seven lines, in order) on success.
+# Exit: 0 valid; 1 malformed (the reasons on stderr); 2 bad usage.
+set -u
+f="${1:-}"; pr="${2:-}"
+{ [ -r "$f" ] && [[ "$pr" =~ ^[0-9]+$ ]]; } || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+python3 -I - "$f" "$pr" <<'PY'
+import re, sys
+path, pr = sys.argv[1], sys.argv[2]
+lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+starts = [i for i, l in enumerate(lines) if re.match(r"^\s*pr:", l)]
+errs = []
+if not starts:
+    sys.stderr.write("mqreport: no `pr:` line\n"); sys.exit(1)
+block = lines[starts[-1]:]
+keys = ["pr", "pushed", "replies", "issues", "ready-to-restart", "needs-advice", "needs-user"]
+shape = {
+    "pr": r"[0-9]+",
+    "pushed": r"[0-9a-f]{7,40}|none",
+    "replies": r"[0-9]+",
+    "issues": r"none|#[0-9]+(\s*,\s*#[0-9]+)*",
+    "ready-to-restart": r"yes|no",
+    "needs-advice": r".+",
+    "needs-user": r".+",
+}
+seen = {}
+for l in block:
+    s = l.strip().strip("`")
+    if not s or s.startswith("```"):
+        continue
+    m = re.match(r"^([A-Za-z][A-Za-z-]*):\s*(.*)$", s)
+    if not m:
+        continue
+    k, v = m.group(1), m.group(2).strip()
+    if k not in shape:
+        errs.append("unknown key %r" % k); continue
+    if k in seen:
+        errs.append("%s appears twice" % k); continue
+    seen[k] = v
+for k in keys:
+    if k not in seen:
+        errs.append("%s is missing" % k)
+    elif not re.fullmatch(shape[k], seen[k]):
+        errs.append("%s has a malformed value %r" % (k, seen[k][:80]))
+if "pr" in seen and seen["pr"] != pr:
+    errs.append("pr is %s, not %s" % (seen["pr"], pr))
+if errs:
+    for e in errs:
+        sys.stderr.write("mqreport: %s\n" % e)
+    sys.exit(1)
+for k in keys:
+    print("%s: %s" % (k, seen[k]))
+PY

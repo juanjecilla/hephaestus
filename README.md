@@ -30,7 +30,7 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 | [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks. On each stop or finish an agent run reads [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md), fixes what it can, restarts the queue or asks you. Runs headless on Claude Code through an adapter; the runbook is portable | bash, gh, jq, and for the agent runs `claude` |
 | [`coderabbit-pre-review`](skills/coderabbit-pre-review) | deterministic checks over a branch's diff for the findings that send PRs back for another round (git paths without `-z`, unpaginated reads, swallowed failures, locale and store-listing parity, migration numbers, test names, docs and PR-text drift), plus a checklist for the judgement calls. The queue's Preflight runs it | git, python3, jq |
 
-[`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session.
+[`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session; [`docs/adr/0002-supervisor-headless-guards.md`](docs/adr/0002-supervisor-headless-guards.md) records the supervisor, the guards on its headless Fix runs, skip-ahead and the per-repository window.
 
 ### Merge queue: usage
 
@@ -42,6 +42,11 @@ skills/coderabbit-merge-queue/bin/mq start myrepo 620 624 base:648 593   # start
 skills/coderabbit-merge-queue/bin/mq add myrepo 640                     # add PRs to a running queue
 skills/coderabbit-merge-queue/bin/mq status myrepo                      # verdict and the end of state.md
 skills/coderabbit-merge-queue/bin/mq answer myrepo "option a"           # answer a BLOCKED question
+
+# or the supervisor: no agent between stops, guarded Fix runs, an inbox per PR (RUNBOOK.md "Supervisor")
+skills/coderabbit-merge-queue/bin/mq supervisor myrepo 620 624 593      # run as a tracked background command
+MQ_PROFILE=myrepo skills/coderabbit-merge-queue/bin/mq resume 624       # after writing the ruling in notes/624.md
+MQ_PROFILE=myrepo skills/coderabbit-merge-queue/bin/mq stop-all         # the kill switch
 ```
 
 State is in `~/.local/state/mq/<profile>/` (`state.md`, `runs.log`, the queue's exit record); frozen copies of the scripts run from `~/.cache/merge-queue-run/`.
@@ -59,7 +64,7 @@ Claude Code:
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, and the pair `coderabbit-merge-queue` / `coderabbit-pre-review`: the queue's Preflight runs `prereview`, and `prereview` reads the Policy with the queue's `bin/mqpolicy` (without it, it runs its default checks). Copy both.
 
-Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight and pre-review suites too).
+Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight, supervisor and pre-review suites too).
 
 ## Try it in two minutes
 
