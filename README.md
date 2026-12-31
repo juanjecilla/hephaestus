@@ -36,6 +36,9 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 ```bash
 # once: a profile for your repo (see skills/coderabbit-merge-queue/profiles/example.env)
 mkdir -p ~/.config/mq/profiles && cp skills/coderabbit-merge-queue/profiles/example.env ~/.config/mq/profiles/myrepo.env
+# then edit it: REPO (owner/name), BASE_BRANCH, REPO_DIR (your checkout), BUILD_ALLOW and BUILD_CMD.
+# The copy still says REPO=owner/repo; a queue started from it would run against that.
+${EDITOR:-vi} ~/.config/mq/profiles/myrepo.env
 
 skills/coderabbit-merge-queue/bin/mq start myrepo 620 624 base:648 593   # start the queue
 skills/coderabbit-merge-queue/bin/mq add myrepo 640                     # add PRs to a running queue
@@ -43,7 +46,7 @@ skills/coderabbit-merge-queue/bin/mq status myrepo                      # verdic
 skills/coderabbit-merge-queue/bin/mq answer myrepo "option a"           # answer a BLOCKED question
 ```
 
-State is in `~/.local/state/mq/<profile>/` (`state.md`, `runs.log`, the queue's exit record); frozen copies of the scripts run from `~/.cache/merge-queue-run/`.
+State is in `~/.local/state/mq/<profile>/` (`state.md`, `runs.log`, `notify.log`, the queue's exit record); frozen copies of the scripts run from `~/.cache/merge-queue-run/`. Agent runs need Claude Code 2.1.314 or later. Notifications go to `notify.log` and, where it exists, `osascript` (macOS) or `notify-send`.
 
 Also: [`snippets/AGENTS-agent-workflow.md`](snippets/AGENTS-agent-workflow.md) (git, review, bot-PR and release-train rules for agents, to paste into your `AGENTS.md`), [`snippets/AGENTS-a11y.md`](snippets/AGENTS-a11y.md) (rules to paste into your `AGENTS.md`) and [`snippets/gemini-prompts.md`](snippets/gemini-prompts.md) (the same workflow for Gemini in Android Studio).
 

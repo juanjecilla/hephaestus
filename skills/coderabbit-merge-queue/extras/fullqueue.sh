@@ -13,17 +13,21 @@ if [ "${QUEUE_TRACKED:-}" != 1 ] && [ "${QUEUE_DETACHED_OK:-}" != 1 ]; then
   echo "never nohup/& (its STOP would fire no notification). QUEUE_DETACHED_OK=1 overrides on purpose." >&2
   exit 2
 fi
-R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
-BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBranchRef.name)}"
-export REPO="$R"
-steps=("$@")
 # What this process printed, so the exit record can name the STOP line.
 EXIT_FILE="${QUEUE_EXIT_FILE:-$D/last-exit}"
+# The running record goes first, before any network call: `mq start` waits for this pid to show
+# up here before it lets anything else look at the queue (docs/adr/0002).
+printf 'status=running\npid=%s\nat=%s\n' "$$" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
+R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
+BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBranchRef.name)}"
+# Every gh call below, and the ones chain.sh/nextpr.sh/fullreview.sh make, goes to R.
+export REPO="$R" GH_REPO="$R"
+steps=("$@")
 LOG="$(mktemp)"; trap 'rm -f "$LOG"' EXIT
 set -o pipefail
 say() { echo "$*" | tee -a "$LOG"; }
 record_exit() { # status remaining
-  printf 'status=%s\nat=%s\nstop=%s\nremaining=%s\n' "$1" "$(date -u +%FT%TZ)" \
+  printf 'status=%s\npid=%s\nat=%s\nstop=%s\nremaining=%s\n' "$1" "$$" "$(date -u +%FT%TZ)" \
     "$(grep '^STOP' "$LOG" | tail -1)" "$2" >"$EXIT_FILE"
   notify "$1" "$2"
 }
@@ -44,7 +48,6 @@ notify() { # status remaining
 if [ "${QUEUE_NO_CAFFEINATE:-}" != 1 ] && command -v caffeinate >/dev/null 2>&1; then
   caffeinate -i -w "$$" >/dev/null 2>&1 &
 fi
-printf 'status=running\npid=%s\nat=%s\n' "$$" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
 for i in "${!steps[@]}"; do
   s=${steps[$i]}
   case "$s" in
@@ -65,7 +68,13 @@ for i in "${!steps[@]}"; do
       fi ;;
     close:*)
       IFS=: read -r _ n m <<<"$s"
-      gh pr close "$n" --repo "$R" --comment "Superseded by #$m." >/dev/null && say "closed $n" ;;
+      # A PR closed by hand (or by an earlier queue) is done too.
+      if [ "$(gh pr view "$n" --repo "$R" --json state -q .state 2>/dev/null)" = CLOSED ] \
+        || gh pr close "$n" --repo "$R" --comment "Superseded by #$m." >/dev/null; then
+        say "closed $n"
+      else
+        say "STOP $n: could not close (superseded by #$m)"; false
+      fi ;;
     *) "$D/chain.sh" "$s" | tee -a "$LOG" ;;
   esac || { say "REMAINING: ${steps[*]:$i}"; record_exit stopped "${steps[*]:$i}"; exit 1; }
 done

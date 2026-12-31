@@ -18,25 +18,40 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
 
 1. **Load the profile and the state** (`bin/mqlib.sh`'s `load_profile`). State lives in
    `~/.local/state/mq/<profile>/`; never write anywhere else.
-2. **Take the profile lock** (`take_lock` in `bin/mqlib.sh`, a `mkdir` lock) before it starts
-   anything, and release it on exit. Two events must never run at once. A run that calls `mq`
-   has `MQ_LOCK_OWNER` set so `mq` does not wait on its own lock. If the lock stays held past
-   `LOCK_WAIT`, exit 75 and log the skip; do not run.
+2. **Take the profile lock** (`take_lock` in `bin/mqlib.sh`; the protocol is in
+   [docs/adr/0002](../../../docs/adr/0002-profile-lock-and-queue-registration.md)) before it
+   starts anything, and release it on exit. Two events must never run at once. A run that calls
+   `mq` has `MQ_LOCK_OWNER` set to the lock's token so `mq` does not wait on its own lock. If
+   the lock stays held past `LOCK_WAIT`, exit 75, log the skip and notify the person
+   (`notify_user`): nothing else tells them the queue is still stopped. Do not run.
+   Then **read the strikes and check the event** under the lock: an event whose record no
+   longer matches (`status.sh` verdict, and for a stop the record's `stop=` line) is stale, so
+   log it, write a `STALE:` line and run nothing.
 3. **Run `RUNBOOK.md` headless**, as the agent's instructions, with the event, the profile, the
    state path, the run copy and a worktree in the prompt. It must be a single non-interactive
    invocation that exits when the run is done.
 4. **Not bypass permissions.** Use the harness's own allowlist and a mode in which anything not
    allowed is denied rather than asked. No "skip all permissions" flag, ever. Allow the build
-   commands the profile names (`BUILD_ALLOW`), `gh`, `git`, `jq`, `mq` and the read tools, and
-   nothing else. Give it no MCP servers and no ambient configuration.
-5. **Choose the model from strikes** the way the Claude adapter does: a cheap model for the first
-   stops on a PR, the strong one from the second, and BLOCKED from the third; a `needs-advice`
-   on the cheap model runs once more on the strong one. The rule is in RUNBOOK.md ("Model and
-   strikes"); an adapter for another harness keeps it, with that harness's model names.
-6. **Bound the run in wall-clock time** (`MQ_RUN_TIMEOUT`). A timed-out run is BLOCKED, not retried.
+   commands the profile names (`BUILD_ALLOW`, which must also cover `BUILD_CMD` and every
+   `REGEN_*` recipe), `gh`, `git`, `jq`, `mq` and the read tools, and nothing else. Give it no
+   MCP servers and no ambient configuration: no user, project or local settings file, hook or
+   allow rule may apply. Set `GH_REPO` to the profile's `REPO`.
+5. **Choose the model from strikes** the way the Claude adapter does. A strike is an earlier
+   first-attempt stop run on the same PR in `runs.log`. The first and second stops on a PR
+   (strikes 0 and 1) use the cheap model, the third (strike 2) the strong one, and the fourth
+   (strike 3) is BLOCKED without a run. A PR whose last run returned `needs-advice` goes to the
+   strong model, or to BLOCKED if that run already was the strong one. Within one event, of any
+   type, a `needs-advice` on the cheap model runs once more (attempt 2) on the strong one. The
+   rule is in RUNBOOK.md ("Model and strikes"); an adapter for another harness keeps it, with
+   that harness's model names.
+6. **Bound the run in wall-clock time** (`MQ_RUN_TIMEOUT`), and make the bound hold: TERM the
+   run's whole process group, then KILL it after a grace (`MQ_KILL_GRACE`) if it is still there
+   (`run_with_timeout` does both). A timed-out run is BLOCKED, not retried.
 7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.
-8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, or runs out of
-   escalation, and tell them (a notification). Leave the queue stopped.
+8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, leaves no
+   report (none of the report, `BLOCKED:` or `STALE:` in its part of `state.md`), its worktree
+   cannot be prepared, or it runs out of escalation, and tell them (`notify_user`: a line in
+   `notify.log`, plus a desktop notification where one exists). Leave the queue stopped.
 9. **Return quickly to the queue** if it was started from a notify hook: launch the run detached,
    so the queue's own exit is not held up. The queue never waits for an agent.
 
@@ -57,5 +72,7 @@ the queue scripts, which are frozen per start in `~/.cache/merge-queue-run/`.
 
 [claude/run.sh](claude/run.sh) runs `claude -p` with `--settings` pointing at a per-state copy
 of [claude/settings.json](claude/settings.json) with the profile's `BUILD_ALLOW` added,
+`--setting-sources ""` (so no user, project or local settings file is read),
 `--strict-mcp-config`, `--permission-mode dontAsk` and `--no-session-persistence`, from the
-worktree. Its tests use `extras/test/fake-claude`.
+worktree. It needs Claude Code 2.1.314 or later, the first that keeps the left-out settings
+files out entirely, and blocks on an older one. Its tests use `extras/test/fake-claude`.

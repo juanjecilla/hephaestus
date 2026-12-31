@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests for the merge-queue scripts, against a fake `gh` (test/fake-gh) and JSON fixtures.
 #   extras/test/queue-test.sh
+# shellcheck disable=SC2016  # hooks and fake scripts are single-quoted so the child shell expands them
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; X="$(dirname "$HERE")"
 pass=0; fail=0
@@ -17,7 +18,7 @@ trap 'rm -rf "${TMPS[@]}"' EXIT
 setup() {
   FAKE_DIR="$(mktemp -d)"; export FAKE_DIR; TMPS+=("$FAKE_DIR")
   mkdir "$FAKE_DIR/bin"; ln -s "$HERE/fake-gh" "$FAKE_DIR/bin/gh"
-  export PATH="$FAKE_DIR/bin:$PATH" POLL=0 RESOLVE_WAIT=0 REVIEW_WAIT=2 CHECKS_TIMEOUT=60 RETARGET_WAIT=0 MARGIN=0 RATE_MARGIN=0 MERGEABLE_POLL=0 STAMP="$FAKE_DIR/stamp" QUEUE_TRACKED=1 QUEUE_NOTIFY_CMD= QUEUE_EXIT_FILE="$FAKE_DIR/last-exit" QUEUE_NO_CAFFEINATE=1
+  export PATH="$FAKE_DIR/bin:$PATH" POLL=0 RESOLVE_WAIT=0 REVIEW_WAIT=2 CHECKS_TIMEOUT=60 RETARGET_WAIT=0 MARGIN=0 RATE_MARGIN=0 MERGEABLE_POLL=0 STAMP="$FAKE_DIR/stamp" QUEUE_TRACKED=1 QUEUE_NOTIFY_CMD='' QUEUE_EXIT_FILE="$FAKE_DIR/last-exit" QUEUE_NO_CAFFEINATE=1
   echo '{"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}}' >"$FAKE_DIR/repo.json"
 }
 # pr N STATE [DECISION] [BASE] [COMMENT_BODY]
@@ -29,6 +30,8 @@ pr() {
 J
 }
 checks() { echo "$2" >"$FAKE_DIR/checks-$1${3:+.$3}.json"; }
+# wait_for FILE TEXT: up to ~10 s
+wait_for() { local _; for _ in $(seq 1 100); do grep -qF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 REQ_PASS='[{"name":"build","bucket":"pass","required":true}]'
 DEPENDABOT_QUEUED='{"name":".github/dependabot.yml","bucket":"pending","required":false}'
 
@@ -37,7 +40,7 @@ setup; pr 1 APPROVED; checks 1 "[{\"name\":\"build\",\"bucket\":\"pass\",\"requi
 out="$(cd / && "$X/fullreview.sh" 1 "$SINCE")"
 expect_has "an approved PR merges although a check nothing requires never leaves the queue (#648)" "$out" "merged 1"
 expect_file "and the merge was asked for" "$FAKE_DIR/merged-1"
-expect_has "it asks gh for the required checks only" "$(cat "$FAKE_DIR/log")" "pr checks 1 --required"
+expect_has "it asks gh for the required checks only" "$(cat "$FAKE_DIR/log")" "pr checks 1 --repo o/r --required"
 expect_none "and never watches the queued one" "$FAKE_DIR/stalled"
 
 setup; pr 2 APPROVED; checks 2 '[{"name":"build","bucket":"fail","required":true}]'
@@ -78,7 +81,7 @@ approved_later() { echo "{\"reviews\":[{\"author\":{\"login\":\"coderabbitai\"},
 setup; limited 40 "0 seconds"; approved_later 40; checks 40 "$REQ_PASS"
 out="$(RATE_MARGIN=0 "$X/fullreview.sh" 40 "$SINCE")"
 expect_has "a rate limit with seconds to go is sat out and asked again (#588)" "$out" "merged 40"
-expect_has "with a new request" "$(cat "$FAKE_DIR/log")" "pr comment 40 --body @coderabbitai full review"
+expect_has "with a new request" "$(cat "$FAKE_DIR/log")" "pr comment 40 --repo o/r --body @coderabbitai full review"
 expect_has "which is recorded for the next window" "$(cat "$FAKE_DIR/stamp" 2>/dev/null)" "$(date +%s | cut -c1-6)"
 
 setup; limited 41 "47 minutes"; checks 41 "$REQ_PASS"
@@ -136,6 +139,29 @@ out="$(REVIEW_WAIT=1 "$X/fullreview.sh" 50 2000-01-01T00:00:00Z)"
 expect_has "an approval replaced by a later review stops before merging (#563)" "$out" "STOP 50: review state=CHANGES_REQUESTED (a later review replaced the approval)"
 expect "and nothing is merged" "$([ -e "$FAKE_DIR/merged-50" ] && echo yes || echo no)" "no"
 
+echo "every gh call goes to the profile's repository"
+setup; pr 80 APPROVED; checks 80 "$REQ_PASS"
+out="$(cd / && GH_REPO=other/elsewhere REPO=o/r "$X/fullreview.sh" 80 "$SINCE")"
+expect_has "fullreview.sh merges" "$out" "merged 80"
+expect "and names the repository on every pr call, whatever the caller's GH_REPO" \
+  "$(grep '^pr ' "$FAKE_DIR/log" | grep -vc -- '--repo o/r')" "0"
+
+setup; pr 81 APPROVED develop
+GH_REPO=other/elsewhere REPO=o/r BASE_BRANCH=develop "$X/fullqueue.sh" base:81 >/dev/null 2>&1
+expect "the queue exports the profile's repository as GH_REPO to every gh it runs" \
+  "$(sort -u "$FAKE_DIR/gh-repo-env" | tr '\n' ' ')" "o/r "
+
+echo "fullqueue.sh close"
+setup; pr 82 APPROVED; touch "$FAKE_DIR/fail-close"
+out="$("$X/fullqueue.sh" close:82:83 2>&1)"
+expect_has "a close that fails stops with a STOP line" "$out" "STOP 82: could not close"
+expect_has "which the exit record names, so the stop reaches the adapter as a stop" "$(cat "$FAKE_DIR/last-exit")" "stop=STOP 82: could not close"
+
+setup; pr 84 APPROVED; jq '.state = "CLOSED"' "$FAKE_DIR/pr-84.json" >"$FAKE_DIR/t" && mv "$FAKE_DIR/t" "$FAKE_DIR/pr-84.json"
+out="$("$X/fullqueue.sh" close:84:85 2>&1)"
+expect_has "a PR already closed counts as closed" "$out" "closed 84"
+expect "without closing it again" "$(grep -c 'pr close 84' "$FAKE_DIR/log")" "0"
+
 echo "fullqueue.sh exit record"
 setup; pr 60 APPROVED APPROVED feat/x; touch "$FAKE_DIR/fail-edit"
 BASE_BRANCH=develop "$X/fullqueue.sh" base:60 >/dev/null 2>&1
@@ -189,7 +215,8 @@ expect_has "QUEUE_DETACHED_OK=1 lets a deliberate detached start through" "$out"
 
 setup; pr 72 APPROVED develop
 printf '#!/bin/bash\nprintf "%%s\\n" "$@" >"$FAKE_DIR/caffeinate-args"\n' >"$FAKE_DIR/bin/caffeinate"; chmod +x "$FAKE_DIR/bin/caffeinate"
-QUEUE_NO_CAFFEINATE= BASE_BRANCH=develop "$X/fullqueue.sh" base:72 >/dev/null 2>&1; sleep 0.3
+QUEUE_NO_CAFFEINATE='' BASE_BRANCH=develop "$X/fullqueue.sh" base:72 >/dev/null 2>&1
+wait_for "$FAKE_DIR/caffeinate-args" "-w"   # a background child: poll, a fixed pause flaked under load
 args="$(cat "$FAKE_DIR/caffeinate-args" 2>/dev/null)"
 expect_has "the queue asks caffeinate to keep the Mac awake (idle sleep stalls its waits)" "$args" "-i"
 expect_has "for as long as the queue's own process lives" "$args" "-w"
@@ -265,6 +292,11 @@ setup; pr 34 APPROVED; fresh 34; checks 34 "$REQ_PASS"; rm -f "$FAKE_DIR/stamp"
 start=$SECONDS; "$X/nextpr.sh" 34 2 >/dev/null
 expect "with no record of a request it waits the whole window" "$(( SECONDS - start >= 2 ))" "1"
 
+setup; pr 39 APPROVED; jq '.state = "MERGED"' "$FAKE_DIR/pr-39.json" >"$FAKE_DIR/t" && mv "$FAKE_DIR/t" "$FAKE_DIR/pr-39.json"
+out="$("$X/nextpr.sh" 39 3600)"
+expect "a PR that already merged (a queue stopped mid-merge) is reported merged" "$out" "merged 39"
+expect "and nothing is done to it: no update, no review request" "$(grep -cE 'pr (update-branch|ready|comment) 39' "$FAKE_DIR/log")" "0"
+
 echo "chain.sh"
 setup; lone="$(mktemp -d)"; TMPS+=("$lone"); cp "$X/chain.sh" "$lone/"
 out="$("$lone/chain.sh" 16)"
@@ -299,104 +331,232 @@ out="$(SLEEP_SCALE=0 REPO=o/r "$Q" 23)"
 expect "queue.sh stops on changes requested" "$out" "STOP 23: review state=CHANGES_REQUESTED inline=0"
 
 # ---- mq, the Claude adapter, the lock ----------------------------------------------------
-ADAPTER="$(dirname "$X")/adapters/claude/run.sh"
-MQ="$(dirname "$X")/bin/mq"
+SKILL_DIR="$(dirname "$X")"
+ADAPTER="$SKILL_DIR/adapters/claude/run.sh"
+MQ="$SKILL_DIR/bin/mq"
+LIB="$SKILL_DIR/bin/mqlib.sh"
 mq_setup() {
   setup
   mkdir -p "$FAKE_DIR/profiles" "$FAKE_DIR/wt"
+  git init -q "$FAKE_DIR/wt"
   cp "$HERE/fake-claude" "$FAKE_DIR/bin/claude"; chmod +x "$FAKE_DIR/bin/claude"
-  printf 'REPO=o/r\nBASE_BRANCH=develop\nBUILD_ALLOW="./gradlew:*"\nCOPY_FILES=""\n' >"$FAKE_DIR/profiles/muviss-test.env"
+  printf '#!/bin/bash\n' >"$FAKE_DIR/bin/osascript"; chmod +x "$FAKE_DIR/bin/osascript"   # no real banners
+  printf 'REPO=o/r\nBASE_BRANCH=develop\nBUILD_ALLOW="./gradlew:*"\nCOPY_FILES=""\n' >"$FAKE_DIR/profiles/mq-test.env"
   export MQ_PROFILE_DIR="$FAKE_DIR/profiles" MQ_STATE_HOME="$FAKE_DIR/state" MQ_CACHE_HOME="$FAKE_DIR/cache" \
-    MQ_WORKTREE="$FAKE_DIR/wt" MQ_WATCH_INTERVAL=1 LOCK_WAIT=20 WINDOW=0 MQ_RUN_TIMEOUT=20 FAKE_CLAUDE_OUTCOME=ok
-  unset FAKE_CLAUDE_SLEEP
-  STATE_DIR="$FAKE_DIR/state/muviss-test"
+    MQ_WORKTREE="$FAKE_DIR/wt" MQ_WATCH_INTERVAL=1 LOCK_WAIT=20 WINDOW=0 MQ_RUN_TIMEOUT=20 MQ_KILL_GRACE=2 \
+    FAKE_CLAUDE_OUTCOME=ok
+  unset FAKE_CLAUDE_SLEEP FAKE_CLAUDE_VERSION MQ_LOCK_BREAK_PAUSE REPO_DIR
+  STATE_DIR="$FAKE_DIR/state/mq-test"; mkdir -p "$STATE_DIR"
 }
-# wait_for FILE TEXT: up to ~10 s
-wait_for() { local i; for i in $(seq 1 100); do grep -qF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 claude_calls() { cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0; }
+# rec_stop "STOP N: reason": the record a queue leaves when it stops there
+rec_stop() { printf 'status=stopped\npid=999999\nat=2026-12-12T00:00:00Z\nstop=%s\nremaining=%s\n' "$1" "${2:-}" >"$STATE_DIR/last-exit"; }
+rec_done() { printf 'status=done\npid=999999\nat=2026-12-12T00:00:00Z\nstop=\nremaining=\n' >"$STATE_DIR/last-exit"; }
+# stop_event "STOP N: reason" [LEFT]: the record, then the adapter on the queue's message
+stop_event() { rec_stop "$1" "${2:-}"; "$ADAPTER" mq-test "$1${2:+ (left: $2)}" </dev/null; }
+# skill_copy: a copy of the skill whose scripts a test may replace
+skill_copy() { local c; c="$(mktemp -d)"; TMPS+=("$c"); cp -R "$SKILL_DIR/." "$c/"; echo "$c"; }
+# holder NAME HOLD: takes the profile lock, logs "start NAME"/"end NAME" around a HOLD-second hold
+holder() {
+  bash -c '. "$1"; load_profile mq-test; take_lock || { echo "nolock $2" >>"$FAKE_DIR/lock.log"; exit 1; }
+    echo "start $2" >>"$FAKE_DIR/lock.log"; sleep "$3"; echo "end $2" >>"$FAKE_DIR/lock.log"; release_lock' _ "$LIB" "$1" "$2"
+}
 
 echo "adapter: run.sh"
 mq_setup
-"$ADAPTER" muviss-test "STOP 12: CI failing (left: 12 13)" </dev/null
+stop_event "STOP 12: CI failing" "12 13"
 expect "one claude run for one stop" "$(claude_calls)" "1"
 args="$(cat "$FAKE_DIR/claude-args-1")"
 expect_has "the first strike runs on the cheap model" "$args" "haiku"
 expect_has "with the adapter's allowlist" "$args" "--settings"
+expect "and no settings file but that one (no user, project or local settings)" \
+  "$(grep -A1 -x -- '--setting-sources' "$FAKE_DIR/claude-args-1" | sed -n 2p | wc -c | tr -d ' ')" "1"
 expect_has "and no MCP servers" "$args" "--strict-mcp-config"
 expect_has "in dontAsk mode, which denies what is not allowed" "$args" "dontAsk"
 expect "never bypassing permissions" "$(grep -ci 'bypass\|dangerously' "$FAKE_DIR/claude-args-1" "$STATE_DIR/run-settings.json" | awk -F: '{s+=$2} END{print s}')" "0"
 prompt="$(cat "$FAKE_DIR/claude-prompt-1")"
 expect_has "the prompt is RUNBOOK.md" "$prompt" "# Merge-queue runbook"
-expect_has "and names the profile, the event and the model" "$prompt" "EVENT=stop PROFILE=muviss-test MODEL=haiku"
+expect_has "and names the profile, the event and the model" "$prompt" "EVENT=stop PROFILE=mq-test MODEL=haiku"
 expect_has "and the stop line" "$prompt" "STOP 12: CI failing"
 expect_has "the allowlist adds the profile's build command" "$(cat "$STATE_DIR/run-settings.json")" "Bash(./gradlew:*)"
 expect_has "the adapter writes one line to runs.log" "$(cat "$STATE_DIR/runs.log")" "event=stop pr=12 model=haiku attempt=1 outcome=ok"
 expect_has "the report from the run lands in state.md" "$(cat "$STATE_DIR/state.md")" "ready-to-restart: yes"
 expect_has "the run is told where mq is" "$(cat "$FAKE_DIR/claude-env-1")" "PATH_HAS_MQ=yes"
+expect_has "and its gh calls go to the profile's repository" "$(cat "$FAKE_DIR/claude-env-1")" "GH_REPO=o/r"
+expect_has "every notification is also written to notify.log" "$(cat "$STATE_DIR/notify.log")" "Merge queue mq-test: STOP 12: CI failing"
+
+echo "adapter: a stale event runs nothing"
+mq_setup; rec_done
+"$ADAPTER" mq-test "STOP 12: CI failing (left: 12)" </dev/null
+expect "a stop event when the record says DONE starts no run" "$(claude_calls)" "0"
+expect_has "and says why in state.md" "$(cat "$STATE_DIR/state.md")" "STALE: STOP 12: CI failing"
+expect_has "and in runs.log" "$(cat "$STATE_DIR/runs.log")" "outcome=stale"
+mq_setup; rec_stop "STOP 8: merge refused" "8 9"
+"$ADAPTER" mq-test "STOP 7: CI failing (left: 7 8 9)" </dev/null
+expect "a stop on PR A delivered after the queue stopped on PR B starts no run" "$(claude_calls)" "0"
+mq_setup; rec_stop "STOP 7: CI failing" "7"
+"$ADAPTER" mq-test "STOP 7: CI failing before review (no review spent) (left: 7)" </dev/null
+expect "nor does another stop line on the same PR" "$(claude_calls)" "0"
 
 echo "adapter: model escalation by strikes"
 mq_setup
-for _ in 1 2; do "$ADAPTER" muviss-test "STOP 30: CI failing" </dev/null; done
+for _ in 1 2; do stop_event "STOP 30: CI failing"; done
 expect "strikes 0 and 1 run on haiku" "$(grep -lx haiku "$FAKE_DIR/claude-args-1" "$FAKE_DIR/claude-args-2" | wc -l | tr -d ' ')" "2"
-"$ADAPTER" muviss-test "STOP 30: CI failing" </dev/null
+stop_event "STOP 30: CI failing"
 expect_has "strike 2 runs on opus" "$(cat "$FAKE_DIR/claude-args-3")" "opus"
-"$ADAPTER" muviss-test "STOP 30: CI failing" </dev/null
+stop_event "STOP 30: CI failing"
 expect "strike 3 is blocked without a run" "$(claude_calls)" "3"
 expect_has "and writes BLOCKED for a person" "$(cat "$STATE_DIR/state.md")" "BLOCKED: PR 30 stopped the queue 3 times"
 
+echo "adapter: strikes are read under the lock"
+mq_setup; export FAKE_CLAUDE_SLEEP=2
+printf 'ts=x event=stop pr=80 model=haiku attempt=1 outcome=ok\nts=x event=stop pr=80 model=haiku attempt=1 outcome=ok\n' >"$STATE_DIR/runs.log"
+rec_stop "STOP 80: CI failing"
+"$ADAPTER" mq-test "STOP 80: CI failing" </dev/null & a=$!
+sleep 0.5
+"$ADAPTER" mq-test "STOP 80: CI failing" </dev/null & b=$!
+wait "$a" "$b"
+expect "an event that waited for the third strike's run sees it, and blocks instead of running" "$(claude_calls)" "1"
+expect_has "the first ran on opus" "$(cat "$FAKE_DIR/claude-args-1")" "opus"
+expect_has "the second wrote BLOCKED" "$(cat "$STATE_DIR/state.md")" "BLOCKED: PR 80 stopped the queue 3 times"
+unset FAKE_CLAUDE_SLEEP
+
 echo "adapter: needs-advice escalates once, then blocks"
 mq_setup; export FAKE_CLAUDE_OUTCOME=needs-advice
-"$ADAPTER" muviss-test "STOP 20: review state=CHANGES_REQUESTED inline=1" </dev/null
+stop_event "STOP 20: review state=CHANGES_REQUESTED inline=1"
 expect "haiku then opus: two runs for one event" "$(claude_calls)" "2"
 expect_has "the second is on opus" "$(cat "$FAKE_DIR/claude-args-2")" "opus"
 expect_has "runs.log records the escalation as attempt 2" "$(cat "$STATE_DIR/runs.log")" "pr=20 model=opus attempt=2 outcome=needs-advice"
 expect_has "opus returning needs-advice blocks" "$(cat "$STATE_DIR/state.md")" "BLOCKED: opus returned needs-advice"
+mq_setup; rec_done; export FAKE_CLAUDE_OUTCOME=needs-advice
+"$ADAPTER" mq-test "Merge queue: all done" </dev/null
+expect "a done run that needs advice runs again too" "$(claude_calls)" "2"
+expect_has "and the second attempt is on opus, not the cheap model again" "$(cat "$FAKE_DIR/claude-args-2")" "opus"
 export FAKE_CLAUDE_OUTCOME=ok
 
 echo "adapter: needs-user blocks at once"
 mq_setup; export FAKE_CLAUDE_OUTCOME=needs-user
-"$ADAPTER" muviss-test "STOP 21: merge refused" </dev/null
+stop_event "STOP 21: merge refused"
 expect "one run, no escalation" "$(claude_calls)" "1"
 expect_has "the question goes to state.md as BLOCKED" "$(cat "$STATE_DIR/state.md")" "BLOCKED: which branch should win?"
 export FAKE_CLAUDE_OUTCOME=ok
 
+echo "adapter: a run must leave a report"
+mq_setup; export FAKE_CLAUDE_OUTCOME=silent
+stop_event "STOP 22: CI failing"
+expect_has "a run that exits 0 and writes nothing is no success" "$(cat "$STATE_DIR/runs.log")" "outcome=no-report"
+expect_has "it blocks for a person" "$(cat "$STATE_DIR/state.md")" "exited without a report"
+mq_setup; export FAKE_CLAUDE_OUTCOME=stale
+stop_event "STOP 23: CI failing"
+expect_has "a run that found the event stale and said so is fine" "$(cat "$STATE_DIR/runs.log")" "outcome=stale"
+expect "and blocks nothing" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+export FAKE_CLAUDE_OUTCOME=ok
+
 echo "adapter: done runs on haiku and carries the done prompt"
-mq_setup
-"$ADAPTER" muviss-test "Merge queue: all done" </dev/null
+mq_setup; rec_done
+"$ADAPTER" mq-test "Merge queue: all done" </dev/null
 expect_has "done is a haiku run" "$(cat "$FAKE_DIR/claude-args-1")" "haiku"
 expect_has "and says so in the prompt" "$(cat "$FAKE_DIR/claude-prompt-1")" "EVENT=done"
 
+echo "adapter: the worktree must be a checkout"
+mq_setup; mkdir -p "$FAKE_DIR/not-a-repo"; export REPO_DIR="$FAKE_DIR/not-a-repo" MQ_WORKTREE="$FAKE_DIR/new-wt"
+stop_event "STOP 24: CI failing"
+expect "a worktree that cannot be created starts no run" "$(claude_calls)" "0"
+expect_has "and blocks with what failed" "$(cat "$STATE_DIR/state.md")" "could not prepare its worktree: git fetch in $FAKE_DIR/not-a-repo failed"
+expect_none "with no stand-in directory made for it" "$FAKE_DIR/new-wt/.git"
+unset REPO_DIR
+mq_setup; mkdir -p "$FAKE_DIR/wt/plain"; export MQ_WORKTREE="$FAKE_DIR/wt/plain"   # inside another repo
+stop_event "STOP 25: CI failing"
+expect "an existing MQ_WORKTREE that is not a checkout of its own starts no run either" "$(claude_calls)" "0"
+expect_has "and says so" "$(cat "$STATE_DIR/state.md")" "is not a git checkout"
+
+echo "adapter: claude must be new enough to keep ambient settings out"
+mq_setup; export FAKE_CLAUDE_VERSION=2.1.200
+stop_event "STOP 26: CI failing"
+expect "an older claude starts no run" "$(claude_calls)" "0"
+expect_has "and blocks with the version it needs" "$(cat "$STATE_DIR/state.md")" "older than 2.1.314"
+unset FAKE_CLAUDE_VERSION
+
 echo "adapter: a run past its timeout is killed and blocks"
 mq_setup; export FAKE_CLAUDE_OUTCOME=sleep MQ_RUN_TIMEOUT=1
-start=$SECONDS; "$ADAPTER" muviss-test "STOP 40: CI failing" </dev/null; elapsed=$((SECONDS - start))
+start=$SECONDS; stop_event "STOP 40: CI failing"; elapsed=$((SECONDS - start))
 expect "the timeout is enforced (run returns within 10 s)" "$([ "$elapsed" -lt 10 ] && echo yes || echo no)" "yes"
 expect_has "runs.log says timeout" "$(cat "$STATE_DIR/runs.log")" "outcome=timeout"
 expect_has "and state.md says it blocked" "$(cat "$STATE_DIR/state.md")" "ran past 1s"
-export FAKE_CLAUDE_OUTCOME=ok MQ_RUN_TIMEOUT=20
+mq_setup; export FAKE_CLAUDE_OUTCOME=ignore-term MQ_RUN_TIMEOUT=1 MQ_KILL_GRACE=1
+start=$SECONDS; stop_event "STOP 41: CI failing"; elapsed=$((SECONDS - start))
+expect "a run that ignores SIGTERM is killed after the grace (returns within 10 s)" "$([ "$elapsed" -lt 10 ] && echo yes || echo no)" "yes"
+expect_has "and still counts as a timeout, not an error" "$(cat "$STATE_DIR/runs.log")" "pr=41 model=haiku attempt=1 outcome=timeout"
+expect_none "and the lock is released" "$STATE_DIR/run.lock"
+mq_setup; export FAKE_CLAUDE_OUTCOME=spawn-child MQ_RUN_TIMEOUT=1
+stop_event "STOP 42: CI failing"; sleep 0.5
+expect "a child the run started is stopped with it" "$(kill -0 "$(cat "$FAKE_DIR/child-pid")" 2>/dev/null && echo alive || echo gone)" "gone"
+export FAKE_CLAUDE_OUTCOME=ok MQ_RUN_TIMEOUT=20 MQ_KILL_GRACE=2
+
+echo "mqlib: the timeout fallback (no timeout/gtimeout)"
+mq_setup
+start=$SECONDS
+MQ_KILL_GRACE=1 bash -c '. "$1"; _timeout_fallback 1 bash -c "sleep 30 & echo \$! >\"$2/fb-child\"; sleep 30"' _ "$LIB" "$FAKE_DIR"; rc=$?
+expect "it returns 124 on timeout" "$rc" "124"
+sleep 0.3
+expect "and the command's children go with it (the whole process group)" "$(kill -0 "$(cat "$FAKE_DIR/fb-child")" 2>/dev/null && echo alive || echo gone)" "gone"
+MQ_KILL_GRACE=1 bash -c '. "$1"; _timeout_fallback 1 bash -c "trap \"\" TERM; sleep 30"' _ "$LIB"; rc=$?
+expect "a command that ignores SIGTERM gets KILL after the grace" "$rc" "124"
+expect "within seconds, not the command's 30" "$([ $((SECONDS - start)) -lt 10 ] && echo yes || echo no)" "yes"
+bash -c '. "$1"; _timeout_fallback 5 bash -c "exit 7"' _ "$LIB"; rc=$?
+expect "a command that ends in time keeps its own exit code" "$rc" "7"
 
 echo "adapter: one run per profile"
 mq_setup
 sleep 60 & live=$!
-mkdir -p "$STATE_DIR/lock"; echo "$live" >"$STATE_DIR/lock/pid"
-LOCK_WAIT=1 "$ADAPTER" muviss-test "STOP 50: CI failing" </dev/null >/dev/null 2>&1; rc=$?
+ln -s "$live:held" "$STATE_DIR/run.lock"
+LOCK_WAIT=1 "$ADAPTER" mq-test "STOP 50: CI failing" </dev/null >/dev/null 2>&1; rc=$?
 expect "a held lock makes the second event wait, then skip (75)" "$rc" "75"
 expect_has "and the skip is logged" "$(cat "$STATE_DIR/runs.log")" "outcome=skipped-locked"
+expect_has "and the person is told, since nothing else would tell them" "$(cat "$STATE_DIR/notify.log")" "was not handled (STOP 50: CI failing)"
 expect "no claude run started under a held lock" "$(claude_calls)" "0"
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
-rm -rf "$STATE_DIR/lock"
+rm -f "$STATE_DIR/run.lock"
 
 mq_setup
-mkdir -p "$STATE_DIR/lock"; echo 999999 >"$STATE_DIR/lock/pid"
-"$ADAPTER" muviss-test "STOP 51: CI failing" </dev/null
-expect "a lock whose pid is gone is stale and taken" "$(claude_calls)" "1"
+ln -s "999999:gone" "$STATE_DIR/run.lock"
+stop_event "STOP 51: CI failing"
+expect "a lock whose owner is gone is stale and taken" "$(claude_calls)" "1"
+expect_none "and released after the run" "$STATE_DIR/run.lock"
 
 echo "adapter: two events never run at once"
 mq_setup; export FAKE_CLAUDE_SLEEP=1
-"$ADAPTER" muviss-test "STOP 60: CI failing" </dev/null & a=$!
-"$ADAPTER" muviss-test "STOP 61: CI failing" </dev/null & b=$!
+"$ADAPTER" mq-test "manual" </dev/null & a=$!
+"$ADAPTER" mq-test "manual" </dev/null & b=$!
 wait "$a" "$b"
 expect "the two runs did not overlap (start, end, start, end)" "$(tr '\n' ' ' <"$FAKE_DIR/overlap.log")" "start end start end "
 unset FAKE_CLAUDE_SLEEP
+
+echo "mqlib: the lock (docs/adr/0002)"
+mq_setup
+ln -s "999999:gone" "$STATE_DIR/run.lock"
+# B sees the dead owner first and is held between seeing it and breaking it; A breaks it, takes
+# the lock and holds it. B must not remove A's lock.
+MQ_LOCK_BREAK_PAUSE=1.5 holder B 0.5 & b=$!
+sleep 0.5
+holder A 2 & a=$!
+wait "$a" "$b"
+expect "two contenders that saw the same dead owner do not both take the lock" "$(tr '\n' ' ' <"$FAKE_DIR/lock.log")" "start A end A start B end B "
+
+mq_setup
+bash -c '. "$1"; load_profile mq-test; take_lock; rm -f "$LOCK"; ln -s "$$:someone-else" "$LOCK"; release_lock' _ "$LIB"
+expect "release removes only a lock this shell still owns" "$(readlink "$STATE_DIR/run.lock" | cut -d: -f2)" "someone-else"
+rm -f "$STATE_DIR/run.lock"
+
+mq_setup
+ln -s "999999:gone" "$STATE_DIR/run.lock"; mkdir "$STATE_DIR/run.lock.break"; touch -t 202001010000 "$STATE_DIR/run.lock.break"
+LOCK_WAIT=10 holder C 0
+expect "a breaker that died inside the break dir does not hold everyone off" "$(cat "$FAKE_DIR/lock.log")" "start C
+end C"
+
+mq_setup
+bash -c '. "$1"; load_profile mq-test; take_lock; MQ_LOCK_OWNER="$LOCK_TOKEN" LOCK_WAIT=0 bash -c ". \"\$1\"; load_profile mq-test; take_lock && echo nested-ok" _ "$1"; release_lock' _ "$LIB" >"$FAKE_DIR/nested"
+expect "a run calling mq does not wait on its own lock" "$(cat "$FAKE_DIR/nested")" "nested-ok"
 
 echo "mq"
 mq_setup
@@ -406,55 +566,137 @@ expect_has "and says where the profile should be" "$out" "no profile"
 
 mq_setup
 pr 10 APPROVED develop
-"$MQ" start muviss-test base:10 >/dev/null 2>&1; rc=$?
+out="$(cd / && GH_REPO=other/elsewhere "$MQ" start mq-test base:10 2>&1)"; rc=$?
 expect "mq start with a profile starts the queue" "$rc" "0"
+qpid="$(sed -n 's/.*queue pid \([0-9]*\).*/\1/p' <<<"$out")"
+expect_has "and returns only once the queue has registered under its own pid" "$(cat "$STATE_DIR/last-exit")" "pid=$qpid"
 expect "the steps are written" "$(cat "$STATE_DIR/queue.steps")" "base:10"
 expect_has "state.md gets the start line" "$(cat "$STATE_DIR/state.md")" "start: base:10"
+expect_has "queue.log gets this queue's marker" "$(cat "$STATE_DIR/queue.log")" "--- mq queue "
 expect_has "the notify hook names the frozen adapter" "$(cat "$STATE_DIR/notify.cmd")" "adapters/claude/run.sh"
+expect_has "and run.path names the frozen copy" "$(cat "$STATE_DIR/run.path")" "$FAKE_DIR/cache/mq-test-"
 expect "the queue finishes and its done line runs an agent (haiku)" "$(wait_for "$STATE_DIR/runs.log" "event=done" && echo yes)" "yes"
 expect_has "the done run's line is in runs.log" "$(cat "$STATE_DIR/runs.log")" "event=done"
-expect "a run copy was made under the cache, never over an old one" "$(ls -d "$FAKE_DIR"/cache/muviss-test-* 2>/dev/null | wc -l | tr -d ' ')" "1"
+expect "every gh call of the queue went to the profile's repository" "$(sort -u "$FAKE_DIR/gh-repo-env" | tr '\n' ' ')" "o/r "
+expect "a run copy was made under the cache, never over an old one" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name 'mq-test-*' | wc -l | tr -d ' ')" "1"
 
 mq_setup
-printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$$" >"$FAKE_DIR/.rec" && mkdir -p "$STATE_DIR" && cp "$FAKE_DIR/.rec" "$STATE_DIR/last-exit"
-out="$("$MQ" start muviss-test 10 2>&1)"; rc=$?
+printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$$" >"$STATE_DIR/last-exit"
+out="$("$MQ" start mq-test 10 2>&1)"; rc=$?
 expect "mq start refuses while a queue runs" "$rc" "1"
 expect_has "and says to use mq add" "$out" "use mq add"
 
+echo "mq start: registration (docs/adr/0002)"
+mq_setup; c="$(skill_copy)"
+printf '#!/bin/bash\nexit 3\n' >"$c/extras/fullqueue.sh"
+out="$("$c/bin/mq" start mq-test 5 2>&1)"; rc=$?
+expect "a queue that dies before it registers fails the start" "$rc" "1"
+expect_has "and says so" "$out" "did not start"
+expect_has "and leaves a stopped record naming it, not a running one" "$(cat "$STATE_DIR/last-exit")" "stop=queue did not start"
+expect_none "the lock is released" "$STATE_DIR/run.lock"
+sleep 2
+expect "and no watchdog or agent run follows it" "$(claude_calls)" "0"
+
+mq_setup; c="$(skill_copy)"
+# A queue that takes a second to register, as one waiting on gh would.
+cat >"$c/extras/fullqueue.sh" <<'Q'
+#!/bin/bash
+sleep 1
+printf 'status=running\npid=%s\nat=x\n' "$$" >"$QUEUE_EXIT_FILE"
+sleep 3
+printf 'status=done\npid=%s\nat=x\nstop=\nremaining=\n' "$$" >"$QUEUE_EXIT_FILE"
+Q
+"$c/bin/mq" start mq-test 5 >"$FAKE_DIR/start-a" 2>&1 & a=$!
+sleep 0.2
+"$c/bin/mq" start mq-test 6 >"$FAKE_DIR/start-b" 2>&1 & b=$!
+wait "$a" "$b"
+expect "two starts at once launch one queue" "$(cat "$FAKE_DIR/start-a" "$FAKE_DIR/start-b" | grep -c '^started')" "1"
+expect_has "the other is told one runs" "$(cat "$FAKE_DIR/start-a" "$FAKE_DIR/start-b")" "already running"
+wait_for "$STATE_DIR/last-exit" "status=done" >/dev/null
+
+echo "mq add"
 mq_setup
-mkdir -p "$STATE_DIR"; printf 'merged 1\n' >"$STATE_DIR/queue.log"; printf '1\n2\n' >"$STATE_DIR/queue.steps"
+mkdir -p "$STATE_DIR"; printf -- '--- mq queue x: 1 2\nmerged 1\n' >"$STATE_DIR/queue.log"; printf '1\n2\n' >"$STATE_DIR/queue.steps"
 sleep 100 & old=$!
 printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$old" >"$STATE_DIR/last-exit"
-"$MQ" add muviss-test 3 >/dev/null 2>&1
-sleep 1
-expect "mq add stops the sleeping queue" "$(kill -0 "$old" 2>/dev/null && echo alive || echo gone)" "gone"
+"$MQ" add mq-test 3 >/dev/null 2>&1
+expect "mq add stops the sleeping queue before it returns" "$(kill -0 "$old" 2>/dev/null && echo alive || echo gone)" "gone"
 expect "and keeps only the steps not yet merged, plus the new ones" "$(tr '\n' ' ' <"$STATE_DIR/queue.steps")" "2 3 "
 wait_for "$STATE_DIR/last-exit" "status=done" >/dev/null 2>&1 || wait_for "$STATE_DIR/last-exit" "status=stopped" >/dev/null 2>&1
 
 mq_setup
-mkdir -p "$STATE_DIR"; printf 'status=running\npid=999999\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
+printf -- '--- mq queue x: 1 2\nmerged 1\nmerged 2\n' >"$STATE_DIR/queue.log"; printf '1\n2\n' >"$STATE_DIR/queue.steps"
+rec_stop "STOP 9: x"; pr 3 APPROVED develop
+out="$("$MQ" add mq-test base:3 2>&1)"; rc=$?
+expect "mq add with every earlier step done works under bash 3.2 (an empty array)" "$rc" "0"
+expect "and runs the new steps only" "$(cat "$STATE_DIR/queue.steps")" "base:3"
+wait_for "$STATE_DIR/last-exit" "status=done" >/dev/null 2>&1
+
+mq_setup
+printf 'retargeted 12\n--- mq queue x: base:12 13\n' >"$STATE_DIR/queue.log"; printf 'base:12\n13\n' >"$STATE_DIR/queue.steps"
+rec_stop "STOP 13: x"; pr 12 APPROVED develop
+"$MQ" add mq-test 14 >/dev/null 2>&1
+expect "a step an earlier queue did is not done for this one (the log is read from the last marker)" "$(tr '\n' ' ' <"$STATE_DIR/queue.steps")" "base:12 13 14 "
+expect_has "mq status shows what this queue has left" "$("$MQ" status mq-test 2>&1)" "pending (this queue's log): "
+wait_for "$STATE_DIR/last-exit" "status=" >/dev/null 2>&1; sleep 1
+
+mq_setup
+printf 'merged 1\n' >"$STATE_DIR/queue.log"; printf '1\n2\n' >"$STATE_DIR/queue.steps"
+expect "a log with no marker counts nothing as done" "$("$MQ" status mq-test 2>&1 | grep '^pending')" "pending (this queue's log): 1 2 "
+
+mq_setup
+# A queue whose child's death would run its failure branch, as fullqueue.sh does when chain.sh dies.
+# Idle siblings after the watched child: a children-first kill spends a pgrep on each of them
+# between the child's death and the queue's, which is the window the failure branch ran in.
+cat >"$FAKE_DIR/q.sh" <<'Q'
+#!/bin/bash
+sleep 100 & w=$!
+for _ in 1 2 3 4; do sleep 100 & done
+wait "$w"
+echo ran >>"$FAKE_DIR/failure-branch"
+bash -c "$QUEUE_NOTIFY_CMD" _ "Merge queue: all done"
+Q
+chmod +x "$FAKE_DIR/q.sh"
+printf -- '--- mq queue x: 1\n' >"$STATE_DIR/queue.log"; printf '1\n' >"$STATE_DIR/queue.steps"
+QUEUE_NOTIFY_CMD="echo notified >>\"$FAKE_DIR/failure-branch\"" "$FAKE_DIR/q.sh" & old=$!
+sleep 0.5
+printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$old" >"$STATE_DIR/last-exit"
+pr 1 APPROVED develop; jq '.state = "MERGED"' "$FAKE_DIR/pr-1.json" >"$FAKE_DIR/t" && mv "$FAKE_DIR/t" "$FAKE_DIR/pr-1.json"
+"$MQ" add mq-test 2 >/dev/null 2>&1
+sleep 1
+expect_none "mq add freezes the queue before killing its children: its failure branch never runs" "$FAKE_DIR/failure-branch"
+wait_for "$STATE_DIR/last-exit" "status=" >/dev/null 2>&1; sleep 1
+
+mq_setup
+printf 'status=running\npid=999999\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
 printf 'printf %%s "$1" >"%s/notified"\n' "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
 printf '10\n' >"$STATE_DIR/queue.steps"
-"$MQ" _watch muviss-test 999999
+"$MQ" _watch mq-test 999999
 expect_has "a queue that died without a record notifies DIED" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "DIED"
 
 mq_setup
-mkdir -p "$STATE_DIR"; printf 'status=stopped\npid=999999\nat=x\nstop=STOP 1: x\nremaining=1\n' >"$STATE_DIR/last-exit"
+printf 'status=stopped\npid=999999\nat=x\nstop=STOP 1: x\nremaining=1\n' >"$STATE_DIR/last-exit"
 printf 'printf %%s "$1" >"%s/notified"\n' "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
-"$MQ" _watch muviss-test 999999
+"$MQ" _watch mq-test 999999
 expect_none "a queue that wrote its own exit is not notified twice" "$FAKE_DIR/notified"
 
+echo "mq answer"
 mq_setup
-mkdir -p "$STATE_DIR"; printf '# state\n\nBLOCKED: which branch?\n' >"$STATE_DIR/state.md"
-"$ADAPTER" muviss-test "STOP 70: CI failing" </dev/null >/dev/null 2>&1 & 
-wait
-out="$("$MQ" answer muviss-test "use option a" 2>&1)"
+printf '# state\n\nBLOCKED: which branch?\n' >"$STATE_DIR/state.md"
+out="$("$MQ" answer mq-test "use option a" 2>&1)"
 expect_has "mq answer records the answer" "$(cat "$STATE_DIR/state.md")" "use option a"
 expect "and launches a run on the answer" "$(wait_for "$STATE_DIR/runs.log" "event=answer" && echo yes)" "yes"
 
+mq_setup; c="$(skill_copy)"
+printf '#!/bin/bash\necho "frozen $*" >>"%s/frozen-adapter"\n' "$FAKE_DIR" >"$c/adapters/claude/run.sh"
+printf '%s\n' "$c" >"$STATE_DIR/run.path"
+"$MQ" answer mq-test "use option b" >/dev/null 2>&1
+expect "an answer runs the adapter of the queue's frozen copy, as its notifications do" \
+  "$(wait_for "$FAKE_DIR/frozen-adapter" "frozen mq-test answer" && echo yes)" "yes"
+
 mq_setup
-mkdir -p "$STATE_DIR"; printf 'status=done\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
-expect_has "mq status prints the verdict" "$("$MQ" status muviss-test 2>&1)" "DONE"
+rec_done
+expect_has "mq status prints the verdict" "$("$MQ" status mq-test 2>&1)" "DONE"
 
 echo
 echo "$pass passed, $fail failed"

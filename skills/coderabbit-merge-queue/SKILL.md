@@ -39,9 +39,22 @@ Q=<this skill's directory>
 QUEUE_TRACKED=1 BASE_BRANCH=develop "$Q/extras/fullqueue.sh" 620 624 base:648 593   # run_in_background: true
 ```
 
+A queue started this way writes its exit record to `extras/last-exit` (or to
+`QUEUE_EXIT_FILE` if you set it), not to a profile's state, so `mq status` does
+not see it and no agent run starts on its stop. When it prints a `STOP` line,
+recover from that line yourself:
+
+1. `"$Q/extras/status.sh"` confirms the queue is `STOPPED` and prints the stop
+   line and the steps left.
+2. Find the line's reason in RUNBOOK.md's **STOP table** and follow the row and
+   its fixer rules. Ignore the runbook's `mq` and `$STATE` steps; the stop line,
+   `status.sh` and the queue's own output are what you have.
+3. Restart with the same command and the steps left, from the PR you fixed.
+
 To run it with notifications and an agent on every stop, use `mq start <profile>
-<steps>` instead (see "Merge queue: usage" in the repo README). On a `STOP` line,
-follow [RUNBOOK.md](RUNBOOK.md) from the top.
+<steps>` instead (see "Merge queue: usage" in the repo README). The adapter then
+gives each run the profile, the state directory and `mq` on its `PATH`, and the
+run follows [RUNBOOK.md](RUNBOOK.md) from the top.
 
 ## Tests
 
@@ -58,4 +71,4 @@ Q=<this skill's directory>
 - A dated backlog or changelog section that several PRs append to conflicts on
   every merge. Resolve as the union of both sides under one heading.
 - The Claude adapter has been exercised only against the fake `claude` in the
-  tests, not yet against a real queue.
+  tests, not yet against a real queue. It needs Claude Code 2.1.314 or later.

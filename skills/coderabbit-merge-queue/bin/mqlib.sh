@@ -3,12 +3,14 @@
 # Shared by bin/mq and adapters/*/run.sh. Source it; it defines functions only.
 #   load_profile NAME    sources ~/.config/mq/profiles/NAME.env (or $MQ_PROFILE_DIR) with every
 #                        variable exported, and sets PROFILE, STATE, CACHE, LOCK
-#   take_lock            mkdir-based lock per profile (macOS has no flock). Returns 1 after
-#                        LOCK_WAIT seconds. A lock whose pid is gone is stale and is taken.
+#   take_lock            the profile lock (docs/adr/0002). Returns 1 after LOCK_WAIT seconds.
 #                        Skips when MQ_LOCK_OWNER already holds it (a run calling mq).
-#   release_lock         releases a lock this shell took
-#   notify_user MSG      macOS notification when osascript exists; never fails
-#   run_with_timeout S CMD…   timeout / gtimeout when present, else a bash fallback; 124 on timeout
+#   release_lock         releases the lock, only if this shell still owns it
+#   notify_user MSG      a line in $STATE/notify.log, then a desktop notification (osascript on
+#                        macOS, notify-send elsewhere) when one exists; never fails
+#   run_with_timeout S CMD…   timeout / gtimeout when present, else a bash fallback. 124 on timeout.
+#                        Each sends TERM to the command's process group, then KILL after
+#                        MQ_KILL_GRACE seconds (30): a command that ignores TERM still ends.
 
 load_profile() {
   local name="$1" dir="${MQ_PROFILE_DIR:-$HOME/.config/mq/profiles}"
@@ -19,46 +21,107 @@ load_profile() {
   PROFILE="$name"
   STATE="${MQ_STATE_HOME:-$HOME/.local/state/mq}/$name"
   CACHE="${MQ_CACHE_HOME:-$HOME/.cache/merge-queue-run}"
-  LOCK="$STATE/lock"
+  LOCK="$STATE/run.lock"
   mkdir -p "$STATE"
+}
+
+# The lock is a symlink whose target is the owner's token, `<pid>:<nonce>`. symlink(2) creates
+# it and its content in one step, so there is never a lock without an owner. The nonce makes a
+# token unique to one acquisition, so a reused pid never passes for an old owner.
+_lock_owner() { readlink "$LOCK" 2>/dev/null; }
+_token_alive() { kill -0 "${1%%:*}" 2>/dev/null; }
+
+# Removes the lock only if its owner is still TOKEN, the dead one the caller saw. Breakers take
+# $LOCK.break first and check again inside it, so two contenders that saw the same dead owner
+# cannot both remove: the second sees the first one's replacement and leaves it. A break dir
+# older than a minute belongs to a breaker that died inside it, and is cleared.
+_break_stale() {
+  local token="$1" brk="$LOCK.break"
+  if ! mkdir "$brk" 2>/dev/null; then
+    find "$brk" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
+    return 1   # another breaker is at it: wait like any contender
+  fi
+  if [ "$(_lock_owner)" = "$token" ] && ! _token_alive "$token"; then rm -f "$LOCK"; fi
+  rmdir "$brk" 2>/dev/null
+  return 0
 }
 
 take_lock() {
   TOOK_LOCK=
-  if [ -n "${MQ_LOCK_OWNER:-}" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$MQ_LOCK_OWNER" ]; then
+  if [ -n "${MQ_LOCK_OWNER:-}" ] && [ "$(_lock_owner)" = "$MQ_LOCK_OWNER" ]; then
     return 0
   fi
-  local waited=0
-  until mkdir "$LOCK" 2>/dev/null; do
-    if [ -f "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then
-      rm -rf "$LOCK"; continue
+  local token waited=0 owner
+  token="$$:$(date +%s).$RANDOM$RANDOM"
+  until ln -sn "$token" "$LOCK" 2>/dev/null; do
+    owner="$(_lock_owner)"
+    if [ -n "$owner" ] && ! _token_alive "$owner"; then
+      # Tests widen the window between seeing a dead owner and breaking its lock.
+      [ -n "${MQ_LOCK_BREAK_PAUSE:-}" ] && sleep "$MQ_LOCK_BREAK_PAUSE"
+      _break_stale "$owner" && continue
     fi
     [ "$waited" -ge "${LOCK_WAIT:-1800}" ] && return 1
     sleep 1; waited=$((waited + 1))
   done
-  echo $$ >"$LOCK/pid"
+  LOCK_TOKEN="$token"
   TOOK_LOCK=1
 }
 
+# Nobody else removes a lock whose owner is alive, so the check and the rm cannot be split by
+# a replacement.
 release_lock() {
-  if [ -n "${TOOK_LOCK:-}" ]; then rm -rf "$LOCK"; TOOK_LOCK=; fi
+  if [ -n "${TOOK_LOCK:-}" ]; then
+    [ "$(_lock_owner)" = "${LOCK_TOKEN:-}" ] && rm -f "$LOCK"
+    TOOK_LOCK=
+  fi
 }
 
 notify_user() {
-  command -v osascript >/dev/null 2>&1 || return 0
-  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Merge queue"' \
-    -e 'end run' "$1" >/dev/null 2>&1 || true
+  [ -n "${STATE:-}" ] && printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$STATE/notify.log" 2>/dev/null
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Merge queue"' \
+      -e 'end run' "$1" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "Merge queue" "$1" >/dev/null 2>&1 || true
+  fi
+  return 0
 }
 
 run_with_timeout() {
   local secs="$1"; shift
-  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; return; fi
-  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"; return; fi
-  local flag; flag="$(mktemp)"
-  "$@" & local pid=$!
-  ( sleep "$secs" && echo 1 >"$flag" && kill "$pid" 2>/dev/null ) & local watcher=$!
-  wait "$pid"; local rc=$?
+  local grace="${MQ_KILL_GRACE:-30}"
+  # Both put the command in a process group of its own and signal the group; -k adds the KILL.
+  # A KILL ends them with 137: reported as 124, since the cause is the same timeout.
+  local rc
+  if command -v timeout >/dev/null 2>&1; then timeout -k "$grace" "$secs" "$@"; rc=$?
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k "$grace" "$secs" "$@"; rc=$?
+  else _timeout_fallback "$secs" "$@"; return; fi
+  [ "$rc" -eq 137 ] && return 124
+  return "$rc"
+}
+
+# The fallback: the command runs as the leader of its own process group (job control), and the
+# watcher signals that whole group, so a child the command started does not outlive it.
+_timeout_fallback() {
+  local secs="$1"; shift
+  local grace="${MQ_KILL_GRACE:-30}" flag pid watcher rc
+  flag="$(mktemp)"
+  set -m
+  "$@" & pid=$!
+  set +m
+  (
+    trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & s=$!; wait "$s"
+    echo 1 >"$flag"
+    kill -TERM -- "-$pid" 2>/dev/null
+    for _ in $(seq 1 "$grace"); do kill -0 -- "-$pid" 2>/dev/null || exit 0; sleep 1; done
+    kill -KILL -- "-$pid" 2>/dev/null
+  ) & watcher=$!
+  wait "$pid"; rc=$?
+  if [ -s "$flag" ]; then
+    wait "$watcher" 2>/dev/null   # bounded by the grace: it ends once the group is gone
+    rm -f "$flag"; return 124
+  fi
   kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
-  if [ -s "$flag" ]; then rm -f "$flag"; return 124; fi
   rm -f "$flag"; return "$rc"
 }

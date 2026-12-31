@@ -10,6 +10,13 @@
 pr=$1; window=${2:-3600}; D="$(cd "$(dirname "$0")" && pwd)"
 R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 STAMP="${STAMP:-$D/.last-request-${R//\//_}}"
+export REPO="$R" GH_REPO="$R"
+# A PR merged after its queue stopped logging (a queue stopped mid-merge, a merge by hand) is done:
+# say so the way a merge does, and touch nothing, so a restart that lists it again is harmless.
+case "$(gh pr view "$pr" --repo "$R" --json state -q .state 2>/dev/null)" in
+  MERGED) echo "merged $pr"; exit 0 ;;
+  CLOSED) echo "STOP $pr: closed without merging"; exit 1 ;;
+esac
 # The PR is still a draft here, so this push spends no review, and its CI runs during the wait.
 gh pr update-branch "$pr" --repo "$R" >/dev/null 2>&1
 last=$(cat "$STAMP" 2>/dev/null || true)

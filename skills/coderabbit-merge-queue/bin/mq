@@ -6,7 +6,8 @@
 #   mq answer <profile> <text>      append an answer to a BLOCKED question and launch a run
 # Steps are the ones fullqueue.sh takes: N, base:N, close:N:M.
 # Profile: ~/.config/mq/profiles/<profile>.env (see profiles/example.env in the skill).
-# State:   ~/.local/state/mq/<profile>/   (state.md, last-exit, queue.steps, queue.log, runs.log)
+# State:   ~/.local/state/mq/<profile>/   (state.md, last-exit, queue.steps, queue.log, runs.log,
+#          notify.log, run.path)
 # Runs:    a new frozen copy of this skill per start under ~/.cache/merge-queue-run/
 set -u
 SKILL="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,25 +19,55 @@ usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 record_field() { sed -n "s/^$1=//p" "$STATE/last-exit" 2>/dev/null | head -1; }
 
-# Kill a process and its children (nextpr.sh sleeps in a child of fullqueue.sh).
-kill_tree() {
+# Stop a queue and everything under it. Each process is frozen (STOP) before its children are
+# listed, so nothing can fork or react while the tree is taken apart: a queue that saw its
+# chain.sh die would otherwise run its failure branch, rewrite last-exit and fire the notify hook
+# (an agent run nobody asked for). Then TERM is queued to all and CONT delivers it. Returns once
+# the root is gone, sending KILL to what is left after MQ_STOP_WAIT seconds (10).
+freeze_tree() {
+  kill -STOP "$1" 2>/dev/null || return 0
+  echo "$1"
   local c
-  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
-  kill "$1" 2>/dev/null
+  for c in $(pgrep -P "$1" 2>/dev/null); do freeze_tree "$c"; done
+}
+kill_tree() {
+  local pids p i
+  pids="$(freeze_tree "$1")"
+  [ -n "$pids" ] || return 0
+  for p in $pids; do kill -TERM "$p" 2>/dev/null; done
+  for p in $pids; do kill -CONT "$p" 2>/dev/null; done
+  for i in $(seq 1 $(( ${MQ_STOP_WAIT:-10} * 10 ))); do
+    kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  for p in $pids; do kill -KILL "$p" 2>/dev/null; done
+  : "$i"
 }
 
-# The steps of queue.steps not yet done, judged from queue.log: a PR is done once `merged N`
-# (or `closed N`) is logged, a base:N once `retargeted N` or `already on <base>: N` is.
+# queue.log is appended to across queues; each launch writes this marker first, and only what
+# follows the last marker belongs to the current queue. A log with no marker predates it: none
+# of its lines count as done (re-running a merged PR is safe, nextpr.sh skips it).
+MARKER='--- mq queue '
+current_log() {
+  local f="$STATE/queue.log" n
+  n="$(grep -n "^$MARKER" "$f" 2>/dev/null | tail -1 | cut -d: -f1)"
+  [ -n "$n" ] && tail -n +"$((n + 1))" "$f"
+}
+
+# The steps of queue.steps not yet done, judged from the current queue's log: a PR is done once
+# `merged N` (or `closed N`) is logged, a base:N once `retargeted N` or `already on <base>: N` is.
 pending_steps() {
-  local s n
+  local s n log
+  log="$(current_log)"
   while read -r s; do
+    [ -n "$s" ] || continue
     case "$s" in
       base:*) n=${s#base:}
-        grep -qE "^(retargeted $n\$|already on [^:]*: $n( |\$))" "$STATE/queue.log" 2>/dev/null && continue ;;
+        grep -qE "^(retargeted $n\$|already on [^:]*: $n( |\$))" <<<"$log" && continue ;;
       close:*) n=${s#close:}; n=${n%%:*}
-        grep -qE "^closed $n\$" "$STATE/queue.log" 2>/dev/null && continue ;;
+        grep -qE "^closed $n\$" <<<"$log" && continue ;;
       *) n=$s
-        grep -qE "^merged $n\$" "$STATE/queue.log" 2>/dev/null && continue ;;
+        grep -qE "^merged $n\$" <<<"$log" && continue ;;
     esac
     printf '%s\n' "$s"
   done <"$STATE/queue.steps" 2>/dev/null
@@ -48,7 +79,26 @@ queue_is_running() {
   esac
 }
 
-# launch STEPS…: a frozen copy, the state, the queue, and the watchdog. Caller holds the lock.
+# await_registration PID: 0 once the queue's record carries PID (fullqueue.sh writes it first
+# thing, and again in its exit record). 1 if the queue died first or never wrote it in
+# MQ_START_WAIT seconds (30); a queue still alive then is stopped. See docs/adr/0002.
+await_registration() {
+  local pid="$1" i
+  for i in $(seq 1 $(( ${MQ_START_WAIT:-30} * 10 ))); do
+    [ "$(record_field pid)" = "$pid" ] && return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+      [ "$(record_field pid)" = "$pid" ] && return 0
+      return 1
+    fi
+    sleep 0.1
+  done
+  kill_tree "$pid"
+  : "$i"; return 1
+}
+
+# launch STEPS…: a frozen copy, the state, the queue, and the watchdog. The caller holds the
+# lock and keeps it until this returns, so the queue is registered (RUNNING in last-exit) before
+# any other mq or run can look.
 launch() {
   local run ts notify qpid
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -57,15 +107,25 @@ launch() {
   mkdir "$run" || die "run copy $run already exists"
   cp -R "$SKILL/." "$run/" && rm -rf "$run/.git"
   printf '%s\n' "$@" >"$STATE/queue.steps"
+  printf '%s\n' "$run" >"$STATE/run.path"   # mq answer runs this copy's adapter
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
   # detached, so the queue's own exit is not held up by a long run.
   notify="nohup $(printf %q "$run/adapters/claude/run.sh") $(printf %q "$PROFILE") \"\$1\" </dev/null >>$(printf %q "$STATE/runs.out") 2>&1 &"
   printf '%s' "$notify" >"$STATE/notify.cmd"
   printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md"
+  printf '%s%s %s: %s\n' "$MARKER" "$(stamp)" "$run" "$*" >>"$STATE/queue.log"
+  # GH_REPO: the profile's repo for every gh call, whatever the caller's directory or GH_REPO.
+  # shellcheck disable=SC2086
   env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
-    STAMP="$STATE/last-request" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" \
+    STAMP="$STATE/last-request" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" ${REPO:+GH_REPO=$REPO} \
     nohup "$run/extras/fullqueue.sh" "$@" >>"$STATE/queue.log" 2>&1 </dev/null &
   qpid=$!
+  if ! await_registration "$qpid"; then
+    printf 'status=stopped\npid=%s\nat=%s\nstop=queue did not start (pid %s); see %s\nremaining=%s\n' \
+      "$qpid" "$(stamp)" "$qpid" "$STATE/queue.log" "$*" >"$STATE/last-exit"
+    printf '\n## %s start failed: pid %s\n' "$(stamp)" "$qpid" >>"$STATE/state.md"
+    die "the $PROFILE queue (pid $qpid) did not start; see $STATE/queue.log"
+  fi
   nohup "$SKILL/bin/mq" _watch "$PROFILE" "$qpid" >/dev/null 2>&1 </dev/null &
   echo "started $PROFILE: queue pid $qpid, run copy $run"
   echo "steps: $*"
@@ -85,16 +145,21 @@ cmd_add() {
   load_profile "$1" || exit $?; shift
   take_lock || die "the $PROFILE lock is held by another run; try again"
   trap release_lock EXIT
-  local pending=() line
-  while IFS= read -r line; do pending+=("$line"); done < <(pending_steps)
+  local pending=() line pid=""
   if queue_is_running; then
-    local pid; pid="$(record_field pid)"
-    printf 'status=stopped\nat=%s\nstop=stopped by mq add\nremaining=%s\n' "$(stamp)" "${pending[*]:-}" >"$STATE/last-exit"
+    pid="$(record_field pid)"
+    # A record without the pid first: the old queue's watchdog stands down instead of reporting
+    # the death it is about to see.
+    printf 'status=stopped\nat=%s\nstop=stopped by mq add\nremaining=\n' "$(stamp)" >"$STATE/last-exit"
     [ -n "$pid" ] && kill_tree "$pid"
-    sleep 1
     echo "stopped the running queue (pid ${pid:-?})"
   fi
-  launch "${pending[@]}" "$@"
+  # Read only now: a PR that merged while the old queue was being stopped counts as done.
+  while IFS= read -r line; do pending+=("$line"); done < <(pending_steps)
+  if [ -n "$pid" ]; then
+    printf 'status=stopped\nat=%s\nstop=stopped by mq add\nremaining=%s\n' "$(stamp)" "${pending[*]:-}" >"$STATE/last-exit"
+  fi
+  launch ${pending[@]+"${pending[@]}"} "$@"
 }
 
 cmd_status() {
@@ -102,6 +167,7 @@ cmd_status() {
   load_profile "$1" || exit $?
   "$SKILL/extras/status.sh" "$STATE/last-exit" || true
   [ -r "$STATE/queue.steps" ] && echo "steps: $(tr '\n' ' ' <"$STATE/queue.steps")"
+  [ -r "$STATE/queue.steps" ] && echo "pending (this queue's log): $(pending_steps | tr '\n' ' ')"
   if [ -r "$STATE/state.md" ]; then echo "--- state.md (last 20 lines)"; tail -20 "$STATE/state.md"; fi
   exit 0
 }
@@ -112,7 +178,12 @@ cmd_answer() {
   take_lock || die "the $PROFILE lock is held by another run; try again"
   printf '\n## %s answer\n\n%s\n' "$(stamp)" "$*" >>"$STATE/state.md"
   release_lock
-  nohup "$SKILL/adapters/claude/run.sh" "$PROFILE" answer </dev/null >>"$STATE/runs.out" 2>&1 &
+  # The adapter of the queue's own frozen copy, as its notifications use; the live one only when
+  # no queue was ever started from mq.
+  local adapter="$SKILL/adapters/claude/run.sh" run
+  run="$(cat "$STATE/run.path" 2>/dev/null)"
+  [ -n "$run" ] && [ -x "$run/adapters/claude/run.sh" ] && adapter="$run/adapters/claude/run.sh"
+  nohup "$adapter" "$PROFILE" answer </dev/null >>"$STATE/runs.out" 2>&1 &
   echo "answer recorded; run launched for $PROFILE"
 }
 

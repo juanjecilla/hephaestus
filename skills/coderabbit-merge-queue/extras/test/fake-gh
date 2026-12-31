@@ -1,6 +1,6 @@
 #!/bin/bash
 # A stand-in for `gh` driven by JSON fixtures in $FAKE_DIR. Every call is logged to
-# $FAKE_DIR/log. `--json … -q FILTER` is answered by running FILTER over a fixture with jq:
+# $FAKE_DIR/log (and the GH_REPO it saw to $FAKE_DIR/gh-repo-env). `--json … -q FILTER` is answered by running FILTER over a fixture with jq:
 #   pr-N.json        what `gh pr view N --json …` sees
 #   checks-N.json    [{name, bucket, required}] for `gh pr checks N`; with checks-N.1.json,
 #                    checks-N.2.json… the k-th call reads the k-th file (the last one repeats)
@@ -13,6 +13,7 @@
 # check touches $FAKE_DIR/stalled, since the real one would block until it finishes.
 set -u
 echo "$*" >>"$FAKE_DIR/log"
+echo "${GH_REPO:-}" >>"$FAKE_DIR/gh-repo-env"
 filter='.'; required=0; watch=0; args=()
 while [ $# -gt 0 ]; do
   case "$1" in

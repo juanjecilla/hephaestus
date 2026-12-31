@@ -5,18 +5,28 @@
 #   needs-advice  a report whose needs-advice is a question
 #   needs-user    a report whose needs-user is a question
 #   sleep         runs past any timeout (the adapter kills it)
+#   ignore-term   runs past any timeout and ignores SIGTERM (only a KILL ends it)
+#   spawn-child   starts a child that records its pid in $FAKE_DIR/child-pid, then runs past any timeout
+#   silent        exits 0 without writing anything to state.md
+#   stale         writes the runbook's STALE: note instead of a report
 #   fail          exits 3
+# `claude --version` prints FAKE_CLAUDE_VERSION (2.1.358) and counts as no run.
 # FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
 set -u
+if [ "${1:-}" = --version ]; then echo "${FAKE_CLAUDE_VERSION:-2.1.358} (Claude Code)"; exit 0; fi
 n=$(( $(cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_DIR/claude-count"
 printf '%s\n' "$@" >"$FAKE_DIR/claude-args-$n"
 prompt=""; prev=""
 for a in "$@"; do [ "$prev" = -p ] && prompt="$a"; prev="$a"; done
 printf '%s\n' "$prompt" >"$FAKE_DIR/claude-prompt-$n"
 echo "start" >>"$FAKE_DIR/overlap.log"
-echo "PROFILE=${MQ_PROFILE:-} STATE=${MQ_STATE:-} PATH_HAS_MQ=$(command -v mq >/dev/null && echo yes || echo no)" >"$FAKE_DIR/claude-env-$n"
+echo "PROFILE=${MQ_PROFILE:-} STATE=${MQ_STATE:-} GH_REPO=${GH_REPO:-} PATH_HAS_MQ=$(command -v mq >/dev/null && echo yes || echo no)" >"$FAKE_DIR/claude-env-$n"
 case "${FAKE_CLAUDE_OUTCOME:-ok}" in
   sleep) sleep 30 ;;
+  ignore-term) trap '' TERM; sleep 30 ;;
+  spawn-child) sleep 30 & echo "$!" >"$FAKE_DIR/child-pid"; sleep 30 ;;
+  silent) exit 0 ;;
+  stale) printf '\nSTALE: the record says RUNNING; nothing done\n' >>"$MQ_STATE/state.md"; exit 0 ;;
   fail) exit 3 ;;
 esac
 [ -n "${FAKE_CLAUDE_SLEEP:-}" ] && sleep "$FAKE_CLAUDE_SLEEP"
