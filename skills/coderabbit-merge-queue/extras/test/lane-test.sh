@@ -78,6 +78,25 @@ setup; prj 34; hist_reset; hist_write 34; order 34; closed_window
 printf 'FAIL template: the body lacks ## Why\n' >"$FAKE_DIR/pf-fail-34"
 sup
 expect "a FAIL a Fix run cannot act on (the PR body) starts no lane run" "$(runs)" "0"
+setup; prj 345; hist_reset; hist_write 345; order 345; closed_window
+printf 'FAIL threads: 2 root CodeRabbit comments have no reply\n' >"$FAKE_DIR/pf-fail-345"
+sup
+expect "unanswered review threads start no lane run (the review Fix run's job)" "$(runs)" "0"
+setup; HEADOID="$(git -C "$FAKE_DIR/checkout" rev-parse main)" prj 346; hist_reset; hist_write 346; lanefail 346; order 346; closed_window
+FAKE_CLAUDE_OUTCOME=fail sup
+expect "a lane run that fails with nothing moved leaves the PR queued" "$(st 346 status)" "queued"
+expect "  recorded as an error" "$(st 346 lane_result)" "error"
+expect "  with no inbox entry (the lane is optional)" "$([ -e "$RUNDIR/inbox/346.md" ] && echo yes || echo no)" "no"
+setup; HEADOID="$(git -C "$FAKE_DIR/checkout" rev-parse main)" prj 347; hist_reset; hist_write 347; lanefail 347; order 347; closed_window
+echo 'pr: 347' >"$FAKE_DIR/claude-report-1"
+sup
+expect "so does a lane run with a malformed report" "$(st 347 status)" "queued"
+setup; HEADOID="$(git -C "$FAKE_DIR/checkout" rev-parse main)" prj 348; hist_reset; hist_write 348; lanefail 348; order 348; closed_window
+echo 'pr: 348' >"$FAKE_DIR/claude-report-1"
+export FAKE_CLAUDE_HOOK='echo "[{\"id\":9,\"user\":{\"login\":\"o\"},\"created_at\":\"2099-01-01T00:00:00Z\",\"body\":\"@coderabbitai review\"}]" >"$FAKE_DIR/api/repos_o_r_issues_348_comments.json"'
+sup
+expect "but one that posted an @coderabbitai mention is Blocked" "$(st 348 status)" "blocked"
+unset FAKE_CLAUDE_HOOK
 setup; prj 35 false; hist_reset; hist_write 35; echo "# Lane brief" >"$RUNDIR/briefs/35.lane.md"
 "$SKILL/adapters/claude/fix.sh" --lane "$RUNDIR/briefs/35.lane.md" t 35 >/dev/null 2>&1; rc=$?
 expect "a lane run on a PR that is no longer a draft is refused (4)" "$rc" "4"
@@ -183,6 +202,8 @@ GH_TOKEN=secret-gh GITHUB_TOKEN=secret-gh2 AWS_SECRET_ACCESS_KEY=x "$MQ" advice 
 expect "an in-scope ruling is accepted" "$rc" "0"
 expect_has "and appended to the notes" "$(cat "$RUNDIR/notes/60.md")" "Keep parse(); rename in a follow-up."
 expect_has "  labelled as an agent's, not a person's" "$(cat "$RUNDIR/notes/60.md")" "Advice run ruling (model opus, area code; an agent's ruling, not a person's)"
+expect_lacks "  the question (model text) is referenced, not copied into the rulings" "$(cat "$RUNDIR/notes/60.md")" "Is the rename of parse()"
+expect "  and kept per Advice run" "$(cat "$RUNDIR/reports/60.question.1")" "Is the rename of parse() to read() safe here?"
 expect "a fresh Fix run is queued" "$(st 60 status)" "fix-queued"
 expect "it counts toward advice.max" "$(st 60 advice_runs)" "1"
 expect "no inbox entry" "$([ -e "$RUNDIR/inbox/60.md" ] && echo yes || echo no)" "no"
@@ -221,6 +242,10 @@ advice_setup 63; printf 'advice:\n  block_areas: [docs]\n' >"$FAKE_DIR/policy.ym
 answer 1 '{"scope": "in", "area": "docs", "ruling": "Reword the README line."}'
 "$MQ" advice 63 >/dev/null 2>&1
 expect "the Policy's block_areas decide which areas go to a person" "$(st 63 status)" "blocked"
+advice_setup 631; printf 'advice:\n  block_areas: [docs]\n' >"$FAKE_DIR/policy.yml"
+answer 1 '{"scope": "out", "area": "migrations", "ruling": "The person must pick the number."}'
+"$MQ" advice 631 >/dev/null 2>&1
+expect_has "a narrower block list still accepts the default labels: an honest answer is not malformed" "$(cat "$RUNDIR/inbox/631.md")" "ruled it out of scope"
 advice_setup 64; answer 1 '{"scope": "out", "area": "code", "ruling": "The person must pick the public name."}'
 "$MQ" advice 64 >/dev/null 2>&1
 expect "an out-of-scope ruling goes to a person" "$(st 64 status)" "blocked"

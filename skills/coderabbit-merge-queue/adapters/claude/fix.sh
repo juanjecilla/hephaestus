@@ -20,7 +20,8 @@
 # Outcomes land in $MQ_RUN/pr/<pr> (status, strikes, fixed_sha, fix_kind), $MQ_RUN/inbox/<pr>.md and $MQ_RUN/fix.log.
 # Exit: 0 the run ended and its outcome was recorded; 3 kill switch; 4 refused (fork, author); 5 Blocked before
 # a run (third strike); 6 the run failed, timed out, or its report or push was rejected; 2 bad usage.
-# A lane run on a PR that is no longer a draft is refused (4) with no inbox entry.
+# A lane run on a PR that is no longer a draft is refused (4) with no inbox entry; one that fails, times out or
+# returns a malformed report with the branch unmoved, the PR open and no mention posted leaves the PR queued (6).
 set -u
 ADIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL="$(cd "$ADIR/../.." && pwd)"
@@ -170,6 +171,31 @@ started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     --max-budget-usd "${MQ_FIX_BUDGET_USD:-5}" ${TURNS[@]+"${TURNS[@]}"} ) >"$out" 2>&1
 rc=$?
 
+# mentions: the ids of comments posted since the run started by a login that is not a bot and that mention
+# @coderabbitai. 1 when the comments could not be read (nothing is then checked).
+mentions() {
+  local d; d="$(mktemp -d)"
+  if ! fetch_review_data "$pr" "$d"; then rm -rf "$d"; return 1; fi
+  jq -rs --arg t "$started" '[.[][] | select(((.created_at // "") >= $t) and ((.user.login // "") | endswith("[bot]") | not)
+    and ((.body // "") | test("@coderabbitai"; "i"))) | .id] | map(tostring) | join(",")' "$d/comments.json" "$d/issues.json"
+  rm -rf "$d"
+}
+
+# lane_soft_fail OUTCOME: a lane run that failed is optional work. When the PR's branch did not move, the PR is
+# still open and the run posted no @coderabbitai mention, the PR goes back to queued instead of Blocked.
+lane_soft_fail() {
+  [ -n "$lane" ] || return 1
+  local tip m
+  tip="$(git -C "$REPO_DIR" ls-remote origin "refs/heads/$head" 2>/dev/null | awk '{print $1}')"
+  [ -n "$tip" ] && [ "$tip" = "$before" ] || return 1
+  m="$(mentions)" || return 1
+  [ -z "$m" ] || return 1
+  [ "$(gh pr view "$pr" -R "$REPO" --json state --jq .state 2>/dev/null)" = OPEN ] || return 1
+  pset "$pr" status queued; pset "$pr" lane_result error
+  echo "fix: the lane run on #$pr ended $1 with nothing moved; the PR stays queued" >&2
+  log "lane-$1"; exit 6
+}
+
 strike() { # reason: a Fix run that did not get the PR ready
   local s; s=$(( $(pnum "$pr" strikes) + 1 ))
   pset "$pr" strikes "$s"
@@ -184,6 +210,7 @@ strike() { # reason: a Fix run that did not get the PR ready
 if [ "$rc" -ne 0 ]; then
   what="failed (exit $rc)"; outcome=error
   if [ "$rc" -eq 124 ]; then what="ran past ${MQ_FIX_TIMEOUT:-2700}s"; outcome=timeout; fi
+  lane_soft_fail "$outcome"
   write_inbox "$pr" blocked "The Fix run on #$pr $what; see $out." \
     "(a) look at the run's output and fix by hand, then mq resume $pr" "(b) mq resume $pr to try again"
   log "$outcome"; exit 6
@@ -191,6 +218,7 @@ fi
 
 # 5. the report, then the push
 if ! "$SKILL/bin/mqreport" "$out" "$pr" >"$MQ_RUN/reports/$pr.txt" 2>"$MQ_RUN/reports/$pr.err"; then
+  lane_soft_fail malformed
   write_inbox "$pr" blocked "The Fix run on #$pr returned a malformed report ($(head -1 "$MQ_RUN/reports/$pr.err")); nothing it claims is trusted." \
     "(a) read $out, check the PR by hand, then mq resume $pr"
   log malformed; exit 6
@@ -198,14 +226,10 @@ fi
 r() { sed -n "s/^$1: //p" "$MQ_RUN/reports/$pr.txt"; }
 # What the run did on GitHub besides pushing: the PR must still be open, and no comment it could have posted
 # (any login that is not a bot) may mention @coderabbitai.
-after="$(mktemp -d)"
-if ! fetch_review_data "$pr" "$after"; then
+if ! mentions="$(mentions)"; then
   write_inbox "$pr" blocked "Could not read #$pr's comments after the Fix run, so what it posted is unchecked." "(a) check by hand, then mq resume $pr"
-  rm -rf "$after"; log unchecked; exit 6
+  log unchecked; exit 6
 fi
-mentions="$(jq -rs --arg t "$started" '[.[][] | select(((.created_at // "") >= $t) and ((.user.login // "") | endswith("[bot]") | not)
-  and ((.body // "") | test("@coderabbitai"; "i"))) | .id] | map(tostring) | join(",")' "$after/comments.json" "$after/issues.json")"
-rm -rf "$after"
 pstate="$(gh pr view "$pr" -R "$REPO" --json state --jq .state 2>/dev/null)"
 if [ -n "$mentions" ] || [ "$pstate" != OPEN ]; then
   write_inbox "$pr" blocked "The Fix run on #$pr went outside its lane: $([ -n "$mentions" ] && printf 'comments %s mention @coderabbitai; ' "$mentions")the PR is ${pstate:-unreadable}." \

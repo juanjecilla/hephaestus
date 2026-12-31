@@ -8,8 +8,9 @@
 #   1. with `reviewers.sourcery: true` and a `reviewers.sourcery_request_cmd`, it asks Sourcery once per head SHA
 #      (`bash -c "$cmd" _ REPO PR`) and waits up to `reviewers.sourcery_wait` (600 s) for a comment by
 #      `reviewers.sourcery_login` (sourcery-ai[bot]) over later passes, never by sleeping;
-#   2. it runs Preflight (which runs prereview); a FAIL that a Fix run can act on (mergeable, required-checks,
-#      policy-checks, threads, prereview) or a Sourcery comment from the allow-listed login is a finding;
+#   2. it runs Preflight (which runs prereview); a FAIL a lane run can act on (mergeable, required-checks,
+#      policy-checks, prereview) or a Sourcery comment from the allow-listed login is a finding (unanswered
+#      CodeRabbit threads are the review Fix run's: the lane brief carries none);
 #   3. it writes $MQ_RUN/briefs/N.lane.md (gate lines and Sourcery findings, fenced as untrusted data) and, on
 #      findings, starts a lane Fix run (adapters/claude/fix.sh --lane) on the cheap model, detached unless
 #      MQ_FIX_SYNC=1. The run pushes to the draft (no review is spent) and its push is verified like any other.
@@ -103,7 +104,7 @@ for n in $(grep -E '^[0-9]+$' "$ORDER"); do
   "${PREFLIGHT:-$SKILL/bin/preflight}" "$n" >"$pf" 2>&1
   if grep -q '^FAIL github:' "$pf"; then say "$n: Preflight could not read GitHub; next pass"; [ -n "$d" ] && rm -rf "$d"; continue; fi
   gate="$MQ_RUN/reports/$n.lane-gate"
-  grep -E '^FAIL (mergeable|required-checks|policy-checks|threads|prereview):|^WARN prereview:' "$pf" >"$gate"
+  grep -E '^FAIL (mergeable|required-checks|policy-checks|prereview):|^WARN prereview:' "$pf" >"$gate"
   nonce="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
   brief="$MQ_RUN/briefs/$n.lane.md"
   kept="$(python3 -I "$SKILL/lib/mqreview.py" lane --dir "${d:-/nonexistent}" --pr "$n" --preflight "$gate" --nonce "$nonce" \

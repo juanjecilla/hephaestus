@@ -244,8 +244,9 @@ resolving or merging. For each one:
    (600 s) for a comment by `reviewers.sourcery_login` (`sourcery-ai[bot]`). It waits across ticks and never
    sleeps, so the window and the review slot are not held up. Off by default; see the Policy's comment for why.
 3. **The gate.** It runs Preflight on the PR, which runs `prereview`. A `FAIL github:` skips the PR until the next
-   tick. Only a FAIL a Fix run can act on counts: `mergeable`, `required-checks`, `policy-checks`, `threads`
-   or `prereview`. A FAIL about the PR body or the author does not.
+   tick. Only a FAIL a lane run can act on counts: `mergeable`, `required-checks`, `policy-checks` or
+   `prereview`. A FAIL about the PR body, the author or unanswered CodeRabbit threads (the review Fix run's job,
+   with the threads in its brief) does not.
 4. **The lane brief**, `$MQ_RUN/briefs/<pr>.lane.md`: those FAIL lines and `prereview`'s WARN lines, and the
    Sourcery comments since the request. Only comments by the exact allow-listed login are kept; others are dropped
    and counted. Each block is fenced as untrusted data, like a review brief.
@@ -254,7 +255,10 @@ resolving or merging. For each one:
    also works through `coderabbit-pre-review/checklist.md`, and pushes to the draft, which spends no review. Its
    push is verified with `mq verify-push`, with no protected path allowed, since no finding named one. Afterwards
    the PR is `queued` again. A lane run claims no Family paths, adds no strike and never marks the PR ready. Its
-   new head is looked at on a later tick, up to `max_runs`.
+   new head is looked at on a later tick, up to `max_runs`. A lane run that fails, times out or returns a
+   malformed report while the PR's branch did not move leaves the PR `queued` (`lane_result=error`), since the
+   lane is optional. If the branch moved, or a push, a comment or the PR's state breaks a guard, the PR is Blocked
+   as for any Fix run.
 
 When the slot moves on, the next K are a different set, so the lane follows the window. `mq lane` runs one pass by
 hand, under the supervisor's lock. `lane.k: 0` turns the lane off.

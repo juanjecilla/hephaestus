@@ -26,12 +26,15 @@ still want it.
 **A lane.** Each supervisor tick, after the window, the lane (`bin/mqlane`) takes the next `lane.k` (3) PRs of
 the order that are queued drafts. It never takes the PR in the CodeRabbit slot, or a held, Blocked, fixing,
 fixed, resolving or merging PR, or one with an inbox entry. For each, at most once per head SHA, it runs
-Preflight, which runs `prereview`. A FAIL a Fix run can act on starts a **lane Fix run** (`fix.sh --lane`):
+Preflight, which runs `prereview`. A FAIL a lane run can act on (not unanswered review threads, which belong
+to the review Fix run) starts a **lane Fix run** (`fix.sh --lane`):
 the same guards as a review Fix run, on the cheap model, from a lane brief that fences the gate output as
 data and points at the pre-review checklist. The run pushes to the draft. A PR gets at most `lane.max_runs`
 (2) lane runs. The lane never marks a PR ready, never requests a review and never comments. A lane push may
 touch no protected path, because no finding named one. A lane run claims no Family paths and adds no strike,
-because no review was spent. The PR is `queued` again afterwards. A PR a lane run is working on is `laning`,
+because no review was spent. The PR is `queued` again afterwards. A lane run that fails while the branch did not
+move leaves the PR `queued`: the lane is optional, so its failure does not take a reviewable PR out of the
+queue. A PR a lane run is working on is `laning`,
 and the window skips it.
 
 **Sourcery as a Policy switch, off by default.** `reviewers.sourcery: true` with a
@@ -63,9 +66,9 @@ Advice run, a Blocked ruling. The window keeps going to the next PR that is read
 - Drafts reach their first CodeRabbit round with the deterministic findings already fixed. The cost is cheap
   model runs that spend no review. They are bounded by `lane.k`, `lane.max_runs` and the Fix-run budget.
 - Up to `lane.k` lane runs and the review Fix runs can run at once, each in its own worktree. Nothing yet caps
-  the total number of concurrent runs across kinds.
+  the total number of concurrent runs across kinds (issue #18).
 - The Advice run's area is the model's own label. The closed list and the block list keep a mislabel from
-  becoming free-form, but a question about a blocked area labelled `code` would pass. The fresh Fix run that
+  becoming free-form, but a question about a blocked area labelled `code` would pass (issue #21). The fresh Fix run that
   follows still runs behind every guard, and its push is verified.
 - An accepted ruling is text from a model that read untrusted input, and it reaches the next brief as a ruling.
   It is length-capped, cannot mention `@coderabbitai`, and is headed as an agent's ruling so a person reading the
@@ -73,5 +76,6 @@ Advice run, a Blocked ruling. The window keeps going to the next PR that is read
   contradiction is out of scope.
 - The Sourcery request command comes from the committed Policy. It runs on the supervisor's machine, with the
   supervisor's credentials and no sandbox. The Policy is read from the base branch, so only a merged change can
-  set it. It is still code execution configured by the repository, and the reason the switch is off by default.
+  set it. It is still code execution configured by the repository, and the reason the switch is off by default
+  (sandboxing it: issue #20).
 - `mq resume` resets a PR's Advice-run count along with its strikes. A person's answer starts a fresh budget.

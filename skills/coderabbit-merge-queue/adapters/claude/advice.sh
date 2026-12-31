@@ -47,11 +47,13 @@ fi
 kind="$(pget "$pr" fix_kind)"; brief="$MQ_RUN/briefs/$pr.md"
 [ "$kind" = lane ] && brief="$MQ_RUN/briefs/$pr.lane.md"
 
-# The areas: the Policy's block list (an empty or absent list means the defaults), plus the engineering ones an
-# Advice run may rule on alone.
+# The areas: the Policy's block list (an empty or absent list means the defaults). The labels an answer may use are
+# always the default block areas, the engineering ones and the Policy's own, so a narrower block list never forces
+# a model to mislabel a migration question as code.
+defaults="$(printf '%s\n' "product behaviour" data sync migrations security "another pr")"
 blocks="$(mqp list advice.block_areas --default '' | grep . | lower)"
-[ -n "$blocks" ] || blocks="$(printf '%s\n' "product behaviour" data sync migrations security "another pr")"
-vocab="$(printf '%s\n%s\n' "$blocks" "$(printf '%s\n' code tests docs tooling ci)" | grep . | awk '!seen[$0]++' | paste -sd, -)"
+[ -n "$blocks" ] || blocks="$defaults"
+vocab="$(printf '%s\n%s\n%s\n' "$defaults" "$blocks" "$(printf '%s\n' code tests docs tooling ci)" | grep . | awk '!seen[$0]++' | paste -sd, -)"
 
 nonce="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
 fence() { # HEADER FILE
@@ -110,7 +112,9 @@ if [ "$scope" = in ] && [ -z "$blocked_area" ]; then
   {
     printf '\n## %s Advice run ruling (model %s, area %s; an agent'"'"'s ruling, not a person'"'"'s)\n\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$model" "$area"
-    printf 'Question: %s\n\nRuling: %s\n' "$(head -c 500 "$q" | tr '\n' ' ')" "$ruling"
+    # The question is model text derived from reviewer comments: referenced, never copied into the rulings.
+    cp "$q" "$q.$((used + 1))"
+    printf 'Question: see %s\n\nRuling: %s\n' "$q.$((used + 1))" "$ruling"
   } >>"$MQ_RUN/notes/$pr.md"
   pset "$pr" status fix-queued
   log "ruled-$area"; exit 0
