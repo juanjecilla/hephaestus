@@ -151,8 +151,10 @@ own_checkout() {
 }
 # An earlier run that stopped mid-merge (needs-advice on a conflict, a timeout) leaves an
 # unfinished merge, cherry-pick, revert or rebase, or unmerged paths, and every later checkout
-# would fail on it. Save what is there under $STATE/interrupted/<time>/ (branch, status, diff,
-# untracked list), abort it, reset the tracked files, and say so in state.md and to the person.
+# would fail on it. Save what is there under $STATE/interrupted/<time>/ (branch, status, diff.patch
+# against HEAD, index.patch for the staged changes, untracked list), abort it, reset the tracked
+# files, and say so in state.md and to the person. A staged change whose working file was put back
+# to HEAD is in no diff against HEAD, so index.patch is what keeps it.
 # Untracked files stay; nothing uses git stash, which the worktree shares with the main checkout.
 # Plain uncommitted edits with no such state are left alone. A failed save changes nothing.
 recover_worktree() {
@@ -170,6 +172,7 @@ recover_worktree() {
       && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
       && git -C "$WT" status --porcelain -b >"$dir/status" \
       && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
+      && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
       && git -C "$WT" ls-files --others --exclude-standard >"$dir/untracked"; }; then
     echo "$WT has an unfinished operation ($ops) that could not be saved to $dir"; return 1
   fi
@@ -182,7 +185,7 @@ recover_worktree() {
     esac >/dev/null 2>&1
   done
   git -C "$WT" reset -q --hard HEAD 2>/dev/null || { echo "git reset in $WT failed after saving to $dir"; return 1; }
-  printf '\n## %s worktree recovered\n\nRECOVERED: %s held an unfinished operation (%s) from an earlier run; its branch, status, diff.patch and untracked list are in %s; it was aborted and the tracked files reset.\n' \
+  printf '\n## %s worktree recovered\n\nRECOVERED: %s held an unfinished operation (%s) from an earlier run; its branch, status, diff.patch, index.patch and untracked list are in %s; it was aborted and the tracked files reset.\n' \
     "$(stamp)" "$WT" "$ops" "$dir" >>"$STATE_MD"
   notify_user "Merge queue $PROFILE: the worktree held an unfinished operation ($ops) from an earlier run; saved to $dir, aborted and reset"
 }

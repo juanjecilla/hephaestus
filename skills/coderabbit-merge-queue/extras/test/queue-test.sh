@@ -520,6 +520,30 @@ expect "plain uncommitted edits with no merge are not reset" "$(cat "$MQ_WORKTRE
 expect_none "and nothing is saved for them" "$STATE_DIR/interrupted"
 unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
+echo "adapter: a staged change left in the index by an unfinished merge is saved too"
+mq_setup
+G=(git -c user.email=t@t -c user.name=t -c commit.gpgsign=false -c init.defaultBranch=develop)
+"${G[@]}" init -q --bare "$FAKE_DIR/origin.git"
+"${G[@]}" clone -q "$FAKE_DIR/origin.git" "$FAKE_DIR/main" 2>/dev/null
+( cd "$FAKE_DIR/main" && echo base >f && echo base >h && "${G[@]}" add f h && "${G[@]}" commit -qm base && "${G[@]}" push -q origin HEAD:develop \
+  && "${G[@]}" checkout -qb side && echo side >f && "${G[@]}" commit -qam side && "${G[@]}" push -q origin side \
+  && "${G[@]}" checkout -q develop && echo other >f && "${G[@]}" commit -qam other && "${G[@]}" push -q origin develop )
+export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/staged-wt"
+"${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$MQ_WORKTREE" origin/side
+"${G[@]}" -C "$MQ_WORKTREE" merge -q origin/develop >/dev/null 2>&1   # conflicts on f only
+echo staged >"$MQ_WORKTREE/h"; "${G[@]}" -C "$MQ_WORKTREE" add h      # a staged change to h
+"${G[@]}" -C "$MQ_WORKTREE" show HEAD:h >"$MQ_WORKTREE/h"             # then the file put back to HEAD
+expect "the staged change is in the index only" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" "h"
+expect "and the working file of h is at HEAD" "$("${G[@]}" -C "$MQ_WORKTREE" diff --name-only HEAD -- h)" ""
+stop_event "STOP 29: merge conflict with base" "29"
+expect "the next event still starts its run" "$(claude_calls)" "1"
+saved_idx="$(find "$STATE_DIR/interrupted" -name index.patch 2>/dev/null | head -1)"
+expect_has "the staged change is saved in index.patch" "$(cat "$saved_idx" 2>/dev/null)" "+staged"
+expect_has "next to the diff against HEAD" "$(cat "$(dirname "$saved_idx")/diff.patch" 2>/dev/null)" "+<<<<<<<"
+expect "the index is reset after the save" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" ""
+expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
 echo "adapter: claude must be new enough to keep ambient settings out"
 mq_setup; export FAKE_CLAUDE_VERSION=2.1.200
 stop_event "STOP 26: CI failing"

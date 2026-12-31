@@ -53,7 +53,7 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    not). A timed-out run is BLOCKED, not retried. Report a timeout only when the deadline fired:
    a run KILLed from elsewhere (exit 137) is an error.
    Before the checkout, **recover a worktree left mid-operation** by an earlier run (a merge,
-   cherry-pick, revert or rebase, or unmerged paths): save its branch, status, diff and untracked
+   cherry-pick, revert or rebase, or unmerged paths): save its branch, status, diff, staged (index) diff and untracked
    list under `$STATE/interrupted/`, abort, reset the tracked files, and say so in `state.md`.
 7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.
 8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, leaves no
