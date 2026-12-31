@@ -49,7 +49,10 @@ recover from that line yourself:
 2. Find the line's reason in RUNBOOK.md's **STOP table** and follow the row and
    its fixer rules. Ignore the runbook's `mq` and `$STATE` steps; the stop line,
    `status.sh` and the queue's own output are what you have.
-3. Restart with the same command and the steps left, from the PR you fixed.
+3. Restart with the same command and the steps the row names, out of
+   `status.sh`'s `left:` list: usually from the PR you fixed, but without a PR
+   the row says to leave out (`closed without merging`) or one that turned out
+   done. If no step is left, the queue's work is finished; do not restart.
 
 To run it with notifications and an agent on every stop, use `mq start <profile>
 <steps>` instead (see "Merge queue: usage" in the repo README). The adapter then

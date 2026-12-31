@@ -10,6 +10,7 @@
 #   silent        exits 0 without writing anything to state.md
 #   stale         writes the runbook's STALE: note instead of a report
 #   fail          exits 3
+#   killed        exits 137 at once, as a process KILLed from outside would
 # `claude --version` prints FAKE_CLAUDE_VERSION (2.1.358) and counts as no run.
 # FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
 set -u
@@ -28,6 +29,7 @@ case "${FAKE_CLAUDE_OUTCOME:-ok}" in
   silent) exit 0 ;;
   stale) printf '\nSTALE: the record says RUNNING; nothing done\n' >>"$MQ_STATE/state.md"; exit 0 ;;
   fail) exit 3 ;;
+  killed) exit 137 ;;
 esac
 [ -n "${FAKE_CLAUDE_SLEEP:-}" ] && sleep "$FAKE_CLAUDE_SLEEP"
 case "${FAKE_CLAUDE_OUTCOME:-ok}" in

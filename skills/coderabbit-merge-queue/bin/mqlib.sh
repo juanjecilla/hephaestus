@@ -8,9 +8,10 @@
 #   release_lock         releases the lock, only if this shell still owns it
 #   notify_user MSG      a line in $STATE/notify.log, then a desktop notification (osascript on
 #                        macOS, notify-send elsewhere) when one exists; never fails
-#   run_with_timeout S CMD…   timeout / gtimeout when present, else a bash fallback. 124 on timeout.
-#                        Each sends TERM to the command's process group, then KILL after
-#                        MQ_KILL_GRACE seconds (30): a command that ignores TERM still ends.
+#   run_with_timeout S CMD…   runs CMD in a process group of its own; at S seconds sends TERM
+#                        to the group, then KILL after MQ_KILL_GRACE seconds (30). Returns only
+#                        once the whole group is gone, deadline or not. 124 only when the
+#                        deadline fired; otherwise CMD's own status (an outside KILL stays 137).
 
 load_profile() {
   local name="$1" dir="${MQ_PROFILE_DIR:-$HOME/.config/mq/profiles}"
@@ -87,21 +88,14 @@ notify_user() {
   return 0
 }
 
-run_with_timeout() {
-  local secs="$1"; shift
-  local grace="${MQ_KILL_GRACE:-30}"
-  # Both put the command in a process group of its own and signal the group; -k adds the KILL.
-  # A KILL ends them with 137: reported as 124, since the cause is the same timeout.
-  local rc
-  if command -v timeout >/dev/null 2>&1; then timeout -k "$grace" "$secs" "$@"; rc=$?
-  elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k "$grace" "$secs" "$@"; rc=$?
-  else _timeout_fallback "$secs" "$@"; return; fi
-  [ "$rc" -eq 137 ] && return 124
-  return "$rc"
-}
+# Not timeout(1): it returns as soon as the command it started exits, so a descendant that ignores
+# TERM outlives it and keeps the worktree after the lock is released; and it reports an outside
+# KILL as 137 like its own, so a crash would pass for a timeout.
+run_with_timeout() { _timeout_fallback "$@"; }
 
-# The fallback: the command runs as the leader of its own process group (job control), and the
-# watcher signals that whole group, so a child the command started does not outlive it.
+# The command runs as the leader of its own process group (job control). The watcher signals that
+# whole group at the deadline. Whenever the leader exits, the group is supervised until it is
+# empty: TERM, then KILL after the grace, so no child it started outlives the call.
 _timeout_fallback() {
   local secs="$1"; shift
   local grace="${MQ_KILL_GRACE:-30}" flag pid watcher rc
@@ -113,9 +107,7 @@ _timeout_fallback() {
     trap 'kill "$s" 2>/dev/null; exit 0' TERM
     sleep "$secs" & s=$!; wait "$s"
     echo 1 >"$flag"
-    kill -TERM -- "-$pid" 2>/dev/null
-    for _ in $(seq 1 "$grace"); do kill -0 -- "-$pid" 2>/dev/null || exit 0; sleep 1; done
-    kill -KILL -- "-$pid" 2>/dev/null
+    _end_group "$pid" "$grace"
   ) & watcher=$!
   wait "$pid"; rc=$?
   if [ -s "$flag" ]; then
@@ -123,5 +115,17 @@ _timeout_fallback() {
     rm -f "$flag"; return 124
   fi
   kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+  # The leader ended, but what it left running in its group goes too.
+  kill -0 -- "-$pid" 2>/dev/null && _end_group "$pid" "$grace"
+  if [ -s "$flag" ]; then rc=124; fi   # the deadline fired just as the leader exited
   rm -f "$flag"; return "$rc"
+}
+
+# _end_group PGID GRACE: TERM the group, wait up to GRACE seconds for it to empty, then KILL it.
+_end_group() {
+  kill -TERM -- "-$1" 2>/dev/null
+  for _ in $(seq 1 "$2"); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 1; done
+  kill -KILL -- "-$1" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 0.2; done
+  return 0
 }

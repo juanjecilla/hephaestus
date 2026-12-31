@@ -52,13 +52,16 @@ export MQ_LOCK_OWNER="$LOCK_TOKEN"
 # A queue event that the record no longer describes (a later queue started, or stopped on another
 # PR) is stale: note it and run nothing. The queue writes its record before it notifies.
 stale_reason() {
-  local verdict stop
+  local verdict stop left
   verdict="$("$RUN/extras/status.sh" "$STATE/last-exit" 2>/dev/null | head -1)"
   stop="$(sed -n 's/^stop=//p' "$STATE/last-exit" 2>/dev/null | head -1)"
+  left="$(sed -n 's/^remaining=//p' "$STATE/last-exit" 2>/dev/null | head -1)"
   case "$EVENT" in
-    # The queue's message is the record's stop line plus " (left: …)".
-    stop) [[ $verdict == STOPPED* ]] && [ -n "$stop" ] && { [ "$MSG" = "$stop" ] || [[ $MSG == "$stop (left: "* ]]; } && return 1
-          echo "the record says '${verdict:-none}' (${stop:-no stop line}), not this stop" ;;
+    # The queue's message is exactly the record's stop line plus " (left: <remaining>)". The
+    # whole of it must match: a delayed stop on the same PR and reason, from a queue started with
+    # other steps, would otherwise restart those steps.
+    stop) [[ $verdict == STOPPED* ]] && [ -n "$stop" ] && [ "$MSG" = "$stop (left: $left)" ] && return 1
+          echo "the record says '${verdict:-none}' (${stop:-no stop line} (left: $left)), not this stop" ;;
     died) [[ $verdict == DIED* ]] && return 1; echo "the record says '${verdict:-none}', not DIED" ;;
     done) [[ $verdict == DONE* ]] && return 1; echo "the record says '${verdict:-none}', not DONE" ;;
     *) return 1 ;;
@@ -70,12 +73,15 @@ if why="$(stale_reason)"; then
   exit 0
 fi
 
-# Strikes: earlier stop events on this PR (first attempts only, so an escalation is one strike).
+# Strikes: earlier stop runs on this PR (first attempts only, so an escalation is one strike).
+# Only lines that ran an agent count: `model=-` marks an event that ran none (BLOCKED, stale,
+# an error before the start), which is neither a strike nor the last model and outcome.
 # Read under the lock, so an event that waited for another run sees that run's strike.
 strikes=0; last_model=""; last_outcome=""
 if [ "$EVENT" = stop ] && [ -n "$PR" ]; then
-  strikes=$(grep -cE "event=stop pr=$PR model=[^ ]+ attempt=1 " "$RUNS" || true)
-  last=$(grep -E "event=stop pr=$PR model=[^ ]+ attempt=[1-9]" "$RUNS" | tail -1)
+  ran="$(grep -E "event=stop pr=$PR model=[^ ]+ attempt=[1-9]" "$RUNS" | grep -v ' model=- ' || true)"
+  strikes=$(grep -c ' attempt=1 ' <<<"$ran" || true)
+  last=$(tail -1 <<<"$ran")
   if [ -n "$last" ]; then
     last_model=$(sed -n 's/.* model=\([^ ]*\) .*/\1/p' <<<"$last")
     last_outcome=$(sed -n 's/.* outcome=\([^ ]*\)$/\1/p' <<<"$last")
@@ -125,7 +131,9 @@ setup_worktree() { # prints what failed
       err="$(git -C "$REPO_DIR" fetch -q origin 2>&1)" || { echo "git fetch in $REPO_DIR failed: $err"; return 1; }
       err="$(git -C "$REPO_DIR" worktree add -q --detach "$WT" "$base" 2>&1)" || { echo "git worktree add $WT failed: $err"; return 1; }
     else
+      own_checkout || return 1
       err="$(git -C "$WT" fetch -q origin 2>&1)" || { echo "git fetch in $WT failed: $err"; return 1; }
+      recover_worktree || return 1
       err="$(git -C "$WT" checkout -q --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
     fi
     local f
@@ -133,10 +141,50 @@ setup_worktree() { # prints what failed
       [ -f "$REPO_DIR/$f" ] && cp -p "$REPO_DIR/$f" "$WT/$f"
     done
   fi
-  # Its own checkout, not a plain directory that happens to sit inside some other repository.
+  own_checkout
+}
+# Its own checkout, not a plain directory that happens to sit inside some other repository.
+own_checkout() {
   local top here
   top="$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)"; here="$(cd "$WT" 2>/dev/null && pwd -P)"
   [ -n "$top" ] && [ "$(cd "$top" && pwd -P)" = "$here" ] || { echo "$WT is not a git checkout"; return 1; }
+}
+# An earlier run that stopped mid-merge (needs-advice on a conflict, a timeout) leaves an
+# unfinished merge, cherry-pick, revert or rebase, or unmerged paths, and every later checkout
+# would fail on it. Save what is there under $STATE/interrupted/<time>/ (branch, status, diff,
+# untracked list), abort it, reset the tracked files, and say so in state.md and to the person.
+# Untracked files stay; nothing uses git stash, which the worktree shares with the main checkout.
+# Plain uncommitted edits with no such state are left alone. A failed save changes nothing.
+recover_worktree() {
+  local op ops="" p dir
+  for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    p="$(git -C "$WT" rev-parse --git-path "$op" 2>/dev/null)" || continue
+    case "$p" in /*) ;; *) p="$WT/$p" ;; esac
+    [ -e "$p" ] && ops="$ops $op"
+  done
+  [ -n "$(git -C "$WT" ls-files -u 2>/dev/null)" ] && ops="$ops unmerged-paths"
+  [ -z "$ops" ] && return 0
+  ops="${ops# }"
+  dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if ! { mkdir -p "$dir" \
+      && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
+      && git -C "$WT" status --porcelain -b >"$dir/status" \
+      && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
+      && git -C "$WT" ls-files --others --exclude-standard >"$dir/untracked"; }; then
+    echo "$WT has an unfinished operation ($ops) that could not be saved to $dir"; return 1
+  fi
+  for op in $ops; do
+    case "$op" in
+      MERGE_HEAD) git -C "$WT" merge --abort ;;
+      CHERRY_PICK_HEAD) git -C "$WT" cherry-pick --abort ;;
+      REVERT_HEAD) git -C "$WT" revert --abort ;;
+      rebase-*) git -C "$WT" rebase --abort ;;
+    esac >/dev/null 2>&1
+  done
+  git -C "$WT" reset -q --hard HEAD 2>/dev/null || { echo "git reset in $WT failed after saving to $dir"; return 1; }
+  printf '\n## %s worktree recovered\n\nRECOVERED: %s held an unfinished operation (%s) from an earlier run; its branch, status, diff.patch and untracked list are in %s; it was aborted and the tracked files reset.\n' \
+    "$(stamp)" "$WT" "$ops" "$dir" >>"$STATE_MD"
+  notify_user "Merge queue $PROFILE: the worktree held an unfinished operation ($ops) from an earlier run; saved to $dir, aborted and reset"
 }
 if ! wt_err="$(setup_worktree)"; then
   block "the $EVENT run could not prepare its worktree: $(tr '\n' ' ' <<<"$wt_err" | cut -c1-300). Options: (a) fix the checkout (REPO_DIR, MQ_WORKTREE), then mq answer $PROFILE \"retry\"; (b) handle the event by hand."
@@ -184,7 +232,8 @@ Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_
   section="$(tail -n +"$((mark + 1))" "$STATE_MD")"
   field() { sed -n "s/^$1: *//p" <<<"$section" | head -1; }
   outcome=ok
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then outcome=timeout
+  # 124 only when the deadline fired (run_with_timeout): a KILL from elsewhere (137) is an error.
+  if [ "$rc" -eq 124 ]; then outcome=timeout
   elif [ "$rc" -ne 0 ]; then outcome=error
   elif grep -q '^BLOCKED:' <<<"$section"; then outcome=blocked
   elif grep -q '^STALE:' <<<"$section"; then outcome=stale

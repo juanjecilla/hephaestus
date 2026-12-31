@@ -25,8 +25,9 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    the lock stays held past `LOCK_WAIT`, exit 75, log the skip and notify the person
    (`notify_user`): nothing else tells them the queue is still stopped. Do not run.
    Then **read the strikes and check the event** under the lock: an event whose record no
-   longer matches (`status.sh` verdict, and for a stop the record's `stop=` line) is stale, so
-   log it, write a `STALE:` line and run nothing.
+   longer matches (`status.sh` verdict, and for a stop the whole message against the record's
+   `stop=` line followed by `(left: <remaining>)`) is stale, so log it, write a `STALE:` line and run
+   nothing.
 3. **Run `RUNBOOK.md` headless**, as the agent's instructions, with the event, the profile, the
    state path, the run copy and a worktree in the prompt. It must be a single non-interactive
    invocation that exits when the run is done.
@@ -37,7 +38,9 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    MCP servers and no ambient configuration: no user, project or local settings file, hook or
    allow rule may apply. Set `GH_REPO` to the profile's `REPO`.
 5. **Choose the model from strikes** the way the Claude adapter does. A strike is an earlier
-   first-attempt stop run on the same PR in `runs.log`. The first and second stops on a PR
+   first-attempt stop run on the same PR in `runs.log`; a line with `model=-` started no agent
+   (BLOCKED, stale, an error before the start) and counts neither as a strike nor as the last
+   model and outcome. The first and second stops on a PR
    (strikes 0 and 1) use the cheap model, the third (strike 2) the strong one, and the fourth
    (strike 3) is BLOCKED without a run. A PR whose last run returned `needs-advice` goes to the
    strong model, or to BLOCKED if that run already was the strong one. Within one event, of any
@@ -46,7 +49,12 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    that harness's model names.
 6. **Bound the run in wall-clock time** (`MQ_RUN_TIMEOUT`), and make the bound hold: TERM the
    run's whole process group, then KILL it after a grace (`MQ_KILL_GRACE`) if it is still there
-   (`run_with_timeout` does both). A timed-out run is BLOCKED, not retried.
+   (`run_with_timeout` does both, and returns only once the whole group is gone, deadline or
+   not). A timed-out run is BLOCKED, not retried. Report a timeout only when the deadline fired:
+   a run KILLed from elsewhere (exit 137) is an error.
+   Before the checkout, **recover a worktree left mid-operation** by an earlier run (a merge,
+   cherry-pick, revert or rebase, or unmerged paths): save its branch, status, diff and untracked
+   list under `$STATE/interrupted/`, abort, reset the tracked files, and say so in `state.md`.
 7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.
 8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, leaves no
    report (none of the report, `BLOCKED:` or `STALE:` in its part of `state.md`), its worktree

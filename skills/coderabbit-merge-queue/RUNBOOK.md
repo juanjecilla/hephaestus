@@ -22,16 +22,16 @@ The prompt that started you names these. The adapter exports the same as environ
 
 1. **Read the profile and the state.** `$STATE/state.md` (the last 200 lines are enough, but read the last BLOCKED or answer entry in full), and `$STATE/queue.log` from its last `--- mq queue` line (each start appends one; what comes before it belongs to earlier queues). `mq status $PROFILE` prints the queue's verdict from `$STATE/last-exit`, its stop line, and the steps this queue has left.
 2. **Confirm the event is the current one.** A notification can arrive late, after another queue started or stopped somewhere else, so match its identity, not only its kind:
-   - `stop`: `mq status` says `STOPPED`, and its stop line is the MESSAGE's `STOP <pr>: <reason>` (the part before ` (left: …)`), same PR and same reason.
+   - `stop`: `mq status` says `STOPPED`, and the whole MESSAGE is its stop line followed by `(left: <steps>)` with exactly the steps of its `left:` line: same PR, same reason and same steps left. A queue started later with other steps can stop on the same PR for the same reason; its record then names other steps, and the old event is stale.
    - `done`: `DONE`. `died`: `DIED`, with the pid the MESSAGE names.
-   - `answer`: the last `BLOCKED:` line in `state.md` is followed by the answer and by no later run heading. The event it answers is the `MESSAGE:` under the run heading just above that `BLOCKED:` line; confirm *that* event against the record as above, then act on it with the answer.
+   - `answer`: the last `BLOCKED:` line in `state.md` is followed by the answer and by no later run heading. The event it answers is the `MESSAGE:` under the run heading just above that `BLOCKED:` line; confirm *that* event against the record by the same rule as above, steps left included, then act on it with the answer.
    - `manual`: nothing to match; read the state and decide from it.
 
    If it does not match, the event is stale: append one line starting `STALE:` to `state.md` (what the event said and what the record says), restart nothing, and exit. The `STALE:` line stands in for the report.
 3. **Find the matching row** in the STOP table below and follow it. The stop line's reason is the key; `done` and `died` have their own rows. The reasons are the ones the queue scripts print; a reason may carry a suffix the row does not show (`inline=N`, `(full review)`).
 4. **Act** within the fixer rules below.
 5. **Write the report** (the fixed shape at the end) to `state.md`, under a `## <UTC time> <EVENT> <PR>` heading.
-6. **Restart or block.** If the row says restart, run `mq start $PROFILE <steps>` with the steps still to do (the `left:` part of the stop line, starting from the PR you fixed). If the row says BLOCKED, write it (below) and do not restart. Then exit.
+6. **Restart or block.** If the row says restart, run `mq start $PROFILE <steps>` with the steps the row names, taken from the record's `left:` list as `mq status` prints it (step 2 made sure the MESSAGE carries the same list): usually from the PR you fixed, or the steps after one that turned out closed or done. If no step is left to restart with (the last one turned out closed, retargeted or already merged), do not run `mq start`, which needs at least one step: the queue's work is finished, so follow **Done** below instead, and say so in the report. If the row says BLOCKED, write it (below) and do not restart. Then exit.
 
 ## STOP table
 
@@ -39,14 +39,14 @@ Read the STOP line's reason and match the row. `N` is the PR.
 
 | Reason | Do |
 |---|---|
-| `review state=CHANGES_REQUESTED inline=N`, or `review state=CHANGES_REQUESTED` with no count (`fullreview.sh` prints none) | Read the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
-| `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠). Fix them; there is nothing to reply to inline. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
-| `review state=COMMENTED` (no count) | Read both: the root inline comments that have no reply, and the newest review's body. Inline ones as in `CHANGES_REQUESTED`; body ones as in the row above. |
+| `review state=CHANGES_REQUESTED inline=N`, or `review state=CHANGES_REQUESTED` with no count (`fullreview.sh` prints none) | Read both sources: the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`) and the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`, its "Outside diff range" and nitpick sections hold findings with no inline comment). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones, inline and body, in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
+| `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠). Fix them in **one** push; there is nothing to reply to inline. Restart from N. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
+| `review state=COMMENTED` (no count) | Read both: the root inline comments that have no reply, and the newest review's body. Inline ones as in `CHANGES_REQUESTED`; body ones as in the row above. Fix them all in **one** push, then restart from N, whether the findings were inline, in the body or both. |
 | `merge conflict with base` | Merge the base into the branch, resolve (usually both sides, plus the base's new helpers), run the touched modules' tests, push. Restart from N. |
 | `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
 | `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
-| `CI failing` | Read `gh run view <id> --log-failed` and grep for `e: `, `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
+| `CI failing` | Read `gh run view <id> --log-failed` and grep for compile errors (`e:` followed by a space), `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
 | `rate limited`, `rate limited (full review)`, `no review in N min` or `no full review in N polls` | Nothing to fix. Restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
 | `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
 | `merge refused` | Check branch protection and the required checks (`gh pr checks N --required`). Never `--admin`. If the cause is a conflict, handle it as above. Otherwise BLOCKED. |
@@ -70,7 +70,7 @@ Do not restart the queue. Exit.
 
 ### Died
 
-The queue process is gone without recording an exit (killed, or crashed). Use only the **current** queue's progress: `mq status $PROFILE` prints `pending (this queue's log): …`, the steps of `$STATE/queue.steps` with no `merged N`, `retargeted N`, `already on <base>: N` or `closed N` line after the last `--- mq queue` marker in `queue.log`. A line before that marker is an earlier queue's and proves nothing about this one. Restart with the pending steps (`mq start $PROFILE <steps>`), after checking with `gh pr view` that the first one is not already merged (a merge can land without its log line; `nextpr.sh` skips a merged PR in any case). If `queue.log` has no marker, or the pending list does not agree with what GitHub shows, BLOCKED.
+The queue process is gone without recording an exit (killed, or crashed). Use only the **current** queue's progress: `mq status $PROFILE` prints `pending (this queue's log): …`, the steps of `$STATE/queue.steps` with no `merged N`, `retargeted N`, `already on <base>: N` or `closed N` line after the last `--- mq queue` marker in `queue.log`. A line before that marker is an earlier queue's and proves nothing about this one. Restart with the pending steps (`mq start $PROFILE <steps>`), after checking with `gh pr view` that the first one is not already merged (a merge can land without its log line; `nextpr.sh` skips a merged PR in any case). If the pending list is empty (the queue died after logging its last step), do not run `mq start`: check with `gh pr view` that every step of `queue.steps` is merged, closed or on the base, and if so the queue's work is finished, so follow **Done**. If `queue.log` has no marker, or the pending list (empty or not) does not agree with what GitHub shows, BLOCKED.
 
 ## Fixer rules
 
@@ -92,10 +92,12 @@ These apply to every fix above.
 - a merge conflict is outside docs, a changelog or the version catalog;
 - anything touches security, migrations or user data.
 
+Before you return `needs-advice` or write BLOCKED, leave `WORKTREE` with no operation in progress: abort a merge, cherry-pick or rebase you started (`git merge --abort`, `git cherry-pick --abort`, `git rebase --abort`), so the next run can check out. The adapter recovers a worktree left mid-merge (it saves the diff under `$STATE/interrupted/` and resets), but that is a safety net, not the plan.
+
 Use `needs-user` only for something no run can decide for the person (a product choice, a credential, a decision to ship).
 
 **Never**
-- Start, stop or restart a queue by any means except `mq start`, and only with the steps a row tells you to restart with: from a PR you fixed, from N on a row with nothing to fix (`rate limited`, `no full review`), the steps after a step that turned out done, or the steps in the Died row (Done never restarts);
+- Start, stop or restart a queue by any means except `mq start`, and only with the steps a row tells you to restart with: from a PR you fixed, from N on a row with nothing to fix (`rate limited`, `no full review`), the steps after a step that turned out done, or the steps in the Died row (Done never restarts, and neither does an empty list of steps: that is Done);
 - merge a PR other than the one in the event, except the bot PRs in Done;
 - merge without a CodeRabbit approval and green required checks, or use `--admin`. The one exception is a bot PR in Done: CodeRabbit never reviews those, so green required checks are its whole gate;
 - mark a PR ready (other than `gh pr ready N --undo`), or touch a PR outside the event. The exceptions are the bot PRs in Done and the queue preparation in **Before a restart**: drafting, retargeting and rebuilding the PRs you are about to restart the queue with, and nothing else on them;
@@ -104,7 +106,7 @@ Use `needs-user` only for something no run can decide for the person (a product 
 
 ## Model and strikes
 
-The adapter chose your model before it started you. A **strike** is an earlier stop run on the same PR (its first attempts in `runs.log`). The first and second stops on a PR (strikes 0 and 1) run on Haiku, the third (strike 2) on Opus, and the fourth is BLOCKED without a run. A PR whose last run returned `needs-advice` on Haiku goes to Opus; on Opus, BLOCKED. Within one event, a `needs-advice` from Haiku is run again on Opus by the adapter, for every event type, so you do not restart the queue for that.
+The adapter chose your model before it started you. A **strike** is an earlier stop run on the same PR (its first attempts in `runs.log`); a stop that was BLOCKED without a run (`model=-`) is no strike and no last run. The first and second stops on a PR (strikes 0 and 1) run on Haiku, the third (strike 2) on Opus, and the fourth is BLOCKED without a run. A PR whose last run returned `needs-advice` on Haiku goes to Opus; on Opus, BLOCKED. Within one event, a `needs-advice` from Haiku is run again on Opus by the adapter, for every event type, so you do not restart the queue for that.
 
 ## Report
 

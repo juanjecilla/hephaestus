@@ -24,9 +24,10 @@ One headless agent session on one Event. It reads the state, acts, writes its re
 queue or blocks, then exits. A Run holds no context between Events; the state on disk is the only memory.
 
 **Strike**
-An earlier Stop on the same PR. The first Stop has no strikes; the Run that handles it chooses the cheap
-model, and so does the second (one strike). The third Stop (two strikes) runs on the strong model, and the
-fourth is Blocked without a Run (see RUNBOOK.md "Model and strikes").
+An earlier Stop on the same PR that started a Run (a Stop Blocked without a Run is no strike). The
+first Stop has no strikes; the Run that handles it chooses the cheap model, and so does the second (one
+strike). The third Stop (two strikes) runs on the strong model, and the fourth is Blocked without a Run
+(see RUNBOOK.md "Model and strikes").
 
 **Profile**
 The settings for one repository's queue: its base branch, merge flags, bot policy, build commands and

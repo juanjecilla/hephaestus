@@ -10,7 +10,8 @@ bad()  { fail=$((fail + 1)); echo "  FAIL $1"; }
 expect()      { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected '$3', got '$2'"; fi; }
 expect_has()  { if grep -qF -- "$3" <<<"$2"; then ok "$1"; else bad "$1: '$3' not in: $2"; fi; }
 expect_file() { if [ -e "$2" ]; then ok "$1"; else bad "$1: no $2"; fi; }
-expect_none() { if [ ! -e "$2" ]; then ok "$1"; else bad "$1: $2 exists"; fi; }
+# Both tests: -e follows a symlink, and the lock is a symlink to a token that is no file.
+expect_none() { if [ ! -e "$2" ] && [ ! -L "$2" ]; then ok "$1"; else bad "$1: $2 exists"; fi; }
 
 SINCE="2026-11-01T09:00:00Z"
 TMPS=()
@@ -352,8 +353,9 @@ claude_calls() { cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0; }
 # rec_stop "STOP N: reason": the record a queue leaves when it stops there
 rec_stop() { printf 'status=stopped\npid=999999\nat=2026-12-12T00:00:00Z\nstop=%s\nremaining=%s\n' "$1" "${2:-}" >"$STATE_DIR/last-exit"; }
 rec_done() { printf 'status=done\npid=999999\nat=2026-12-12T00:00:00Z\nstop=\nremaining=\n' >"$STATE_DIR/last-exit"; }
-# stop_event "STOP N: reason" [LEFT]: the record, then the adapter on the queue's message
-stop_event() { rec_stop "$1" "${2:-}"; "$ADAPTER" mq-test "$1${2:+ (left: $2)}" </dev/null; }
+# stop_event "STOP N: reason" [LEFT]: the record, then the adapter on the queue's message, which
+# fullqueue.sh always writes as the stop line plus " (left: <remaining>)"
+stop_event() { rec_stop "$1" "${2:-}"; "$ADAPTER" mq-test "$1 (left: ${2:-})" </dev/null; }
 # skill_copy: a copy of the skill whose scripts a test may replace
 skill_copy() { local c; c="$(mktemp -d)"; TMPS+=("$c"); cp -R "$SKILL_DIR/." "$c/"; echo "$c"; }
 # holder NAME HOLD: takes the profile lock, logs "start NAME"/"end NAME" around a HOLD-second hold
@@ -397,6 +399,16 @@ expect "a stop on PR A delivered after the queue stopped on PR B starts no run" 
 mq_setup; rec_stop "STOP 7: CI failing" "7"
 "$ADAPTER" mq-test "STOP 7: CI failing before review (no review spent) (left: 7)" </dev/null
 expect "nor does another stop line on the same PR" "$(claude_calls)" "0"
+mq_setup; rec_stop "STOP 7: CI failing" "7 9"
+"$ADAPTER" mq-test "STOP 7: CI failing (left: 7 8)" </dev/null
+expect "nor a stop on the same PR and reason whose steps left are not the record's" "$(claude_calls)" "0"
+expect_has "and the STALE line names the record's steps" "$(cat "$STATE_DIR/state.md")" "(left: 7 9)), not this stop"
+mq_setup; rec_stop "STOP 7: CI failing" "7 9"
+"$ADAPTER" mq-test "STOP 7: CI failing (left: 7 9 10)" </dev/null
+expect "nor one whose list only starts with the record's" "$(claude_calls)" "0"
+mq_setup; rec_stop "STOP 7: CI failing" "7 9"
+"$ADAPTER" mq-test "STOP 7: CI failing" </dev/null
+expect "nor the stop line without its steps left" "$(claude_calls)" "0"
 
 echo "adapter: model escalation by strikes"
 mq_setup
@@ -412,9 +424,9 @@ echo "adapter: strikes are read under the lock"
 mq_setup; export FAKE_CLAUDE_SLEEP=2
 printf 'ts=x event=stop pr=80 model=haiku attempt=1 outcome=ok\nts=x event=stop pr=80 model=haiku attempt=1 outcome=ok\n' >"$STATE_DIR/runs.log"
 rec_stop "STOP 80: CI failing"
-"$ADAPTER" mq-test "STOP 80: CI failing" </dev/null & a=$!
+"$ADAPTER" mq-test "STOP 80: CI failing (left: )" </dev/null & a=$!
 sleep 0.5
-"$ADAPTER" mq-test "STOP 80: CI failing" </dev/null & b=$!
+"$ADAPTER" mq-test "STOP 80: CI failing (left: )" </dev/null & b=$!
 wait "$a" "$b"
 expect "an event that waited for the third strike's run sees it, and blocks instead of running" "$(claude_calls)" "1"
 expect_has "the first ran on opus" "$(cat "$FAKE_DIR/claude-args-1")" "opus"
@@ -428,6 +440,16 @@ expect "haiku then opus: two runs for one event" "$(claude_calls)" "2"
 expect_has "the second is on opus" "$(cat "$FAKE_DIR/claude-args-2")" "opus"
 expect_has "runs.log records the escalation as attempt 2" "$(cat "$STATE_DIR/runs.log")" "pr=20 model=opus attempt=2 outcome=needs-advice"
 expect_has "opus returning needs-advice blocks" "$(cat "$STATE_DIR/state.md")" "BLOCKED: opus returned needs-advice"
+stop_event "STOP 20: review state=CHANGES_REQUESTED inline=1"
+expect "the next stop after opus's needs-advice blocks without a run" "$(claude_calls)" "2"
+stop_event "STOP 20: review state=CHANGES_REQUESTED inline=1"
+expect "and so does the one after it: a run-less BLOCKED is not the last run" "$(claude_calls)" "2"
+expect "and no run-less BLOCKED counts as a strike" "$(grep -c 'BLOCKED: opus returned needs-advice\|BLOCKED: PR 20 stopped the queue 1 times' "$STATE_DIR/state.md")" "3"
+mq_setup; export FAKE_CLAUDE_OUTCOME=ok
+for _ in 1 2 3; do stop_event "STOP 31: CI failing"; done
+stop_event "STOP 31: CI failing"; stop_event "STOP 31: CI failing"
+expect "after three strikes every later stop blocks, none runs" "$(claude_calls)" "3"
+expect "and each says three strikes, not more" "$(grep -c 'BLOCKED: PR 31 stopped the queue 3 times' "$STATE_DIR/state.md")" "2"
 mq_setup; rec_done; export FAKE_CLAUDE_OUTCOME=needs-advice
 "$ADAPTER" mq-test "Merge queue: all done" </dev/null
 expect "a done run that needs advice runs again too" "$(claude_calls)" "2"
@@ -470,6 +492,34 @@ stop_event "STOP 25: CI failing"
 expect "an existing MQ_WORKTREE that is not a checkout of its own starts no run either" "$(claude_calls)" "0"
 expect_has "and says so" "$(cat "$STATE_DIR/state.md")" "is not a git checkout"
 
+echo "adapter: an unfinished merge left in the worktree does not block later events"
+mq_setup
+G=(git -c user.email=t@t -c user.name=t -c commit.gpgsign=false -c init.defaultBranch=develop)
+"${G[@]}" init -q --bare "$FAKE_DIR/origin.git"
+"${G[@]}" clone -q "$FAKE_DIR/origin.git" "$FAKE_DIR/main" 2>/dev/null
+( cd "$FAKE_DIR/main" && echo base >f && "${G[@]}" add f && "${G[@]}" commit -qm base && "${G[@]}" push -q origin HEAD:develop \
+  && "${G[@]}" checkout -qb side && echo side >f && "${G[@]}" commit -qam side && "${G[@]}" push -q origin side \
+  && "${G[@]}" checkout -q develop && echo other >f && "${G[@]}" commit -qam other && "${G[@]}" push -q origin develop )
+export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/runs-wt"
+"${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$MQ_WORKTREE" origin/side
+"${G[@]}" -C "$MQ_WORKTREE" merge -q origin/develop >/dev/null 2>&1   # conflicts, as a run would leave it
+expect "the setup leaves a conflicted merge" "$("${G[@]}" -C "$MQ_WORKTREE" ls-files -u | wc -l | tr -d ' ')" "3"
+stop_event "STOP 27: merge conflict with base" "27"
+expect "the next event still starts its run" "$(claude_calls)" "1"
+expect "after the merge was aborted" "$(test -e "$("${G[@]}" -C "$MQ_WORKTREE" rev-parse --path-format=absolute --git-path MERGE_HEAD)" && echo merging || echo clean)" "clean"
+expect "on the base branch" "$("${G[@]}" -C "$MQ_WORKTREE" rev-parse HEAD)" "$("${G[@]}" -C "$REPO_DIR" rev-parse origin/develop)"
+saved="$(find "$STATE_DIR/interrupted" -name diff.patch 2>/dev/null | head -1)"
+expect_has "with the interrupted diff saved under the state" "$(cat "$saved" 2>/dev/null)" "+<<<<<<<"
+expect_has "and the commit it was on" "$(cat "$(dirname "$saved")/branch" 2>/dev/null)" "$("${G[@]}" -C "$REPO_DIR" rev-parse origin/side)"
+expect_has "and state.md says so, without blocking" "$(cat "$STATE_DIR/state.md")" "RECOVERED: $MQ_WORKTREE held an unfinished operation (MERGE_HEAD unmerged-paths)"
+expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+rm -rf "$STATE_DIR/interrupted"
+echo dirty >"$MQ_WORKTREE/f"
+stop_event "STOP 28: CI failing" "28"
+expect "plain uncommitted edits with no merge are not reset" "$(cat "$MQ_WORKTREE/f")" "dirty"
+expect_none "and nothing is saved for them" "$STATE_DIR/interrupted"
+unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
 echo "adapter: claude must be new enough to keep ambient settings out"
 mq_setup; export FAKE_CLAUDE_VERSION=2.1.200
 stop_event "STOP 26: CI failing"
@@ -491,6 +541,10 @@ expect_none "and the lock is released" "$STATE_DIR/run.lock"
 mq_setup; export FAKE_CLAUDE_OUTCOME=spawn-child MQ_RUN_TIMEOUT=1
 stop_event "STOP 42: CI failing"; sleep 0.5
 expect "a child the run started is stopped with it" "$(kill -0 "$(cat "$FAKE_DIR/child-pid")" 2>/dev/null && echo alive || echo gone)" "gone"
+mq_setup; export FAKE_CLAUDE_OUTCOME=killed MQ_RUN_TIMEOUT=20
+stop_event "STOP 43: CI failing"
+expect_has "a run KILLed from outside, before its deadline, is an error, not a timeout" "$(cat "$STATE_DIR/runs.log")" "pr=43 model=haiku attempt=1 outcome=error"
+expect_has "and says the exit it saw" "$(cat "$STATE_DIR/state.md")" "failed (exit 137)"
 export FAKE_CLAUDE_OUTCOME=ok MQ_RUN_TIMEOUT=20 MQ_KILL_GRACE=2
 
 echo "mqlib: the timeout fallback (no timeout/gtimeout)"
@@ -505,6 +559,24 @@ expect "a command that ignores SIGTERM gets KILL after the grace" "$rc" "124"
 expect "within seconds, not the command's 30" "$([ $((SECONDS - start)) -lt 10 ] && echo yes || echo no)" "yes"
 bash -c '. "$1"; _timeout_fallback 5 bash -c "exit 7"' _ "$LIB"; rc=$?
 expect "a command that ends in time keeps its own exit code" "$rc" "7"
+
+echo "mqlib: run_with_timeout supervises the whole group"
+mq_setup
+# The leader exits on TERM at once; its child ignores TERM. Only the KILL after the grace ends it.
+start=$SECONDS
+MQ_KILL_GRACE=1 bash -c '. "$1"; run_with_timeout 1 bash -c "(trap \"\" TERM; sleep 30; :) & echo \$! >\"$2/rt-child\"; sleep 30"' _ "$LIB" "$FAKE_DIR"; rc=$?
+expect "a timed-out command whose child ignores TERM returns 124" "$rc" "124"
+expect "the child recorded its pid" "$(grep -cE '^[0-9]+$' "$FAKE_DIR/rt-child")" "1"
+expect "and only once that child is gone (no sleep before this check)" "$(kill -0 "$(cat "$FAKE_DIR/rt-child")" 2>/dev/null && echo alive || echo gone)" "gone"
+expect "within the deadline plus the grace, not the child's 30 s" "$([ $((SECONDS - start)) -lt 10 ] && echo yes || echo no)" "yes"
+MQ_KILL_GRACE=1 bash -c '. "$1"; run_with_timeout 20 bash -c "(trap \"\" TERM; sleep 30; :) & echo \$! >\"$2/rt-orphan\"; exit 5"' _ "$LIB" "$FAKE_DIR"; rc=$?
+expect "a command that ends in time keeps its status" "$rc" "5"
+expect "the orphan recorded its pid" "$(grep -cE '^[0-9]+$' "$FAKE_DIR/rt-orphan")" "1"
+expect "and what it left running in its group is gone when it returns" "$(kill -0 "$(cat "$FAKE_DIR/rt-orphan")" 2>/dev/null && echo alive || echo gone)" "gone"
+start=$SECONDS
+bash -c '. "$1"; run_with_timeout 30 bash -c "exit 137"' _ "$LIB"; rc=$?
+expect "a 137 before the deadline stays 137 (not a timeout)" "$rc" "137"
+expect "and returns at once" "$([ $((SECONDS - start)) -lt 5 ] && echo yes || echo no)" "yes"
 
 echo "adapter: one run per profile"
 mq_setup
