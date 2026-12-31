@@ -88,8 +88,21 @@ fenced as untrusted data.
 One guarded headless agent run on one PR (`mq fix`), started by the supervisor. It fixes, replies, pushes and reports;
 it never merges, never readies a PR and never mentions `@coderabbitai`.
 
+**Lane**
+The pre-review checks the supervisor runs on the next `lane.k` (3) queued drafts while another PR holds the
+CodeRabbit slot: Preflight with prereview, optionally a Sourcery review, and on findings a cheap lane Fix run that
+pushes to the draft. Drafts draw no review, so the lane spends none. A Lane never runs on the PR in the slot, never
+marks a PR ready, looks at each head SHA once, and gives a PR at most `lane.max_runs` (2) runs. See RUNBOOK.md, "Lane".
+
+**Advice run**
+A read-only run (Read, Grep and Glob only, the strong model) that answers the question a Fix run asked with
+`needs-advice`, as `{scope, area, ruling}`. It changes nothing itself. An in-scope ruling outside the Policy's
+`advice.block_areas` goes into `notes/<pr>.md` and a fresh Fix run starts; anything else goes to the person.
+At most `advice.max` (2) per PR. See RUNBOOK.md, "Advice run".
+
 **Inbox**
-`$MQ_RUN/inbox/<pr>.md`: a question for the person about one PR (needs-advice, needs-user, Blocked). Only that PR
+`$MQ_RUN/inbox/<pr>.md`: a question for the person about one PR (needs-user, Blocked, or a needs-advice the
+Advice run could not settle). Only that PR
 waits. `mq resume` clears it once the ruling is in `notes/<pr>.md`.
 
 **Kill switch**

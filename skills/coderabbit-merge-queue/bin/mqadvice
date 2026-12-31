@@ -1,0 +1,64 @@
+#!/bin/bash
+# mqadvice: check an Advice run's answer against its schema (run as `mq advice-check --areas A,B,... FILE`).
+# The answer is ONE JSON object, the last thing in the run's output (bare or in a ```json fence):
+#   {"scope": "in" | "out", "area": "<one of --areas>", "ruling": "<text, 1 to 2000 characters>"}
+# Exactly those three keys. The area is compared case-insensitively with the list. A ruling that mentions
+# @coderabbitai, or text after the object other than a closing fence, is malformed. Prints the normalised object
+# (area lower-cased) on success.
+# Exit: 0 valid; 1 malformed (the reasons on stderr); 2 bad usage.
+set -u
+areas=""
+[ "${1:-}" = --areas ] && { areas="${2:-}"; shift 2; }
+f="${1:-}"
+{ [ -n "$areas" ] && [ -r "$f" ]; } || { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+python3 -I - "$f" "$areas" <<'PY'
+import json, re, sys
+path, areas = sys.argv[1], sys.argv[2]
+vocab = [a.strip().lower() for a in areas.split(",") if a.strip()]
+text = open(path, encoding="utf-8", errors="replace").read()
+# Strip a closing fence and whitespace after the object; anything else after it is not the answer.
+tail = re.sub(r"(\s|```)+$", "", text)
+def fail(msg):
+    sys.stderr.write("mqadvice: %s\n" % msg); sys.exit(1)
+if not tail.endswith("}"):
+    fail("the output does not end with a JSON object")
+dec = json.JSONDecoder()
+obj = None
+for i in range(len(tail) - 1, -1, -1):
+    if tail[i] != "{":
+        continue
+    try:
+        o, end = dec.raw_decode(tail, i)
+    except ValueError:
+        continue
+    if end == len(tail):
+        obj = o
+        break
+if not isinstance(obj, dict):
+    fail("no JSON object closes the output")
+errs = []
+keys = {"scope", "area", "ruling"}
+extra = sorted(set(obj) - keys)
+missing = sorted(keys - set(obj))
+if extra:
+    errs.append("unknown keys %s" % ", ".join(extra))
+if missing:
+    errs.append("missing keys %s" % ", ".join(missing))
+scope, area, ruling = obj.get("scope"), obj.get("area"), obj.get("ruling")
+if "scope" in obj and scope not in ("in", "out"):
+    errs.append("scope must be in or out, not %r" % (scope,))
+if "area" in obj and (not isinstance(area, str) or area.strip().lower() not in vocab):
+    errs.append("area %r is not one of: %s" % (area, ", ".join(vocab)))
+if "ruling" in obj:
+    if not isinstance(ruling, str) or not ruling.strip():
+        errs.append("ruling must be non-empty text")
+    elif len(ruling) > 2000:
+        errs.append("ruling is longer than 2000 characters")
+    elif re.search(r"@coderabbitai", ruling, re.I):
+        errs.append("ruling mentions @coderabbitai")
+if errs:
+    for e in errs:
+        sys.stderr.write("mqadvice: %s\n" % e)
+    sys.exit(1)
+print(json.dumps({"scope": scope, "area": area.strip().lower(), "ruling": ruling.strip()}))
+PY

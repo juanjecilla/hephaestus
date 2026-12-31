@@ -198,13 +198,16 @@ profile (`$STATE/supervisor.lock`); start it as a tracked background command. PR
 5. **Window.** When the per-repository window (`WINDOW` + `MARGIN` after the last request on this repository) is open
    and no PR is under review, **skip-ahead** picks the PR:
    - first, a PR whose last Fix run pushed (`fixed`) once its required checks are green;
-   - else the first PR in the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and
-     that passes Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run with the FAIL lines; the window
+   - else the first PR in the order that is not held, Blocked, in the inbox, fixing, laning, waiting on advice, or
+     stacked on an open PR, and that passes Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run with the FAIL lines; the window
      goes to the next PR. A Preflight that could not reach GitHub skips the PR this tick.
    Every other queued PR is drafted. The review is asked for by marking the PR ready (a ready draws a review). After
    `explicit_review_after` (5) reviewed pushes, when CodeRabbit has paused reviews, or when the PR was already ready,
    the supervisor also posts one `@coderabbitai full review`. It never posts `@coderabbitai approve`.
-6. **Fix runs** for PRs waiting on one: `adapters/claude/fix.sh`, detached (`MQ_FIX_SYNC=1` runs it inline).
+6. **Advice runs, then Fix runs.** An Advice run (`adapters/claude/advice.sh`) for each PR whose Fix run asked a
+   question (`advice-queued`), then a Fix run (`adapters/claude/fix.sh`) for each PR waiting on one, detached
+   (`MQ_FIX_SYNC=1` runs them inline). A Fix run or Advice run whose process vanished with no outcome Blocks its PR.
+7. **Lane.** One pass of the pre-review lane (`bin/mqlane`, below) on the next queued drafts.
 
 The supervisor's per-PR state is `$MQ_RUN/pr/<pr>` (`status`, `strikes`, `fixed_sha`, `claimed_paths`, …) and its log
 `$MQ_RUN/supervisor.log`. `mq hold N` keeps a PR out of the window; `mq unhold N` lets it back in. `mq requeue N`
@@ -227,9 +230,69 @@ newest round's root findings and review body, and allow-listed comments since th
 by id and `updated_at` and fenced as untrusted data. `N.paths` lists the paths the findings name; `mq verify-push`
 reads it.
 
+## Lane
+
+While one PR holds the CodeRabbit slot, the others wait an hour or more for theirs. The **lane** uses that time
+(docs/adr/0003). Each tick, after the window, it looks at the next `lane.k` (3) PRs of the order that are
+queued drafts. It never takes the PR in the slot, or a PR that is held, Blocked, in the inbox, fixing, fixed,
+resolving or merging. For each one:
+
+1. **Once per head SHA.** A head the lane already looked at (`lane_sha` in `$MQ_RUN/pr/<pr>`) is skipped. A PR
+   gets at most `lane.max_runs` (2) lane Fix runs over its life; after that the lane leaves it alone.
+2. **Sourcery (optional).** With `reviewers.sourcery: true` and a `reviewers.sourcery_request_cmd`, the lane runs
+   the command once per head (`bash -c "$cmd" _ <owner/repo> <pr>`), then waits up to `reviewers.sourcery_wait`
+   (600 s) for a comment by `reviewers.sourcery_login` (`sourcery-ai[bot]`). It waits across ticks and never
+   sleeps, so the window and the review slot are not held up. Off by default; see the Policy's comment for why.
+3. **The gate.** It runs Preflight on the PR, which runs `prereview`. A `FAIL github:` skips the PR until the next
+   tick. Only a FAIL a lane run can act on counts: `mergeable`, `required-checks`, `policy-checks` or
+   `prereview`. A FAIL about the PR body, the author or unanswered CodeRabbit threads (the review Fix run's job,
+   with the threads in its brief) does not.
+4. **The lane brief**, `$MQ_RUN/briefs/<pr>.lane.md`: those FAIL lines and `prereview`'s WARN lines, and the
+   Sourcery comments since the request. Only comments by the exact allow-listed login are kept; others are dropped
+   and counted. Each block is fenced as untrusted data, like a review brief.
+5. **A lane Fix run** when the brief has a FAIL or a Sourcery finding: `fix.sh --lane <brief>`, on
+   `MQ_MODEL_LANE` (default the cheap model). It runs behind every guard of a review Fix run (below). It
+   also works through `coderabbit-pre-review/checklist.md`, and pushes to the draft, which spends no review. Its
+   push is verified with `mq verify-push`, with no protected path allowed, since no finding named one. Afterwards
+   the PR is `queued` again. A lane run claims no Family paths, adds no strike and never marks the PR ready. Its
+   new head is looked at on a later tick, up to `max_runs`. A lane run that fails, times out or returns a
+   malformed report while the PR's branch did not move leaves the PR `queued` (`lane_result=error`), since the
+   lane is optional. If the branch moved, or a push, a comment or the PR's state breaks a guard, the PR is Blocked
+   as for any Fix run.
+
+When the slot moves on, the next K are a different set, so the lane follows the window. `mq lane` runs one pass by
+hand, under the supervisor's lock. `lane.k: 0` turns the lane off.
+
+## Advice run
+
+A Fix run that reports `needs-advice` does not go straight to the person. While the PR has Advice runs left
+(`advice.max`, 2), the question goes to `$MQ_RUN/reports/<pr>.question` and the PR to `advice-queued`. On the next
+tick the supervisor starts one **Advice run** (`mq advice N`, `adapters/claude/advice.sh`):
+
+- **Read-only.** Its tools are `Read,Grep,Glob` (`--tools`), with Bash, Edit, Write, NotebookEdit, WebFetch and
+  WebSearch disallowed. `advice-settings.json` allows those three and denies the rest. It has no MCP servers, a
+  turn cap, a budget cap (`MQ_ADVICE_BUDGET_USD`, 2) and a wall clock (`MQ_ADVICE_TIMEOUT`, 900 s). Its environment
+  is the same allow-list as a Fix run's, with no git identity. It runs on `MQ_MODEL_ADVICE` (default the strong
+  model), in the PR's Fix-run worktree.
+- **Input.** [adapters/claude/advice-prompt.md](adapters/claude/advice-prompt.md), the question (fenced as data:
+  an agent that read reviewer text wrote it), `notes/<pr>.md`, and the brief the Fix run had (the lane brief
+  for a lane run).
+- **Output.** One JSON object, last in its output: `{"scope": "in"|"out", "area": "<area>", "ruling": "<text>"}`.
+  `mq advice-check` validates it. Exactly those keys; `area` from the list the prompt gives (the Policy's
+  `advice.block_areas` plus `code`, `tests`, `docs`, `tooling`, `ci`); a ruling of 1 to 2000 characters that does
+  not mention `@coderabbitai`. Anything else is malformed and Blocks the PR.
+- **Outcome.** `scope: in` in an area outside `advice.block_areas` appends the ruling to `notes/<pr>.md`, headed
+  as an agent's ruling, not a person's. The PR goes back to `fix-queued` for a fresh Fix run of the same kind
+  (a lane run again for a lane PR). The next brief carries the ruling. `scope: out`, a blocked area (default:
+  product behaviour, data, sync, migrations, security, another PR), a malformed answer or a failed run Blocks the
+  PR: an inbox entry with the question and what the Advice run said, and a notification.
+- **Cap.** Every Advice run counts toward `advice.max` per PR. When a Fix run asks again with none left, the
+  question goes to the inbox as `needs-advice`. `mq resume` starts the count again.
+
 ## Guards
 
-A Fix run (`mq fix N`) is headless and reads text other people wrote, so it runs behind five guards:
+A Fix run (`mq fix N`, a review or a lane one) is headless and reads text other people wrote, so it runs behind
+five guards. An Advice run passes the first two, and it has no tool that writes (see "Advice run"):
 
 1. **Kill switch**, checked before every spawn.
 2. **Same repository, allowed author.** A fork PR (`isCrossRepository`) is refused, and so is an author outside the
@@ -272,9 +335,10 @@ A Fix run (`mq fix N`) is headless and reads text other people wrote, so it runs
 
 ## Inbox
 
-`needs-advice`, `needs-user` and Blocked write `$MQ_RUN/inbox/<pr>.md` (the question and the options) and send a
-notification: `QUEUE_NOTIFY_CMD` when set (run as `bash -c "$cmd" _ "$message"`), else a macOS notification through
+`needs-user`, Blocked, and a `needs-advice` that the Advice run could not settle (see "Advice run") write
+`$MQ_RUN/inbox/<pr>.md` (the question and the options) and send a notification: `QUEUE_NOTIFY_CMD` when set (run as `bash -c "$cmd" _ "$message"`), else a macOS notification through
 `osascript` when it exists. Only that PR pauses; the window goes on to the others. To answer, write the ruling in
 `$MQ_RUN/notes/<pr>.md` and run `mq resume <pr>`. It refuses until the notes are newer than the inbox entry. It moves
-the entry to `inbox/done/`, puts the PR back in the order and clears its strikes. The next brief carries the ruling.
+the entry to `inbox/done/`, puts the PR back in the order and clears its strikes and its Advice-run count. The
+next brief carries the ruling.
 

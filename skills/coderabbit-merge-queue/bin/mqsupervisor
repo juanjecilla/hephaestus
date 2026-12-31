@@ -9,15 +9,18 @@
 #   4. a PR whose findings were answered with no push is resolved (`@coderabbitai resolve`) outside the window,
 #      since that spends no review; approved PRs whose checks went green merge (after a resolve, the approval
 #      is awaited for RESOLVE_WAIT, 300 s, twice); a red one goes to a Fix run with the failure;
-#   5. Fix runs are spawned for PRs waiting on one (adapters/claude/fix.sh, detached unless MQ_FIX_SYNC=1);
+#   5. a Fix run or an Advice run whose process vanished without an outcome Blocks its PR;
 #   6. when the per-repository window is open and the slot is free, skip-ahead picks the next PR: a PR whose Fix
-#      run pushed and whose required checks are green first; else the first PR in
-#      the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and that passes
+#      run pushed and whose required checks are green first; else the first PR in the order that is not held,
+#      Blocked, in the inbox, fixing, laning, waiting on advice, or stacked on an open PR, and that passes
 #      Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run; the window goes to the next one. A
 #      PR that is not ready never holds the window. Every other queued PR is drafted. The review is requested by
 #      marking the PR ready (a ready draws a review); after `explicit_review_after` (5) reviewed pushes, or when
 #      CodeRabbit paused reviews, or when the PR was already ready, by one `@coderabbitai full review` comment.
 #      The supervisor never posts `@coderabbitai approve`.
+#   7. Advice runs (adapters/claude/advice.sh) for PRs whose Fix run asked a question (advice-queued), then Fix runs
+#      for PRs waiting on one (adapters/claude/fix.sh; a lane PR relaunched after advice gets a lane run again);
+#   8. the pre-review lane (bin/mqlane) on the next lane.k queued drafts, never the PR in the slot (docs/adr/0003).
 # Env: the Profile (REPO, BASE_BRANCH, MERGE_FLAGS, WINDOW 3600, MARGIN 180), POLL (60), SETTLE_WAIT (10),
 #      REVIEW_TIMEOUT (5400 s), PREFLIGHT (path of bin/preflight), MQ_FIX_SYNC, MQ_POLICY.
 # Exit (--once): 0 a tick ran; 3 the kill switch is on; 1 the lock is held or GitHub failed.
@@ -73,20 +76,35 @@ summary() { # N [SINCE]: the review history in numbers ($MQ_RUN/briefs/N.summary
 
 to_fix() { # N REASON [GATE_FILE]: draft it and queue a Fix run
   gh pr ready "$1" -R "$REPO" --undo >/dev/null 2>&1
-  pset "$1" status fix-queued; pset "$1" gate "${3:-}"
+  pset "$1" status fix-queued; pset "$1" gate "${3:-}"; pset "$1" fix_kind review
   say "fix-queued $1: $2"
 }
 
-spawn_fix() { # N
-  local n="$1" gate; gate="$(pget "$n" gate)"
+spawn_fix() { # N: a review Fix run, or a lane one when the PR's last run was a lane run (relaunched after advice)
+  local n="$1" gate mode=() st=fixing; gate="$(pget "$n" gate)"
   if stop_all_set; then say "kill switch on: no Fix run for $n"; return 1; fi
-  pset "$n" status fixing
+  if [ "$(pget "$n" fix_kind)" = lane ]; then mode=(--lane "$MQ_RUN/briefs/$n.lane.md"); st=laning
+  elif [ -n "$gate" ]; then mode=(--preflight "$gate"); fi
+  pset "$n" status "$st"
   if [ "${MQ_FIX_SYNC:-0}" = 1 ]; then
-    "$SKILL/adapters/claude/fix.sh" ${gate:+--preflight "$gate"} "$PROFILE" "$n" >>"$SLOG" 2>&1
+    "$SKILL/adapters/claude/fix.sh" ${mode[@]+"${mode[@]}"} "$PROFILE" "$n" >>"$SLOG" 2>&1
     say "fix run $n ended (exit $?)"
   else
-    nohup "$SKILL/adapters/claude/fix.sh" ${gate:+--preflight "$gate"} "$PROFILE" "$n" </dev/null >>"$SLOG" 2>&1 &
+    nohup "$SKILL/adapters/claude/fix.sh" ${mode[@]+"${mode[@]}"} "$PROFILE" "$n" </dev/null >>"$SLOG" 2>&1 &
     pset "$n" fix_pid "$!"; say "fix run $n started (pid $!)"
+  fi
+}
+
+spawn_advice() { # N: one read-only Advice run on the question its Fix run asked
+  local n="$1"
+  if stop_all_set; then say "kill switch on: no Advice run for $n"; return 1; fi
+  pset "$n" status advising
+  if [ "${MQ_FIX_SYNC:-0}" = 1 ]; then
+    "$SKILL/adapters/claude/advice.sh" "$PROFILE" "$n" >>"$SLOG" 2>&1
+    say "advice run $n ended (exit $?)"
+  else
+    nohup "$SKILL/adapters/claude/advice.sh" "$PROFILE" "$n" </dev/null >>"$SLOG" 2>&1 &
+    pset "$n" advice_pid "$!"; say "advice run $n started (pid $!)"
   fi
 }
 
@@ -184,7 +202,9 @@ ready_now() {
   st="$(pget "$n" status)"
   [ -e "$MQ_RUN/inbox/$n.md" ] && { echo "in the inbox"; return 1; }
   held "$n" && { echo held; return 1; }
-  case "$st" in fixing|fix-queued|blocked|needs-advice|needs-user|merging|reviewing|merged|resolve) echo "$st"; return 1 ;; esac
+  case "$st" in fixing|fix-queued|laning|advice-queued|advising|blocked|needs-advice|needs-user|merging|reviewing|merged|resolve)
+    echo "$st"; return 1 ;;
+  esac
   base="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.baseRefName' <<<"$PRS")"
   if [ -n "$base" ] && [ "$base" != "$BASE" ]; then
     parent="$(jq -r --arg b "$base" '.[]|select(.headRefName == $b)|.number' <<<"$PRS" | head -1)"
@@ -274,10 +294,11 @@ tick() {
   FIXALL="$("$SKILL/bin/mqpolicy" --file "$POL" get fix_all_through_round --default 5)"
   EXPLICIT_AFTER="$("$SKILL/bin/mqpolicy" --file "$POL" get explicit_review_after --default 5)"
   TRUSTED="$(trusted_logins "$POL" | grep . | sort -u | paste -sd, -)"
-  if ! PRS="$(gh pr list -R "$REPO" --state open --limit 500 --json number,headRefName,baseRefName,isDraft 2>/dev/null)" \
+  if ! PRS="$(gh pr list -R "$REPO" --state open --limit 500 --json number,headRefName,baseRefName,isDraft,headRefOid 2>/dev/null)" \
      || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$PRS"; then
     say "gh pr list failed; next tick"; return 1
   fi
+  printf '%s\n' "$PRS" >"$MQ_RUN/prs.json"
   OPEN="$(jq -r '.[].number' <<<"$PRS")"
   local n gone
   gone="$(grep -vxF -f <(printf '%s\n' "$OPEN") "$ORDER" | grep . | paste -sd' ' -)"
@@ -293,9 +314,11 @@ tick() {
   for n in $(order_list); do
     case "$(pget "$n" status)" in
       merging) merge_ready "$n" ;;
-      fixing) local pid; pid="$(pget "$n" fix_pid)"
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && [ "$(pget "$n" status)" = fixing ]; then
-          write_inbox "$n" blocked "The Fix run on #$n (pid $pid) vanished without an outcome." "(a) mq resume $n to run it again"
+      fixing|laning|advising) local pid st key=fix_pid what="Fix run"; st="$(pget "$n" status)"
+        [ "$st" = advising ] && { key=advice_pid; what="Advice run"; }
+        pid="$(pget "$n" "$key")"
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && [ "$(pget "$n" status)" = "$st" ]; then
+          write_inbox "$n" blocked "The $what on #$n (pid $pid) vanished without an outcome." "(a) mq resume $n to run it again"
         fi ;;
     esac
   done
@@ -303,8 +326,13 @@ tick() {
   for n in $(order_list); do [ "$(pget "$n" status)" = reviewing ] && busy=1; done
   [ -z "$busy" ] && window_open && open_window
   for n in $(order_list); do
+    if [ "$(pget "$n" status)" = advice-queued ] && [ ! -e "$MQ_RUN/inbox/$n.md" ]; then spawn_advice "$n" || return 3; fi
+  done
+  for n in $(order_list); do
     if [ "$(pget "$n" status)" = fix-queued ]; then spawn_fix "$n" || return 3; fi
   done
+  "$SKILL/bin/mqlane" --prs "$MQ_RUN/prs.json"
+  [ $? -eq 3 ] && return 3
   return 0
 }
 

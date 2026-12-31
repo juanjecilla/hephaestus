@@ -9,7 +9,8 @@
 #   fail          exits 3
 # FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
 # A Fix run (mq fix) reads its report from stdout: FAKE_CLAUDE_REPORT is printed there when set, after
-# FAKE_CLAUDE_HOOK (a command, run in the current directory, e.g. a commit and a push) has run.
+# FAKE_CLAUDE_HOOK (a command, run in the current directory, e.g. a commit and a push) has run. A file
+# $FAKE_DIR/claude-report-N is printed instead for the N-th run (a Fix run and an Advice run in one tick).
 # FAKE_CLAUDE_STATE_DIR replaces MQ_STATE for the state.md append (a Fix run's env has no MQ_STATE).
 set -u
 # `claude --help` is how an adapter detects a flag; it is not a run. FAKE_CLAUDE_NO_MAX_TURNS hides --max-turns.
@@ -38,5 +39,6 @@ if [ -n "$st" ]; then
     *) printf '\npr: 12\npushed: none\nreplies: 0\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none\n' >>"$st/state.md" ;;
   esac
 fi
-[ -n "${FAKE_CLAUDE_REPORT:-}" ] && printf '%s\n' "$FAKE_CLAUDE_REPORT"
+if [ -e "$FAKE_DIR/claude-report-$n" ]; then cat "$FAKE_DIR/claude-report-$n"
+elif [ -n "${FAKE_CLAUDE_REPORT:-}" ]; then printf '%s\n' "$FAKE_CLAUDE_REPORT"; fi
 echo "end" >>"$FAKE_DIR/overlap.log"

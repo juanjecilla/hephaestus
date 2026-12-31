@@ -27,7 +27,7 @@ hands control back the moment anything needs judgement.
   upgrade) for a session that orchestrates the queue itself; see **Fixers**.
 - [GLOSSARY.md](GLOSSARY.md): the terms (Window, Step, Stop, Run, Strike,
   Profile, Policy, Preflight, Blocked, Stack, Round, Round cap, Reviewed push,
-  Family, Supervisor, Skip-ahead, Brief, Fix run, Inbox, Kill switch, Extra check).
+  Family, Supervisor, Skip-ahead, Brief, Fix run, Lane, Advice run, Inbox, Kill switch, Extra check).
 - [policy.example.yml](policy.example.yml): the schema of a repository's
   Policy, `.merge-queue/config.yml`; [bin/mqpolicy](bin/mqpolicy) reads it.
   [bin/preflight](bin/preflight) is the gate before a review is requested.
@@ -35,8 +35,10 @@ hands control back the moment anything needs judgement.
   and answers a BLOCKED question. `mq supervisor` runs the queue with no agent
   between Stops: skip-ahead at a per-repository window, guarded headless Fix
   runs (`mq fix`), their briefs (`mq brief`), push checks (`mq verify-push`)
-  and the inbox (`mq resume`, `mq requeue`, `mq hold`, `mq stop-all`). See
-  RUNBOOK.md "Supervisor", "Guards" and "Inbox", and docs/adr/0002. It runs a queue from a frozen copy of this
+  and the inbox (`mq resume`, `mq requeue`, `mq hold`, `mq stop-all`). It also
+  runs the pre-review lane on the next queued drafts (`mq lane`) and a read-only
+  Advice run when a Fix run asks a question (`mq advice`). See RUNBOOK.md
+  "Supervisor", "Lane", "Advice run", "Guards" and "Inbox", and docs/adr/0002 and 0003. It runs a queue from a frozen copy of this
   skill and launches an agent run (see [adapters/](adapters/)) on every stop.
 - [references/lessons.md](references/lessons.md): the incident behind each rule.
   Read it before changing a script. [references/ci-token-patterns.md](references/ci-token-patterns.md)
@@ -139,7 +141,8 @@ Q=<this skill's directory>
 
 It also runs `extras/test/policy-preflight-test.sh` (mqpolicy, preflight and
 the `MQ_PREFLIGHT` hook), `extras/test/supervisor-test.sh` (the supervisor, the
-brief, the Fix-run guards, verify-push against local git repos, the inbox) and the pre-review skill's `test/prereview-test.sh`,
+brief, the Fix-run guards, verify-push against local git repos, the inbox), `extras/test/lane-test.sh` (the lane,
+Sourcery, the Advice run) and the pre-review skill's `test/prereview-test.sh`,
 and adds their counts. `extras/test/queue-test.sh` runs every script with every pause set to zero. The
 fake `gh` (`extras/test/fake-gh`) answers `--json … -q FILTER` by running FILTER
 over a JSON fixture, and returns the k-th fixture on the k-th call, for checks

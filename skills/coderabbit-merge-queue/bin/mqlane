@@ -1,0 +1,123 @@
+#!/bin/bash
+# mqlane: the pre-review lane, one pass (docs/adr/0003). The supervisor runs it at the end of every tick, after
+# the window; `mq lane [-p PROFILE]` runs one pass by hand, under the supervisor's lock.
+#   mqlane [--prs FILE]     FILE: the tick's `gh pr list` JSON (number, isDraft, headRefOid…); else it is read
+# The lane looks at the next `lane.k` (3) PRs of the order that are queued drafts: never the PR under review,
+# never a held, Blocked, fixing, fixed, resolving or merging PR, nor one with an inbox entry. For each, once per
+# head SHA and at most `lane.max_runs` (2) Fix runs per PR:
+#   1. with `reviewers.sourcery: true` and a `reviewers.sourcery_request_cmd`, it asks Sourcery once per head SHA
+#      (`bash -c "$cmd" _ REPO PR`) and waits up to `reviewers.sourcery_wait` (600 s) for a comment by
+#      `reviewers.sourcery_login` (sourcery-ai[bot]) over later passes, never by sleeping;
+#   2. it runs Preflight (which runs prereview); a FAIL a lane run can act on (mergeable, required-checks,
+#      policy-checks, prereview) or a Sourcery comment from the allow-listed login is a finding (unanswered
+#      CodeRabbit threads are the review Fix run's: the lane brief carries none);
+#   3. it writes $MQ_RUN/briefs/N.lane.md (gate lines and Sourcery findings, fenced as untrusted data) and, on
+#      findings, starts a lane Fix run (adapters/claude/fix.sh --lane) on the cheap model, detached unless
+#      MQ_FIX_SYNC=1. The run pushes to the draft (no review is spent) and its push is verified like any other.
+# The lane never marks a PR ready, never requests a review and never posts on GitHub.
+# State in $MQ_RUN/pr/N: lane_sha (the head last looked at), lane_runs, lane_result, sourcery_sha, sourcery_at.
+# Exit: 0 a pass ran; 3 the kill switch is on; 1 GitHub or the Policy could not be read.
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+prs_file=""
+[ "${1:-}" = --prs ] && { prs_file="${2:-}"; shift 2; }
+: "${REPO:?REPO is not set (run through mq)}" "${STATE:?STATE is not set (run through mq)}" "${PROFILE:?}"
+run_dir >/dev/null
+export MQ_RUN
+ORDER="$MQ_RUN/order"; touch "$ORDER" "$MQ_RUN/held"
+SLOG="$MQ_RUN/supervisor.log"
+say() { printf '%s lane: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$SLOG" >&2; }
+now() { date +%s; }
+iso_ago() { date -u -d "@$(( $(now) - $1 ))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$(( $(now) - $1 ))" +%Y-%m-%dT%H:%M:%SZ; }
+num() { if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
+stop_all_set && { say "kill switch on: no lane pass"; exit 3; }
+POL="$(policy_file)" || { say "could not read the Policy; no lane pass"; exit 1; }
+mqp() { "$SKILL/bin/mqpolicy" --file "$POL" "$@"; }
+K="$(num "$(mqp get lane.k --default 3)" 3)"
+MAX="$(num "$(mqp get lane.max_runs --default 2)" 2)"
+SOURCERY="$(mqp get reviewers.sourcery --default false)"
+SCMD="$(mqp get reviewers.sourcery_request_cmd --default '')"
+SWAIT="$(num "$(mqp get reviewers.sourcery_wait --default 600)" 600)"
+SLOGIN="$(mqp get reviewers.sourcery_login --default 'sourcery-ai[bot]')"
+[ "$SOURCERY" = true ] && [ -n "$SCMD" ] || SOURCERY=""
+TRUSTED="$(trusted_logins "$POL" | grep . | sort -u | paste -sd, -)"
+[ "$K" -gt 0 ] || exit 0
+
+if [ -n "$prs_file" ]; then PRS="$(cat "$prs_file" 2>/dev/null)"
+else PRS="$(gh pr list -R "$REPO" --state open --limit 500 --json number,headRefName,baseRefName,isDraft,headRefOid 2>/dev/null)"; fi
+jq -e 'type == "array"' >/dev/null 2>&1 <<<"$PRS" || { say "could not read the open PRs; no lane pass"; exit 1; }
+field() { jq -r --argjson n "$1" ".[]|select(.number == \$n)|$2 // empty" <<<"$PRS"; }
+
+# sourcery_seen N SINCE DIR: Sourcery comments on N since SINCE (DIR holds the review data)
+sourcery_seen() {
+  jq -s --arg l "$SLOGIN" --arg t "$2" '[.[][] | select((.user.login // "") == $l and ((.created_at // .submitted_at // "") >= $t))] | length' \
+    "$3/comments.json" "$3/issues.json" "$3/reviews.json"
+}
+
+spawn_lane() { # N BRIEF
+  local n="$1" b="$2"
+  pset "$n" lane_runs $(( $(pnum "$n" lane_runs) + 1 )); pset "$n" fix_kind lane; pset "$n" status laning
+  if [ "${MQ_FIX_SYNC:-0}" = 1 ]; then
+    "$SKILL/adapters/claude/fix.sh" --lane "$b" "$PROFILE" "$n" >>"$SLOG" 2>&1
+    say "lane run $n ended (exit $?)"
+  else
+    nohup "$SKILL/adapters/claude/fix.sh" --lane "$b" "$PROFILE" "$n" </dev/null >>"$SLOG" 2>&1 &
+    pset "$n" fix_pid "$!"; say "lane run $n started (pid $!)"
+  fi
+}
+
+seen=0
+# The order holds PR numbers only, one per line; read it whole first, as the loop body edits PR state.
+# shellcheck disable=SC2013
+for n in $(grep -E '^[0-9]+$' "$ORDER"); do
+  [ "$seen" -ge "$K" ] && break
+  case "$(pget "$n" status)" in ''|queued) ;; *) continue ;; esac
+  [ "$(field "$n" .isDraft)" = true ] || continue
+  grep -qxF -- "$n" "$MQ_RUN/held" && continue
+  [ -e "$MQ_RUN/inbox/$n.md" ] && continue
+  seen=$((seen + 1))
+  oid="$(field "$n" .headRefOid)"
+  [ -n "$oid" ] || continue
+  [ "$(pget "$n" lane_sha)" = "$oid" ] && continue
+  if [ "$(pnum "$n" lane_runs)" -ge "$MAX" ]; then
+    [ "$(pget "$n" lane_capped)" = "$oid" ] || { say "$n: $MAX lane runs spent; no more"; pset "$n" lane_capped "$oid"; }
+    continue
+  fi
+  d=""
+  if [ -n "$SOURCERY" ]; then
+    if [ "$(pget "$n" sourcery_sha)" != "$oid" ]; then
+      pset "$n" sourcery_sha "$oid"; pset "$n" sourcery_at "$(iso_ago 60)"; pset "$n" sourcery_epoch "$(now)"
+      if run_with_timeout 120 bash -c "$SCMD" _ "$REPO" "$n" >>"$SLOG" 2>&1; then say "$n: Sourcery review requested"
+      else say "$n: the Sourcery request command failed; the lane goes on without it after the wait"; fi
+      continue
+    fi
+    d="$(mktemp -d)"
+    if ! fetch_review_data "$n" "$d"; then rm -rf "$d"; say "$n: could not read its comments; next pass"; continue; fi
+    if [ "$(sourcery_seen "$n" "$(pget "$n" sourcery_at)" "$d")" -eq 0 ] && [ $(( $(now) - $(pnum "$n" sourcery_epoch) )) -lt "$SWAIT" ]; then
+      rm -rf "$d"; continue   # still waiting for Sourcery
+    fi
+  fi
+  pf="$MQ_RUN/reports/$n.lane-preflight"
+  "${PREFLIGHT:-$SKILL/bin/preflight}" "$n" >"$pf" 2>&1
+  if grep -q '^FAIL github:' "$pf"; then say "$n: Preflight could not read GitHub; next pass"; [ -n "$d" ] && rm -rf "$d"; continue; fi
+  gate="$MQ_RUN/reports/$n.lane-gate"
+  grep -E '^FAIL (mergeable|required-checks|policy-checks|prereview):|^WARN prereview:' "$pf" >"$gate"
+  nonce="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
+  brief="$MQ_RUN/briefs/$n.lane.md"
+  kept="$(python3 -I "$SKILL/lib/mqreview.py" lane --dir "${d:-/nonexistent}" --pr "$n" --preflight "$gate" --nonce "$nonce" \
+    --out "$brief" --trusted "$TRUSTED" ${SOURCERY:+--sourcery "$SLOGIN"} --since "$(pget "$n" sourcery_at)")" \
+    || { say "$n: could not write the lane brief"; [ -n "$d" ] && rm -rf "$d"; continue; }
+  [ -n "$d" ] && rm -rf "$d"
+  pset "$n" lane_sha "$oid"
+  if ! grep -q '^FAIL ' "$gate" && [ "${kept:-0}" -eq 0 ]; then
+    pset "$n" lane_result clean; say "$n: clean at ${oid:0:10}"; continue
+  fi
+  pset "$n" lane_result findings
+  stop_all_set && { say "kill switch on: no lane run for $n"; exit 3; }
+  say "$n: $(grep -c '^FAIL ' "$gate") gate FAILs, $kept Sourcery findings at ${oid:0:10}"
+  spawn_lane "$n" "$brief"
+done
+exit 0

@@ -90,5 +90,6 @@ the strong model, and the third strike is Blocked.
 - v1 (`mq start` and the event runs of ADR 0001) keeps working beside the supervisor. Its scripts follow
   the same round rule (`FIX_ALL_THROUGH`), and they count rounds with `rounds.sh`, which counts reviews
   with inline findings rather than Run IDs.
-- The Advice run, the pre-review lane and Sourcery are later work. Until they land, `needs-advice` goes to
-  the person's inbox.
+- The Advice run, the pre-review lane and the optional Sourcery request came later, in
+  [ADR 0003](0003-lane-and-advice-runs.md). With them, `needs-advice` goes to an Advice run before the
+  person's inbox.
