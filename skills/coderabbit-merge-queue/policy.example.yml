@@ -1,0 +1,113 @@
+# A merge-queue Policy: copy to .merge-queue/config.yml at the repository root and commit it.
+#
+# Policy vs Profile. The Policy is the repository's rules, committed, the same on every machine: which checks
+# must be green, what preflight enforces, what the queue may touch. The Profile (profiles/example.env) is one
+# machine's settings for running the queue: paths, models, timings, the build allowlist. Rules go here;
+# anything about where or how this machine runs goes in the Profile.
+#
+# Preflight reads the Policy from the PR's BASE branch, never from the PR itself, so a PR cannot loosen the
+# gate it is judged by. Every key is optional; a missing file means the defaults shown.
+#
+# Read with bin/mqpolicy (get KEY [--default V] | list KEY | json). The file must stay inside its YAML
+# subset: nested maps, block lists, `- key: value` list items, flow lists [a, b], quoted or plain scalars,
+# true/false, integers and # comments. No anchors, no block scalars (| >), no flow maps { }.
+#
+# Each key says who reads it today. "Documented" means the key is part of the schema but nothing in this
+# version acts on it yet; setting it changes nothing until a later version wires it.
+#
+# Globs are fnmatch-style: `*` also crosses `/`, so `docs/*.md` matches docs/a/b.md too.
+
+# Read by: preflight (policy-checks). Checks that must be green before a review is asked for, although no
+# ruleset requires them. A failed one is `FAIL policy-checks: CI failing before review (<name>)`; a missing
+# or pending one is a WARN.
+required_checks: [build, test]
+
+# Documented. The round cap: CodeRabbit rounds a PR may take before the final-round rule applies. Today the
+# queue's MAX_ROUNDS environment variable sets it (default 10).
+round_cap: 10
+
+# Documented. Rounds 1 to this one fix every valid finding, whatever its severity.
+fix_all_through_round: 5
+
+# Documented. What happens at the cap: `majors-only` (fix Major/Critical, file the rest as issues) or
+# `issues-only` (no more fixing; every finding becomes an issue). Today FINAL_ISSUES_ONLY=1 selects the latter.
+final_round_rule: majors-only
+
+# Documented. The review-window stamp is shared per repository (`repo`), since CodeRabbit's limit is per
+# repository and two queues on one repo must not both spend it.
+stamp_scope: repo
+
+# Documented. Bot PRs (Dependabot, Renovate) get no CodeRabbit review. Today the Profile's BOT_PRS decides.
+bots:
+  merge_when_green: true
+
+# Documented. Other AI reviewers the queue should wait for or ignore.
+reviewers:
+  sourcery: false
+
+# Read by: preflight (author). When non-empty, a PR whose author is not listed fails preflight.
+allow_logins: []
+
+# Read by: preflight (protected). A PR touching these is a WARN: the owner reviews it, no agent merges it alone.
+protected_paths:
+  - ".github/*"
+  - "scripts/release/*"
+
+# Read by: preflight (size). Over `files` non-doc files (not *.md, not docs/*) is a WARN, and so is a PR
+# that touches more than one of the `areas` globs. Large and mixed PRs run more review rounds.
+size_warn:
+  files: 8
+  areas:
+    - "app/*"
+    - "server/*"
+    - ".github/*"
+    - "scripts/*"
+
+# Read by: prereview (coderabbit-pre-review/bin/prereview), which preflight runs on the PR's diff.
+preflight:
+  # The checks, in order. A name alone is a built-in check: shell-tooling, key-parity, store-parity,
+  # migration-ledger, test-names, docs-drift, pr-text-drift. An entry with `cmd` is a custom check: it runs
+  # with the changed files matching `paths` as "$@", from the checkout's top, and fails on a non-zero exit;
+  # it is skipped (WARN) when the commit under review is not checked out.
+  # Absent or empty: shell-tooling, key-parity, test-names, docs-drift, pr-text-drift (the ones that need
+  # no configuration).
+  checks:
+    - name: shell-tooling
+    - name: key-parity
+    - name: store-parity
+    - name: migration-ledger
+    - name: test-names
+    - name: docs-drift
+    - name: pr-text-drift
+    - name: shellcheck
+      cmd: 'shellcheck -x "$@"'
+      paths: ["*.sh"]
+
+  # store-parity: files that must change together, with an optional character limit (characters, not
+  # bytes) for each file in the group.
+  parity_groups:
+    - name: store-listing
+      files:
+        - "store/en-US/full_description.txt"
+        - "store/es-ES/full_description.txt"
+      max_chars: 4000
+
+  # key-parity finds locale siblings by itself (res/values*/strings.xml; i18n|locales|lang|translations/<lang>.ts|js|json).
+  # List extra groups here when the layout is different.
+  key_parity: []
+
+  # migration-ledger: numbered migrations (the number is the file name's leading digits). A new one must not
+  # take a number the base branch's tip already has; `sequential` wants exactly the next number, `increasing`
+  # (timestamps) wants one greater than the newest.
+  migrations:
+    - dir: "db/migrations"
+      pattern: "*.sql"
+      numbering: sequential
+
+  # test-names: backticked test names in these files must not contain these characters.
+  test_names:
+    paths: ["*/commonTest/*"]
+    illegal: ",.;:/\\<>[]"
+
+  # docs-drift: the docs searched for identifiers the diff removed from the code.
+  docs: ["docs/*.md", "README.md", "*/README.md"]

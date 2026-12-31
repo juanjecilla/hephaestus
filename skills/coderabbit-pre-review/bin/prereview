@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""prereview: deterministic checks over a branch's diff, before any reviewer sees it.
+
+usage: prereview [--checks a,b] [--body FILE] [BASE [HEAD]]
+  BASE  the branch the PR merges into (default: origin/HEAD, else origin/main, else main)
+  HEAD  the commit under review (default: HEAD). It need not be checked out: every check reads git objects,
+        except a custom check with a `cmd`, which runs only when HEAD is the checkout's HEAD.
+  --checks  run these checks instead of the Policy's (comma-separated names)
+  --body    the PR body, read for the pr-text-drift check (also $PRBODY_FILE)
+
+Prints one line per finding, `FAIL path:line check: message` or `WARN path:line check: message`, and
+`PASS -:0 check: ok` for a check with nothing to say. Exit 1 when any line is FAIL, 0 otherwise, 2 on bad usage.
+
+Only lines the diff adds are judged (`git diff -U0 BASE...HEAD`), so an old line in a touched file never fails.
+A line carrying `prereview: ok` is skipped by the line checks (say why next to it).
+
+Policy: preflight.* in .merge-queue/config.yml (see coderabbit-merge-queue/policy.example.yml), read from
+$MQ_POLICY when set, else from HEAD's tree. It is parsed by mqpolicy ($MQPOLICY, else found beside this skill).
+"""
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILTIN = ["shell-tooling", "key-parity", "store-parity", "migration-ledger", "test-names", "docs-drift", "pr-text-drift"]
+# Need no configuration, so they run when the Policy names no checks.
+DEFAULT_CHECKS = ["shell-tooling", "key-parity", "test-names", "docs-drift", "pr-text-drift"]
+OK_MARK = "prereview: ok"
+DOC_EXT = (".md", ".mdx", ".rst", ".txt", ".adoc")
+
+out = []
+
+
+def emit(level, path, line, check, msg):
+    out.append((level, "%s %s:%s %s: %s" % (level, path, line, check, msg)))
+
+
+def git(*args, check=True, text=True):
+    r = subprocess.run(["git"] + list(args), capture_output=True, text=text)
+    if check and r.returncode != 0:
+        err = r.stderr if text else r.stderr.decode("utf-8", "replace")
+        raise SystemExit("prereview: git %s failed: %s" % (" ".join(args[:3]), err.strip()))
+    return r
+
+
+def glob_match(path, pattern):
+    # fnmatch: `*` crosses `/`, so `docs/*.md` also matches docs/a/b.md.
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def any_glob(path, patterns):
+    return any(glob_match(path, p) for p in patterns)
+
+
+def show(rev, path):
+    r = git("show", "%s:%s" % (rev, path), check=False, text=False)
+    if r.returncode != 0:
+        return None
+    return r.stdout.decode("utf-8", "replace")
+
+
+def find_mqpolicy():
+    cands = [os.environ.get("MQPOLICY", ""),
+             os.path.join(HERE, "..", "..", "coderabbit-merge-queue", "bin", "mqpolicy"),
+             os.path.join(HERE, "..", "..", "bin", "mqpolicy")]
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def load_policy(head):
+    path = os.environ.get("MQ_POLICY", "")
+    tmp = None
+    if not path:
+        text = show(head, ".merge-queue/config.yml")
+        if text is None:
+            return {}
+        fd, tmp = tempfile.mkstemp(suffix=".yml")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        path = tmp
+    elif not os.path.exists(path):
+        return {}
+    try:
+        mq = find_mqpolicy()
+        if not mq:
+            emit("WARN", path, 0, "policy", "mqpolicy not found ($MQPOLICY); using the defaults")
+            return {}
+        r = subprocess.run([mq, "--file", path, "json"], capture_output=True, text=True)
+        if r.returncode != 0:
+            emit("FAIL", ".merge-queue/config.yml", 0, "policy", r.stderr.strip() or "unreadable")
+            return {}
+        return json.loads(r.stdout)
+    finally:
+        if tmp:
+            os.unlink(tmp)
+
+
+def get(d, dotted, default=None):
+    for k in dotted.split("."):
+        if not isinstance(d, dict) or k not in d or d[k] is None:
+            return default
+        d = d[k]
+    return d
+
+
+class Diff:
+    """Changed paths and the lines the diff adds and removes, per path."""
+
+    def __init__(self, base, head):
+        self.base, self.head = base, head
+        self.mb = git("merge-base", base, head).stdout.strip()
+        z = git("diff", "-z", "--name-status", "--no-renames", self.mb, head).stdout.split("\0")
+        self.status = {}
+        for st, p in zip(z[0::2], z[1::2]):
+            if p:
+                self.status[p] = st
+        self.paths = sorted(self.status)
+        self.added, self.removed = {}, {}
+        for p in self.paths:
+            self.added[p], self.removed[p] = [], []
+            d = git("diff", "-U0", "--no-color", "--no-ext-diff", self.mb, head, "--", ":(literal)" + p).stdout
+            new = 0
+            body = False
+            for ln in d.split("\n"):
+                m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", ln)
+                if m:
+                    new, body = int(m.group(1)), True
+                    continue
+                if not body:
+                    continue
+                if ln.startswith("+"):
+                    self.added[p].append((new, ln[1:]))
+                    new += 1
+                elif ln.startswith("-"):
+                    self.removed[p].append(ln[1:])
+
+    def added_lines(self, p):
+        return [(n, t) for n, t in self.added.get(p, []) if OK_MARK not in t]
+
+    def new_files(self):
+        return [p for p in self.paths if self.status[p] == "A"]
+
+    def live(self):
+        return [p for p in self.paths if self.status[p] != "D"]
+
+
+# (a) shell tooling ---------------------------------------------------------------------------------------------
+
+LIST_ENDPOINT = re.compile(
+    r"\bgh\s+api\b[^|;&]*?[\s\"\x27]/?(?:repos|orgs|users)/[^\s\"\x27]*/"
+    r"(pulls|issues|comments|reviews|files|commits|runs|jobs|check-runs|check-suites|labels|branches|tags|releases|"
+    r"members|collaborators|events|artifacts|workflows|deployments|statuses|secrets|variables|forks|milestones)"
+    r"(?:\?[^\s\"\x27]*)?(?=[\s\"\x27]|$)")
+WRITE_CALL = re.compile(r"(\s-X\s*(POST|PATCH|PUT|DELETE)|--method\s+(POST|PATCH|PUT|DELETE)|\s-[fF]\s|--field|--raw-field|--input)")
+NAME_LIST = re.compile(r"\bgit\b[^|;&]*\b(diff|diff-tree|log|show|ls-files|status)\b[^|;&]*")
+READ_CMD = re.compile(r"(\$\(|`|(^|[;&|(]\s*)read\s|\b(cat|gh|git|curl|jq|sed|awk|grep|find|ls)\b)")
+SWALLOW = re.compile(r"\|\|\s*(true|:|echo(\s+(\"\"|\x27\x27))?)\s*(\)|;|$|\||&&|\")")
+
+
+def is_shell(diff, p):
+    if p.endswith((".sh", ".bash")):
+        return True
+    text = show(diff.head, p) or ""
+    first = text.split("\n", 1)[0]
+    return first.startswith("#!") and re.search(r"\b(ba)?sh\b", first) is not None
+
+
+def check_shell_tooling(diff, policy):
+    for p in diff.live():
+        if not is_shell(diff, p):
+            continue
+        for n, t in diff.added_lines(p):
+            s = t.strip()
+            if s.startswith("#"):
+                continue
+            m = NAME_LIST.search(s)
+            if m:
+                seg = m.group(0)
+                lists = re.search(r"--name-(only|status)\b", seg) or m.group(1) == "ls-files" or \
+                    (m.group(1) == "status" and re.search(r"--(porcelain|short)\b|\s-s\b", seg))
+                if lists and not re.search(r"(\s-z\b|--null\b|\s-[a-y]*z)", seg):
+                    emit("FAIL", p, n, "shell-tooling",
+                         "git path listing without -z: git quotes unusual paths (spaces, non-ASCII) and splits on newlines")
+            if LIST_ENDPOINT.search(s) and "--paginate" not in s and not WRITE_CALL.search(s) and "graphql" not in s:
+                emit("FAIL", p, n, "shell-tooling",
+                     "gh api list endpoint without --paginate: only the first page (30 items) is read")
+            if SWALLOW.search(s) and READ_CMD.search(s.split("||")[0]):
+                emit("FAIL", p, n, "shell-tooling",
+                     "a read ending in || true/echo: a failed read becomes indistinguishable from an empty answer")
+
+
+# (b) key parity ------------------------------------------------------------------------------------------------
+
+def xml_keys(text):
+    keys = {}
+    for i, ln in enumerate(text.split("\n"), 1):
+        for m in re.finditer(r"<(string|plurals|string-array)\b[^>]*\bname=\"([^\"]+)\"", ln):
+            if "translatable=\"false\"" in ln:
+                continue
+            keys.setdefault(m.group(2), i)
+    return keys
+
+
+def ts_keys(text):
+    # Object keys of a TS/JS dictionary, as dotted paths, by brace depth. Good enough for `key: "copy"` maps.
+    keys, stack, pending = {}, [], None
+    in_tpl = False
+    for i, ln in enumerate(text.split("\n"), 1):
+        s = ln.strip()
+        if s.startswith("//") or s.startswith("*") or s.startswith("/*"):
+            continue
+        if s.count("`") % 2 == 1:
+            in_tpl = not in_tpl
+            if not in_tpl:
+                continue
+        if in_tpl:
+            continue
+        m = re.match(r"^[\"\x27]?([A-Za-z_$][\w$-]*)[\"\x27]?\s*:", s)
+        if m:
+            key = ".".join(stack + [m.group(1)])
+            keys.setdefault(key, i)
+            rest = s[m.end():].strip()
+            if rest.startswith("{") and not rest.rstrip(",;").endswith("}"):
+                stack.append(m.group(1))
+            elif rest.startswith("[") and not rest.rstrip(",;").endswith("]"):
+                stack.append(m.group(1))
+            continue
+        closes = s.count("}") + s.count("]") - s.count("{") - s.count("[")
+        while closes > 0 and stack:
+            stack.pop()
+            closes -= 1
+    return keys
+
+
+def json_keys(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    keys = {}
+
+    def walk(d, pre):
+        for k, v in d.items():
+            key = pre + k
+            keys[key] = 1
+            if isinstance(v, dict):
+                walk(v, key + ".")
+    if isinstance(data, dict):
+        walk(data, "")
+    return keys
+
+
+def ls_head(diff, d):
+    r = git("ls-tree", "-z", "--name-only", diff.head, "--", (d.rstrip("/") + "/") if d else ".", check=False)
+    return [x for x in r.stdout.split("\0") if x]
+
+
+def parity_sets(diff, p):
+    """The files that must hold the same keys as p: its locale siblings at HEAD."""
+    parts = p.split("/")
+    m = re.match(r"^values(-[\w+-]+)?$", parts[-2]) if len(parts) >= 2 else None
+    if m and parts[-1].endswith(".xml"):
+        res = "/".join(parts[:-2])
+        sibs = []
+        for d in ls_head(diff, res):
+            name = d.rsplit("/", 1)[-1]
+            if re.match(r"^values(-[a-z]{2,3}(-r?[A-Za-z]{2})?|-b\+[\w+]+)?$", name):
+                f = d + "/" + parts[-1]
+                if show(diff.head, f) is not None:
+                    sibs.append(f)
+        return sibs, xml_keys
+    if len(parts) >= 2 and parts[-2] in ("i18n", "locales", "lang", "translations"):
+        base, ext = os.path.splitext(parts[-1])
+        if re.match(r"^[a-z]{2,3}([-_][A-Za-z]{2,4})?$", base) and ext in (".ts", ".js", ".json"):
+            d = "/".join(parts[:-1])
+            sibs = [f for f in ls_head(diff, d)
+                    if f.endswith(ext) and re.match(r"^[a-z]{2,3}([-_][A-Za-z]{2,4})?$",
+                                                    os.path.splitext(f.rsplit("/", 1)[-1])[0])]
+            return sibs, (json_keys if ext == ".json" else ts_keys)
+    return [], None
+
+
+def check_key_parity(diff, policy):
+    done = set()
+    extra = get(policy, "preflight.key_parity", []) or []
+    groups = []
+    for p in diff.live():
+        sibs, fn = parity_sets(diff, p)
+        if fn and len(sibs) > 1:
+            groups.append((tuple(sorted(sibs)), fn))
+    for g in extra:
+        files = g.get("files", []) if isinstance(g, dict) else []
+        if any(f in diff.paths for f in files):
+            fn = xml_keys if files and files[0].endswith(".xml") else (json_keys if files and files[0].endswith(".json") else ts_keys)
+            groups.append((tuple(files), fn))
+    for files, fn in groups:
+        if files in done:
+            continue
+        done.add(files)
+        sets = {}
+        for f in files:
+            text = show(diff.head, f)
+            if text is None:
+                emit("FAIL", f, 0, "key-parity", "listed in preflight.key_parity but missing at HEAD")
+                continue
+            k = fn(text)
+            if k is None:
+                emit("FAIL", f, 0, "key-parity", "not parseable")
+                continue
+            sets[f] = k
+        union = set().union(*[set(k) for k in sets.values()]) if sets else set()
+        for f, k in sets.items():
+            for key in sorted(union - set(k)):
+                src = next(o for o in sets if key in sets[o])
+                emit("FAIL", f, 0, "key-parity", "key %r is missing (present in %s:%s)" % (key, src, sets[src][key]))
+
+
+# (c) store listings --------------------------------------------------------------------------------------------
+
+def check_store_parity(diff, policy):
+    groups = get(policy, "preflight.parity_groups", None)
+    if not groups:
+        emit("WARN", "-", 0, "store-parity", "enabled but preflight.parity_groups is empty")
+        return
+    for g in groups:
+        name = g.get("name", "group")
+        files = g.get("files", [])
+        touched = [f for f in files if f in diff.paths]
+        if touched:
+            for f in files:
+                if f not in diff.paths:
+                    emit("FAIL", f, 0, "store-parity",
+                         "%s: %s changed but this file did not (the group must change together)" % (name, touched[0]))
+        for f in files:
+            limit = g.get("max_chars")
+            if limit is None or f not in diff.paths:
+                continue
+            text = show(diff.head, f)
+            if text is None:
+                emit("FAIL", f, 0, "store-parity", "%s: missing at HEAD" % name)
+                continue
+            n = len(text.rstrip("\n"))
+            if n > int(limit):
+                emit("FAIL", f, 1, "store-parity", "%s: %d characters, over the %s limit" % (name, n, limit))
+
+
+# (d) migration ledger ------------------------------------------------------------------------------------------
+
+def number_of(path):
+    m = re.match(r"^(\d+)", path.rsplit("/", 1)[-1])
+    return int(m.group(1)) if m else None
+
+
+def blob(rev, path):
+    return git("rev-parse", "-q", "--verify", "%s:%s" % (rev, path), check=False).stdout.strip()
+
+
+def check_migration_ledger(diff, policy):
+    specs = get(policy, "preflight.migrations", None)
+    if not specs:
+        emit("WARN", "-", 0, "migration-ledger", "enabled but preflight.migrations is empty")
+        return
+    for spec in specs:
+        d = spec.get("dir", "").rstrip("/")
+        mode = spec.get("numbering", "sequential")
+        pattern = spec.get("pattern", "*")
+        new = [p for p in diff.new_files()
+               if p.rsplit("/", 1)[0] == d and fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], pattern)
+               and number_of(p) is not None]
+        if not new:
+            continue
+        # The base branch's tip, not the merge base: a number taken after this branch forked still collides.
+        r = git("ls-tree", "-z", "--name-only", diff.base, "--", d + "/", check=False)
+        on_base = {}
+        for f in r.stdout.split("\0"):
+            if f and fnmatch.fnmatchcase(f.rsplit("/", 1)[-1], pattern) and number_of(f) is not None:
+                on_base.setdefault(number_of(f), f)
+        top = max(on_base) if on_base else None
+        seen = {}
+        for p in sorted(new, key=number_of):
+            n = number_of(p)
+            same = on_base.get(n) == p and blob(diff.base, p) == blob(diff.head, p)
+            if n in on_base and not same:
+                emit("FAIL", p, 1, "migration-ledger", "number %d is already taken on %s by %s" % (n, diff.base, on_base[n]))
+            elif n in seen:
+                emit("FAIL", p, 1, "migration-ledger", "number %d is used twice in this diff (%s)" % (n, seen[n]))
+            seen[n] = p
+        fresh = sorted(n for n in seen if n not in on_base)
+        if mode == "sequential":
+            want = (top + 1) if top is not None else (fresh[0] if fresh else 0)
+            for n in fresh:
+                if n != want:
+                    emit("FAIL", seen[n], 1, "migration-ledger",
+                         "number %d is not the next free one on %s: expected %d" % (n, diff.base, want))
+                    break
+                want += 1
+        elif mode == "increasing":
+            for n in fresh:
+                if top is not None and n <= top:
+                    emit("FAIL", seen[n], 1, "migration-ledger",
+                         "number %d does not sort after %s's newest (%d)" % (n, diff.base, top))
+        else:
+            emit("FAIL", d, 0, "migration-ledger", "unknown numbering %r (sequential or increasing)" % mode)
+
+
+# (e) test-name punctuation -------------------------------------------------------------------------------------
+
+def check_test_names(diff, policy):
+    paths = get(policy, "preflight.test_names.paths", ["*/commonTest/*"])
+    # Characters some compilers refuse in a backticked name (a comma is enough for Kotlin/Native). Not authoritative.
+    illegal = get(policy, "preflight.test_names.illegal", ",.;:/\\<>[]")
+    for p in diff.live():
+        if not any_glob(p, paths):
+            continue
+        for n, t in diff.added_lines(p):
+            for m in re.finditer(r"\bfun\s+`([^`]+)`", t):
+                bad = sorted(set(c for c in m.group(1) if c in illegal))
+                if bad:
+                    emit("FAIL", p, n, "test-names",
+                         "backticked name contains %s: use underscore_case here" % " ".join(repr(c) for c in bad))
+
+
+# (f) docs-claim drift ------------------------------------------------------------------------------------------
+
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+
+
+def check_docs_drift(diff, policy):
+    globs = get(policy, "preflight.docs", ["docs/*.md", "README.md", "*/README.md"])
+    removed, added = set(), set()
+    for p in diff.paths:
+        if p.endswith(DOC_EXT):
+            continue
+        for t in diff.removed.get(p, []):
+            removed.update(IDENT.findall(t))
+        for _, t in diff.added.get(p, []):
+            added.update(IDENT.findall(t))
+    gone = removed - added
+    if not gone:
+        return
+    docs = [f for f in git("ls-tree", "-r", "-z", "--name-only", diff.head).stdout.split("\0")
+            if f and any_glob(f, globs)]
+    hits = {}
+    for f in docs:
+        text = show(diff.head, f) or ""
+        for i, ln in enumerate(text.split("\n"), 1):
+            for span in re.findall(r"`([^`]+)`", ln):
+                for w in IDENT.findall(span):
+                    if w in gone:
+                        hits.setdefault(w, []).append((f, i))
+    for w in sorted(hits):
+        # Still defined or used somewhere outside the docs: not removed, only moved.
+        r = git("grep", "-q", "-w", "-F", "-e", w, diff.head, "--", ".", ":(exclude)*.md", check=False)
+        if r.returncode == 0:
+            continue
+        for f, i in hits[w]:
+            emit("WARN", f, i, "docs-drift", "mentions `%s`, which this diff removed from the code" % w)
+
+
+# (g) PR-text drift ---------------------------------------------------------------------------------------------
+
+PATHISH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w-]+\.(?:sh|py|kt|kts|ts|tsx|js|mjs|md|yml|yaml|json|xml|sq|sqm|sql|"
+                     r"rb|swift|gradle|toml|txt|cfg|ini|go|rs|java))(?![\w/-])")
+
+
+def check_pr_text_drift(diff, policy, body):
+    text = body + "\n" + git("log", "--format=%B", "%s..%s" % (diff.mb, diff.head)).stdout
+    tokens = set(PATHISH.findall(text))
+    for tok in sorted(tokens):
+        if tok.startswith(("http", "www.")):
+            continue
+        if any(p == tok or p.endswith("/" + tok) for p in diff.paths):
+            continue
+        emit("WARN", "-", 0, "pr-text-drift", "the PR text names %s, which this diff does not touch" % tok)
+
+
+# custom checks -------------------------------------------------------------------------------------------------
+
+def run_custom(diff, entry):
+    name, cmd = entry.get("name", "custom"), entry.get("cmd")
+    pats = entry.get("paths", ["*"])
+    if isinstance(pats, str):
+        pats = [pats]
+    files = [p for p in diff.live() if any_glob(p, pats)]
+    if not files:
+        return
+    here = git("rev-parse", "HEAD", check=False).stdout.strip()
+    want = git("rev-parse", diff.head).stdout.strip()
+    if here != want:
+        emit("WARN", "-", 0, name, "skipped: %s is not checked out here" % diff.head)
+        return
+    top = git("rev-parse", "--show-toplevel").stdout.strip()
+    r = subprocess.run(["bash", "-c", cmd, name] + files, cwd=top, capture_output=True, text=True)
+    if r.returncode != 0:
+        last = (r.stdout + r.stderr).strip().split("\n")[-1][:300]
+        emit("FAIL", files[0], 0, name, "`%s` exited %d: %s" % (cmd, r.returncode, last))
+
+
+def main(argv):
+    checks, body_file, pos = None, os.environ.get("PRBODY_FILE", ""), []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if a == "--checks" and i + 1 < len(argv):
+            checks = [c for c in argv[i + 1].split(",") if c]
+            i += 2
+            continue
+        if a == "--body" and i + 1 < len(argv):
+            body_file = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("-"):
+            sys.stderr.write("prereview: unknown option %s\n" % a)
+            return 2
+        pos.append(a)
+        i += 1
+    if len(pos) > 2:
+        sys.stderr.write(__doc__)
+        return 2
+    head = pos[1] if len(pos) > 1 else "HEAD"
+    if pos:
+        base = pos[0]
+    else:
+        r = git("rev-parse", "--abbrev-ref", "origin/HEAD", check=False)
+        base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else ""
+        for cand in ([base] if base else []) + ["origin/main", "main"]:
+            if git("rev-parse", "-q", "--verify", cand + "^{commit}", check=False).returncode == 0:
+                base = cand
+                break
+    policy = load_policy(head)
+    entries = get(policy, "preflight.checks", None)
+    if checks is not None:
+        entries = [{"name": c} for c in checks]
+    elif not entries:
+        entries = [{"name": c} for c in DEFAULT_CHECKS]
+    body = ""
+    if body_file:
+        with open(body_file, encoding="utf-8", errors="replace") as f:
+            body = f.read()
+    diff = Diff(base, head)
+    table = {
+        "shell-tooling": check_shell_tooling, "key-parity": check_key_parity, "store-parity": check_store_parity,
+        "migration-ledger": check_migration_ledger, "test-names": check_test_names, "docs-drift": check_docs_drift,
+        "pr-text-drift": lambda d, p: check_pr_text_drift(d, p, body),
+    }
+    for e in entries:
+        if isinstance(e, str):
+            e = {"name": e}
+        name = e.get("name", "")
+        before = len(out)
+        if e.get("cmd"):
+            run_custom(diff, e)
+        elif name in table:
+            table[name](diff, policy)
+        else:
+            emit("FAIL", "-", 0, name or "policy", "unknown check (built in: %s)" % ", ".join(BUILTIN))
+        if len(out) == before:
+            emit("PASS", "-", 0, name, "ok")
+    for _, line in out:
+        print(line)
+    return 1 if any(level == "FAIL" for level, _ in out) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
