@@ -51,7 +51,10 @@ signal arrived, which started an agent Run nobody asked for.
 
 1. `launch` appends a `--- mq queue <time> <run copy>: <steps>` marker to `queue.log`, writes
    `queue.steps` and `run.path`, and forks `fullqueue.sh`. `env` and `nohup` both exec, so `$!`
-   is the queue's own pid.
+   is the queue's own pid. The fork runs under job control (`set -m`; macOS has no `setsid`), so
+   the queue leads a process group of its own whose id is that pid, and so does its watchdog. An
+   agent run that calls `mq start` has its own group ended when it exits (`run_with_timeout`);
+   the queue it started is not in it.
 2. `fullqueue.sh` writes `status=running` with `pid=$$` first, before any network call. Its exit
    records carry `pid=` too.
 3. `launch` waits, up to `MQ_START_WAIT` seconds (30), for `last-exit` to carry that pid. A
@@ -61,6 +64,13 @@ signal arrived, which started an agent Run nobody asked for.
    registration, so it never watches a queue that was never there.
 4. Only then does `mq` release the lock. Any later `mq start` sees `RUNNING` and refuses.
 
+Before step 1, a record that says `running` for a pid that is gone (`DIED`) is **reaped**: the
+dead queue's root is gone, but workers in its group (`chain.sh`, `queue.sh`) may still merge.
+`mq` freezes, TERMs and if need be KILLs the recorded pid's group and confirms it is empty; if
+it will not empty, the start fails and nothing new runs beside it. The watchdog does the same,
+under the lock, before it sends `DIED`. Only the recorded pid's group is signalled, and only
+for a dead `running` record: a queue that wrote its own exit is left alone.
+
 ### Stopping a queue (`mq add`)
 
 1. Write a `stopped` record **without a pid** first, so the old queue's watchdog stands down
@@ -69,7 +79,8 @@ signal arrived, which started an agent Run nobody asked for.
    cannot fork or react, so no failure branch can run while its children die.
 3. Queue `SIGTERM` to every frozen process, then `SIGCONT` them. The pending `TERM`'s default
    action ends each one before it runs any more of its own code. Wait for the root to go
-   (`MQ_STOP_WAIT`, 10 s), then `SIGKILL` whatever is left.
+   (`MQ_STOP_WAIT`, 10 s), then `SIGKILL` whatever is left. Then the queue's group is stopped
+   the same way, for what left the tree when its parent died.
 4. Only now read the pending steps, so a PR that merged while the queue was stopping counts as
    done. Progress is read from `queue.log` **after the last marker**: a line from an earlier
    queue proves nothing about this one, and a log with no marker counts nothing as done.

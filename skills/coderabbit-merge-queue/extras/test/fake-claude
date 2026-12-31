@@ -11,6 +11,8 @@
 #   stale         writes the runbook's STALE: note instead of a report
 #   fail          exits 3
 #   killed        exits 137 at once, as a process KILLed from outside would
+#   mq-start      runs `mq start $MQ_PROFILE $FAKE_MQ_STEPS` (the mq on PATH, as a run would) and
+#                 reports; its output goes to $FAKE_DIR/mq-start.out
 # `claude --version` prints FAKE_CLAUDE_VERSION (2.1.358) and counts as no run.
 # FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
 set -u
@@ -22,6 +24,7 @@ for a in "$@"; do [ "$prev" = -p ] && prompt="$a"; prev="$a"; done
 printf '%s\n' "$prompt" >"$FAKE_DIR/claude-prompt-$n"
 echo "start" >>"$FAKE_DIR/overlap.log"
 echo "PROFILE=${MQ_PROFILE:-} STATE=${MQ_STATE:-} GH_REPO=${GH_REPO:-} PATH_HAS_MQ=$(command -v mq >/dev/null && echo yes || echo no)" >"$FAKE_DIR/claude-env-$n"
+echo "EVENT=${EVENT:-} MESSAGE=${MESSAGE:-} MODEL=${MODEL:-}" >>"$FAKE_DIR/claude-env-$n"
 case "${FAKE_CLAUDE_OUTCOME:-ok}" in
   sleep) sleep 30 ;;
   ignore-term) trap '' TERM; sleep 30 ;;
@@ -30,6 +33,8 @@ case "${FAKE_CLAUDE_OUTCOME:-ok}" in
   stale) printf '\nSTALE: the record says RUNNING; nothing done\n' >>"$MQ_STATE/state.md"; exit 0 ;;
   fail) exit 3 ;;
   killed) exit 137 ;;
+  mq-start) # shellcheck disable=SC2086
+    mq start "$MQ_PROFILE" ${FAKE_MQ_STEPS:-5} >"$FAKE_DIR/mq-start.out" 2>&1 ;;
 esac
 [ -n "${FAKE_CLAUDE_SLEEP:-}" ] && sleep "$FAKE_CLAUDE_SLEEP"
 case "${FAKE_CLAUDE_OUTCOME:-ok}" in

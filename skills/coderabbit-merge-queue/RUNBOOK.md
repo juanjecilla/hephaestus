@@ -46,18 +46,30 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
 | `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
-| `CI failing` | Read `gh run view <id> --log-failed` and grep for compile errors (`e:` followed by a space), `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
-| `rate limited`, `rate limited (full review)`, `no review in N min` or `no full review in N polls` | Nothing to fix. Restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
+| `CI failing` | Read `gh run view <id> --log-failed` and grep for compile errors (`e:` followed by a space), `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Fix the cause, run the failing module's tests locally with the profile's `BUILD_CMD` until they pass, and push the fix once under the fixer rules (draft first). Then restart from N. A failure the PR did not cause (a flaky test, a runner or network error in the log): push nothing, rerun the failed jobs (`gh run rerun <id> --failed`), confirm the rerun shows `pending`, and restart from N. Never restart a PR whose failing check is neither fixed nor rerun: it stops again and costs a strike. |
+| `rate limited`, `rate limited (full review)`, `no review in N min` or `no full review in N polls` | Nothing to fix. Restart from N. If the decision is still CHANGES_REQUESTED, a pushed fix does not prove every finding was handled, and `@coderabbitai resolve` would approve whatever is left. Before you comment it, run the check in **Before a resolve** below; if it finds anything, handle it as the `CHANGES_REQUESTED` row (verify, fix, one push, reply to every comment), never `resolve`. Only when it finds nothing, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
 | `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
 | `merge refused` | Check branch protection and the required checks (`gh pr checks N --required`). Never `--admin`. If the cause is a conflict, handle it as above. Otherwise BLOCKED. |
 | `required checks still pending after Ns` | Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
 | `could not retarget onto <base>` | Check `gh pr view N --json baseRefName,state`. Already on the base: restart from the step after it. A base branch that still exists and an edit that keeps failing: BLOCKED with the error. |
 | `could not close (superseded by #M)` | Check `gh pr view N --json state`. Already closed: restart from the step after it. Otherwise BLOCKED with what `gh pr close` said. |
 | `closed without merging` | Someone closed N. Restart with the steps after it (leave N out) and say so in the report. |
-| `nextpr.sh missing in <dir>` | The scripts were deleted under the queue. Use `$RUN` as the queue directory, and restart from the first step that was left. |
+| `nextpr.sh missing in <dir>` | The scripts were deleted under the queue. `<dir>` is normally `$RUN/extras`: check `$RUN/extras/nextpr.sh`. If it is missing, `$RUN` is the damaged copy, and the `mq` on your `PATH` is `$RUN/bin/mq`, whose `mq start` would copy that same damaged directory: do not restart. BLOCKED, with the steps left; options: (a) the person restores the skill and runs `mq start $PROFILE <steps>` from an intact installed copy themselves (`mq answer` would rerun this damaged copy); (b) they skip the queue for now. If `$RUN/extras/nextpr.sh` is there (the message named another directory), restart from the first step that was left. |
 | `done` (`Merge queue: all done`) | See **Done** below. |
 | `died` | See **Died** below. |
 | anything else | BLOCKED, with the stop line quoted. |
+
+### Before a resolve
+
+`@coderabbitai resolve` approves every open finding at once, fixed or not, so a row that says to resolve means: first prove nothing is left. Count the CodeRabbit root comments nobody answered, as `queue.sh` does before its own resolve:
+
+```bash
+gh api "repos/$REPO/pulls/N/comments" --paginate --jq '.[]' | jq -s '
+  ([.[]|select(.in_reply_to_id!=null and (.user.login|test("coderabbit")|not))|.in_reply_to_id]) as $answered
+  | [.[]|select(.in_reply_to_id==null and (.user.login|test("coderabbit")))|select(.id as $i|$answered|index($i)|not)]|length'
+```
+
+It must print `0`. Then read the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`): each finding there ("Outside diff range", nitpicks) must be fixed on the branch, which you check against the code, not against a reply. Anything left is a finding to handle, not to resolve.
 
 ### Done
 
@@ -92,7 +104,7 @@ These apply to every fix above.
 - a merge conflict is outside docs, a changelog or the version catalog;
 - anything touches security, migrations or user data.
 
-Before you return `needs-advice` or write BLOCKED, leave `WORKTREE` with no operation in progress: abort a merge, cherry-pick or rebase you started (`git merge --abort`, `git cherry-pick --abort`, `git rebase --abort`), so the next run can check out. The adapter recovers a worktree left mid-merge (it saves the diff under `$STATE/interrupted/` and resets), but that is a safety net, not the plan.
+Before you return `needs-advice` or write BLOCKED, leave `WORKTREE` clean: abort a merge, cherry-pick or rebase you started (`git merge --abort`, `git cherry-pick --abort`, `git rebase --abort`) and leave no uncommitted edit or new file, so the next run can check out a clean base. The adapter is only a safety net: it saves what it finds under `$STATE/interrupted/` (diffs, the untracked files themselves) and resets, aborts and cleans its own default worktree, but in a worktree named by `MQ_WORKTREE`/`WORKTREE` it discards nothing and blocks the next event on leftover edits, and a merge whose abort fails blocks the next event in any worktree.
 
 Use `needs-user` only for something no run can decide for the person (a product choice, a credential, a decision to ship).
 
@@ -137,5 +149,5 @@ Do not restart the queue. Do not leave a PR ready that the queue would not have 
 - Draft every queued PR that is not up next (`gh pr ready N --undo`), and check `gh pr list --json number,isDraft` afterwards. New PRs keep arriving as ready.
 - Order: dependencies first (stacked or conflicting PRs after what they build on), then cheapest to review.
 - A PR stacked on a branch that merged: retarget it (`gh pr edit M --base $BASE_BRANCH`), checking `baseRefName` first, since GitHub often retargets it a few seconds after the merge.
-- A stacked PR whose base was **squash**-merged still carries the base's commits. Rebuild it: `git checkout --detach origin/$BASE_BRANCH`, cherry-pick only its own commits, `git push --force-with-lease=<branch>:<old sha>`, and say so in a PR comment.
+- A stacked PR whose base was **squash**-merged still carries the base's commits. Rebuild it: `git checkout --detach origin/$BASE_BRANCH`, cherry-pick only its own commits, `git push --force-with-lease=<branch>:<old sha> origin HEAD:refs/heads/<branch>` (a detached HEAD has no branch to push by default, so name the destination; `<old sha>` is the branch's head before the rebuild), and say so in a PR comment.
 - Hold PRs that must not ship yet out of the list entirely (a migration a merge would auto-deploy).

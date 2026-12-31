@@ -122,7 +122,12 @@ fi
 
 # Worktree: a checkout of the base branch the runs work in. Repo-local files come from REPO_DIR.
 # Anything short of a git checkout there is BLOCKED: a run in a bare directory would act blind.
-WT="${MQ_WORKTREE:-${WORKTREE:-$HOME/.cache/mq/worktrees/$PROFILE}}"
+# The adapter owns only its default worktree; one named by MQ_WORKTREE or WORKTREE may be a
+# person's own checkout. Compared by path: a run exports WORKTREE, and a queue it restarts
+# passes that on to the next adapter.
+DEFAULT_WT="$HOME/.cache/mq/worktrees/$PROFILE"
+WT="${MQ_WORKTREE:-${WORKTREE:-$DEFAULT_WT}}"
+own_worktree() { [ "$WT" = "$DEFAULT_WT" ]; }
 setup_worktree() { # prints what failed
   local base="origin/${BASE_BRANCH:-main}" err
   if [ -n "${REPO_DIR:-}" ]; then
@@ -149,45 +154,81 @@ own_checkout() {
   top="$(git -C "$WT" rev-parse --show-toplevel 2>/dev/null)"; here="$(cd "$WT" 2>/dev/null && pwd -P)"
   [ -n "$top" ] && [ "$(cd "$top" && pwd -P)" = "$here" ] || { echo "$WT is not a git checkout"; return 1; }
 }
-# An earlier run that stopped mid-merge (needs-advice on a conflict, a timeout) leaves an
-# unfinished merge, cherry-pick, revert or rebase, or unmerged paths, and every later checkout
-# would fail on it. Save what is there under $STATE/interrupted/<time>/ (branch, status, diff.patch
-# against HEAD, index.patch for the staged changes, untracked list), abort it, reset the tracked
-# files, and say so in state.md and to the person. A staged change whose working file was put back
-# to HEAD is in no diff against HEAD, so index.patch is what keeps it.
-# Untracked files stay; nothing uses git stash, which the worktree shares with the main checkout.
-# Plain uncommitted edits with no such state are left alone. A failed save changes nothing.
+# What an earlier run left in the worktree, before the checkout. An unfinished merge, cherry-pick,
+# revert or rebase, or unmerged paths (needs-advice on a conflict, a timeout) would fail every
+# later checkout; plain uncommitted edits or new files would ride along onto the next PR's branch.
+#   - An unfinished operation, in any worktree: save, abort it, reset the tracked files.
+#   - Uncommitted edits and untracked files in the adapter's own worktree: save, reset, clean.
+#   - The same in a worktree named by MQ_WORKTREE or WORKTREE: BLOCKED, naming the files, with
+#     nothing saved or discarded, since it may be a person's work.
+# The save goes to $STATE/interrupted/<time>/: branch, status, diff.patch against HEAD, index.patch
+# for the staged changes (a staged change whose working file was put back to HEAD is in no diff
+# against HEAD), the untracked list and a copy of each untracked file under untracked-files/.
+# A failed save, or an abort that fails (its stderr goes to abort.err), returns before anything is
+# reset, so the event is BLOCKED with the worktree as it was. Nothing uses git stash, which the
+# worktree shares with the main checkout. COPY_FILES are the adapter's own copies: never dirt.
 recover_worktree() {
-  local op ops="" p dir
+  local op ops="" p dir err what f ex=(.)
+  for f in ${COPY_FILES:-}; do ex+=(":(exclude)$f"); done
   for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     p="$(git -C "$WT" rev-parse --git-path "$op" 2>/dev/null)" || continue
     case "$p" in /*) ;; *) p="$WT/$p" ;; esac
     [ -e "$p" ] && ops="$ops $op"
   done
   [ -n "$(git -C "$WT" ls-files -u 2>/dev/null)" ] && ops="$ops unmerged-paths"
-  [ -z "$ops" ] && return 0
   ops="${ops# }"
-  dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  if ! { mkdir -p "$dir" \
-      && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
-      && git -C "$WT" status --porcelain -b >"$dir/status" \
-      && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
-      && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
-      && git -C "$WT" ls-files --others --exclude-standard >"$dir/untracked"; }; then
-    echo "$WT has an unfinished operation ($ops) that could not be saved to $dir"; return 1
+  if [ -z "$ops" ]; then
+    wt_clean "${ex[@]}" && return 0
+    own_worktree || { not_ours "${ex[@]}"; return 1; }
+    what="uncommitted changes"
+  else
+    what="an unfinished operation ($ops)"
   fi
+  dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  save_worktree "$dir" "${ex[@]}" || { echo "$WT has $what that could not be saved to $dir; nothing was reset"; return 1; }
   for op in $ops; do
     case "$op" in
-      MERGE_HEAD) git -C "$WT" merge --abort ;;
-      CHERRY_PICK_HEAD) git -C "$WT" cherry-pick --abort ;;
-      REVERT_HEAD) git -C "$WT" revert --abort ;;
-      rebase-*) git -C "$WT" rebase --abort ;;
-    esac >/dev/null 2>&1
+      MERGE_HEAD) err="$(git -C "$WT" merge --abort 2>&1)" ;;
+      CHERRY_PICK_HEAD) err="$(git -C "$WT" cherry-pick --abort 2>&1)" ;;
+      REVERT_HEAD) err="$(git -C "$WT" revert --abort 2>&1)" ;;
+      rebase-*) err="$(git -C "$WT" rebase --abort 2>&1)" ;;
+      *) continue ;;
+    esac || {
+      printf '%s\n' "$err" >"$dir/abort.err"
+      echo "aborting $op failed ($(head -2 <<<"$err" | tr '\n' ' ')), so nothing was reset in $WT; saved to $dir (stderr in abort.err)"
+      return 1
+    }
   done
-  git -C "$WT" reset -q --hard HEAD 2>/dev/null || { echo "git reset in $WT failed after saving to $dir"; return 1; }
-  printf '\n## %s worktree recovered\n\nRECOVERED: %s held an unfinished operation (%s) from an earlier run; its branch, status, diff.patch, index.patch and untracked list are in %s; it was aborted and the tracked files reset.\n' \
-    "$(stamp)" "$WT" "$ops" "$dir" >>"$STATE_MD"
-  notify_user "Merge queue $PROFILE: the worktree held an unfinished operation ($ops) from an earlier run; saved to $dir, aborted and reset"
+  err="$(git -C "$WT" reset -q --hard HEAD 2>&1)" || { echo "git reset in $WT failed after saving to $dir: $err"; return 1; }
+  if own_worktree; then
+    err="$(git -C "$WT" clean -fdq -- "${ex[@]}" 2>&1)" || { echo "git clean in $WT failed after saving to $dir: $err"; return 1; }
+  fi
+  printf '\n## %s worktree recovered\n\nRECOVERED: %s held %s from an earlier run; saved to %s (branch, status, diff.patch, index.patch, untracked list and untracked-files/), then %s.\n' \
+    "$(stamp)" "$WT" "$what" "$dir" "$([ -n "$ops" ] && echo "aborted and the tracked files reset" || echo "reset and cleaned")" >>"$STATE_MD"
+  notify_user "Merge queue $PROFILE: the worktree held $what from an earlier run; saved to $dir and reset"
+  # Untracked files the reset kept in a worktree that is not ours still ride along: BLOCKED.
+  wt_clean "${ex[@]}" || { not_ours "${ex[@]}"; return 1; }
+}
+# wt_clean PATHSPEC…: no change to a tracked file and no untracked file (ignored ones do not count)
+wt_clean() { [ -z "$(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null)" ]; }
+not_ours() {
+  echo "$WT has uncommitted changes and is not the adapter's own worktree (MQ_WORKTREE/WORKTREE), so they were left as they are: $(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null | cut -c4- | head -5 | tr '\n' ' '); commit, move or remove them"
+}
+# save_worktree DIR PATHSPEC…: one guarded chain; any failure returns 1 before the caller resets.
+save_worktree() {
+  local dir="$1" f; shift
+  mkdir -p "$dir/untracked-files" \
+    && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
+    && git -C "$WT" status --porcelain -b --untracked-files=all >"$dir/status" \
+    && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
+    && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
+    && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
+    && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
+    || return 1
+  while IFS= read -r -d '' f; do
+    mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
+  done <"$dir/untracked.z"
+  rm -f "$dir/untracked.z"
 }
 if ! wt_err="$(setup_worktree)"; then
   block "the $EVENT run could not prepare its worktree: $(tr '\n' ' ' <<<"$wt_err" | cut -c1-300). Options: (a) fix the checkout (REPO_DIR, MQ_WORKTREE), then mq answer $PROFILE \"retry\"; (b) handle the event by hand."
@@ -222,7 +263,8 @@ STATE=$STATE
 RUN=$RUN
 WORKTREE=$WT
 Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_MD."
-  export PROFILE STATE RUN WORKTREE="$WT" MQ_PROFILE="$PROFILE" MQ_STATE="$STATE"
+  export PROFILE STATE RUN WORKTREE="$WT" MQ_PROFILE="$PROFILE" MQ_STATE="$STATE" \
+    EVENT MESSAGE="$MSG" MODEL="$model"
   [ -n "${REPO:-}" ] && export GH_REPO="$REPO"
   export PATH="$RUN/bin:$PATH"
   # --setting-sources "": the user's, the project's and the local settings files stay out, so

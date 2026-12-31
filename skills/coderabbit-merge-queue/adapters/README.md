@@ -52,9 +52,16 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    (`run_with_timeout` does both, and returns only once the whole group is gone, deadline or
    not). A timed-out run is BLOCKED, not retried. Report a timeout only when the deadline fired:
    a run KILLed from elsewhere (exit 137) is an error.
-   Before the checkout, **recover a worktree left mid-operation** by an earlier run (a merge,
-   cherry-pick, revert or rebase, or unmerged paths): save its branch, status, diff, staged (index) diff and untracked
-   list under `$STATE/interrupted/`, abort, reset the tracked files, and say so in `state.md`.
+   Before the checkout, **recover what an earlier run left in the worktree**. Save its branch,
+   status, diff, staged (index) diff, untracked list and the untracked files themselves under
+   `$STATE/interrupted/`, and say so in `state.md`. A merge, cherry-pick, revert or rebase in
+   progress (or unmerged paths) is then aborted and the tracked files reset, in any worktree; an
+   abort that fails is BLOCKED with its stderr and nothing reset. Plain edits and new files are
+   reset and cleaned in the adapter's own worktree only; in one the person named
+   (`MQ_WORKTREE`/`WORKTREE`) they are BLOCKED, named and left alone. The profile's `COPY_FILES`
+   never count as leftovers.
+   Export the event's inputs (`EVENT`, `MESSAGE`, `MODEL`, `PROFILE`, `STATE`, `RUN`,
+   `WORKTREE`) to the run, as RUNBOOK.md's Inputs table says.
 7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.
 8. **Write BLOCKED for a person** when the run says `needs-user`, times out, fails, leaves no
    report (none of the report, `BLOCKED:` or `STALE:` in its part of `state.md`), its worktree

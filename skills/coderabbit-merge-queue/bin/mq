@@ -44,6 +44,58 @@ kill_tree() {
   : "$i"
 }
 
+# Every long-lived process mq starts (the queue, its watchdog, an answer's run) leads a process
+# group of its own (job control, `set -m`; macOS has no setsid). A caller that ends its own group
+# when it exits, as run_with_timeout does after an agent run that called `mq start`, then cannot
+# take the queue or its watchdog down with it. The queue's pid is its group's id.
+# spawn OUT CMD…: CMD detached (nohup, stdin /dev/null, output appended to OUT); pid in SPAWNED.
+spawn() {
+  local out="$1"; shift
+  set -m
+  nohup "$@" </dev/null >>"$out" 2>&1 &
+  SPAWNED=$!
+  set +m
+}
+
+# A queue's root can die and leave workers in its group (chain.sh, queue.sh between two gh
+# calls) that would go on merging beside a replacement. reap_dead_queue stops them, and confirms
+# the group is empty, before a DIED notification or a new start. It acts only when the record
+# says running and its pid is gone (a queue that wrote its own exit is left alone: the run its
+# notification started may share the group), and only on the recorded pid's group, never on a
+# group looked up from a process: for a pid that never led one, that would be the caller's own.
+# Returns 1 when the group would not empty, so nothing new starts beside it.
+reap_dead_queue() {
+  local pid
+  [ "$(record_field status)" = running ] || return 0
+  pid="$(record_field pid)"
+  [ -n "$pid" ] || return 0
+  kill -0 "$pid" 2>/dev/null && return 0          # alive: not dead, nothing to reap
+  stop_group "$pid"
+}
+# stop_group PGID: freeze the group, TERM it, wait MQ_STOP_WAIT seconds (10), KILL what is left,
+# and return 1 if it is still not empty. A pid that never led a group has none: nothing to do.
+stop_group() {
+  local pid="$1" i
+  kill -0 -- "-$pid" 2>/dev/null || return 0      # no group left
+  kill -STOP -- "-$pid" 2>/dev/null
+  kill -TERM -- "-$pid" 2>/dev/null
+  kill -CONT -- "-$pid" 2>/dev/null
+  for i in $(seq 1 $(( ${MQ_STOP_WAIT:-10} * 10 ))); do
+    kill -0 -- "-$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -KILL -- "-$pid" 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pid" 2>/dev/null || break; sleep 0.2; done
+  fi
+  : "$i"
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    printf '\n## %s reap failed: queue group %s still has processes\n' "$(stamp)" "$pid" >>"$STATE/state.md"
+    return 1
+  fi
+  printf '\n## %s reaped: queue group %s is empty\n' "$(stamp)" "$pid" >>"$STATE/state.md"
+}
+
 # queue.log is appended to across queues; each launch writes this marker first, and only what
 # follows the last marker belongs to the current queue. A log with no marker predates it: none
 # of its lines count as done (re-running a merged PR is safe, nextpr.sh skips it).
@@ -101,6 +153,7 @@ await_registration() {
 # any other mq or run can look.
 launch() {
   local run ts notify qpid
+  reap_dead_queue || die "the dead $PROFILE queue (pid $(record_field pid)) left processes in its group that did not stop; nothing was started"
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p "$CACHE" || die "cannot create $CACHE"
   run="$CACHE/$PROFILE-$ts-$$"
@@ -109,24 +162,25 @@ launch() {
   printf '%s\n' "$@" >"$STATE/queue.steps"
   printf '%s\n' "$run" >"$STATE/run.path"   # mq answer runs this copy's adapter
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
-  # detached, so the queue's own exit is not held up by a long run.
-  notify="nohup $(printf %q "$run/adapters/claude/run.sh") $(printf %q "$PROFILE") \"\$1\" </dev/null >>$(printf %q "$STATE/runs.out") 2>&1 &"
+  # detached, so the queue's own exit is not held up by a long run, and in a group of its own,
+  # so a reap of the queue's group never reaches it.
+  notify="set -m; nohup $(printf %q "$run/adapters/claude/run.sh") $(printf %q "$PROFILE") \"\$1\" </dev/null >>$(printf %q "$STATE/runs.out") 2>&1 &"
   printf '%s' "$notify" >"$STATE/notify.cmd"
   printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md"
   printf '%s%s %s: %s\n' "$MARKER" "$(stamp)" "$run" "$*" >>"$STATE/queue.log"
   # GH_REPO: the profile's repo for every gh call, whatever the caller's directory or GH_REPO.
   # shellcheck disable=SC2086
-  env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
+  spawn "$STATE/queue.log" env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
     STAMP="$STATE/last-request" REPO="${REPO:-}" BASE_BRANCH="${BASE_BRANCH:-}" ${REPO:+GH_REPO=$REPO} \
-    nohup "$run/extras/fullqueue.sh" "$@" >>"$STATE/queue.log" 2>&1 </dev/null &
-  qpid=$!
+    "$run/extras/fullqueue.sh" "$@"
+  qpid=$SPAWNED
   if ! await_registration "$qpid"; then
     printf 'status=stopped\npid=%s\nat=%s\nstop=queue did not start (pid %s); see %s\nremaining=%s\n' \
       "$qpid" "$(stamp)" "$qpid" "$STATE/queue.log" "$*" >"$STATE/last-exit"
     printf '\n## %s start failed: pid %s\n' "$(stamp)" "$qpid" >>"$STATE/state.md"
     die "the $PROFILE queue (pid $qpid) did not start; see $STATE/queue.log"
   fi
-  nohup "$SKILL/bin/mq" _watch "$PROFILE" "$qpid" >/dev/null 2>&1 </dev/null &
+  spawn /dev/null "$SKILL/bin/mq" _watch "$PROFILE" "$qpid"
   echo "started $PROFILE: queue pid $qpid, run copy $run"
   echo "steps: $*"
 }
@@ -151,7 +205,11 @@ cmd_add() {
     # A record without the pid first: the old queue's watchdog stands down instead of reporting
     # the death it is about to see.
     printf 'status=stopped\nat=%s\nstop=stopped by mq add\nremaining=\n' "$(stamp)" >"$STATE/last-exit"
-    [ -n "$pid" ] && kill_tree "$pid"
+    if [ -n "$pid" ]; then
+      kill_tree "$pid"
+      # What left the tree (reparented) is still in the queue's group.
+      stop_group "$pid" || die "the $PROFILE queue (pid $pid) left processes in its group that did not stop; nothing was started"
+    fi
     echo "stopped the running queue (pid ${pid:-?})"
   fi
   # Read only now: a PR that merged while the old queue was being stopped counts as done.
@@ -183,21 +241,32 @@ cmd_answer() {
   local adapter="$SKILL/adapters/claude/run.sh" run
   run="$(cat "$STATE/run.path" 2>/dev/null)"
   [ -n "$run" ] && [ -x "$run/adapters/claude/run.sh" ] && adapter="$run/adapters/claude/run.sh"
-  nohup "$adapter" "$PROFILE" answer </dev/null >>"$STATE/runs.out" 2>&1 &
+  spawn "$STATE/runs.out" "$adapter" "$PROFILE" answer
   echo "answer recorded; run launched for $PROFILE"
 }
 
 # _watch PROFILE PID: one per queue. Speaks only when the queue died without its own record.
 cmd_watch() {
   load_profile "$1" || exit $?
+  unset MQ_LOCK_OWNER   # inherited from the run that started the queue: not this process's lock
   local pid="$2" rec_pid rec_status
   while sleep "${MQ_WATCH_INTERVAL:-60}"; do
     rec_pid="$(record_field pid)"; rec_status="$(record_field status)"
     [ "$rec_pid" = "$pid" ] || exit 0           # superseded by a later queue
     [ "$rec_status" = running ] || exit 0       # the queue wrote its own exit: already notified
     if ! kill -0 "$pid" 2>/dev/null; then
+      # Under the lock, so no start slips in between the reap and the notification; the DIED
+      # run this notification launches takes the lock after it is released.
+      take_lock || true
+      [ "$(record_field pid)" = "$pid" ] && [ "$(record_field status)" = running ] || { release_lock; exit 0; }
+      if ! reap_dead_queue; then
+        release_lock
+        notify_user "Merge queue $PROFILE: the queue (pid $pid) died and processes in its group would not stop; no run was started. Stop them, then mq start $PROFILE <steps>"
+        exit 0
+      fi
       local msg="DIED: the $PROFILE queue (pid $pid) stopped without a record; see $STATE/queue.log"
       printf '\n## %s died: pid %s\n' "$(stamp)" "$pid" >>"$STATE/state.md"
+      release_lock
       bash -c "$(cat "$STATE/notify.cmd")" _ "$msg" >/dev/null 2>&1 || true
       exit 0
     fi

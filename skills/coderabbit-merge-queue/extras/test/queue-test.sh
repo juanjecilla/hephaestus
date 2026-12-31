@@ -356,8 +356,9 @@ rec_done() { printf 'status=done\npid=999999\nat=2026-12-12T00:00:00Z\nstop=\nre
 # stop_event "STOP N: reason" [LEFT]: the record, then the adapter on the queue's message, which
 # fullqueue.sh always writes as the stop line plus " (left: <remaining>)"
 stop_event() { rec_stop "$1" "${2:-}"; "$ADAPTER" mq-test "$1 (left: ${2:-})" </dev/null; }
-# skill_copy: a copy of the skill whose scripts a test may replace
-skill_copy() { local c; c="$(mktemp -d)"; TMPS+=("$c"); cp -R "$SKILL_DIR/." "$c/"; echo "$c"; }
+# skill_copy: a copy of the skill whose scripts a test may replace, in SKILL_COPY. Called in this
+# shell, never in $(…): the EXIT trap removes only what this shell's TMPS holds.
+skill_copy() { SKILL_COPY="$(mktemp -d)"; TMPS+=("$SKILL_COPY"); cp -R "$SKILL_DIR/." "$SKILL_COPY/"; }
 # holder NAME HOLD: takes the profile lock, logs "start NAME"/"end NAME" around a HOLD-second hold
 holder() {
   bash -c '. "$1"; load_profile mq-test; take_lock || { echo "nolock $2" >>"$FAKE_DIR/lock.log"; exit 1; }
@@ -385,6 +386,7 @@ expect_has "the adapter writes one line to runs.log" "$(cat "$STATE_DIR/runs.log
 expect_has "the report from the run lands in state.md" "$(cat "$STATE_DIR/state.md")" "ready-to-restart: yes"
 expect_has "the run is told where mq is" "$(cat "$FAKE_DIR/claude-env-1")" "PATH_HAS_MQ=yes"
 expect_has "and its gh calls go to the profile's repository" "$(cat "$FAKE_DIR/claude-env-1")" "GH_REPO=o/r"
+expect_has "the event, message and model are in its environment, as RUNBOOK says" "$(cat "$FAKE_DIR/claude-env-1")" "EVENT=stop MESSAGE=STOP 12: CI failing (left: 12 13) MODEL=haiku"
 expect_has "every notification is also written to notify.log" "$(cat "$STATE_DIR/notify.log")" "Merge queue mq-test: STOP 12: CI failing"
 
 echo "adapter: a stale event runs nothing"
@@ -514,10 +516,66 @@ expect_has "and the commit it was on" "$(cat "$(dirname "$saved")/branch" 2>/dev
 expect_has "and state.md says so, without blocking" "$(cat "$STATE_DIR/state.md")" "RECOVERED: $MQ_WORKTREE held an unfinished operation (MERGE_HEAD unmerged-paths)"
 expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
 rm -rf "$STATE_DIR/interrupted"
-echo dirty >"$MQ_WORKTREE/f"
+echo dirty >"$MQ_WORKTREE/f"; echo mine >"$MQ_WORKTREE/notes.txt"
 stop_event "STOP 28: CI failing" "28"
-expect "plain uncommitted edits with no merge are not reset" "$(cat "$MQ_WORKTREE/f")" "dirty"
-expect_none "and nothing is saved for them" "$STATE_DIR/interrupted"
+expect "uncommitted edits in a worktree named by MQ_WORKTREE start no run" "$(claude_calls)" "1"
+expect_has "and block, naming the files" "$(grep '^BLOCKED' "$STATE_DIR/state.md")" "notes.txt"
+expect "the edits are left as they are" "$(cat "$MQ_WORKTREE/f") $(cat "$MQ_WORKTREE/notes.txt")" "dirty mine"
+expect_none "and nothing is saved or discarded for them" "$STATE_DIR/interrupted"
+unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
+# a repo with origin/develop and a side branch that conflicts with it, for the recovery tests
+conflict_repo() {
+  G=(git -c user.email=t@t -c user.name=t -c commit.gpgsign=false -c init.defaultBranch=develop)
+  "${G[@]}" init -q --bare "$FAKE_DIR/origin.git"
+  "${G[@]}" clone -q "$FAKE_DIR/origin.git" "$FAKE_DIR/main" 2>/dev/null
+  ( cd "$FAKE_DIR/main" && echo base >f && "${G[@]}" add f && "${G[@]}" commit -qm base && "${G[@]}" push -q origin HEAD:develop \
+    && "${G[@]}" checkout -qb side && echo side >f && "${G[@]}" commit -qam side && "${G[@]}" push -q origin side \
+    && "${G[@]}" checkout -q develop && echo other >f && "${G[@]}" commit -qam other && "${G[@]}" push -q origin develop )
+}
+
+echo "adapter: leftovers in the adapter's own worktree are saved and cleaned"
+mq_setup; conflict_repo
+printf 'COPY_FILES="local.properties"\n' >>"$FAKE_DIR/profiles/mq-test.env"
+echo key=1 >"$FAKE_DIR/main/local.properties"   # not ignored: only COPY_FILES keeps it out of the check
+export REPO_DIR="$FAKE_DIR/main"; unset MQ_WORKTREE WORKTREE
+OLD_HOME="$HOME"; export HOME="$FAKE_DIR/home"
+own_wt="$HOME/.cache/mq/worktrees/mq-test"
+stop_event "STOP 31: CI failing" "31"
+expect "the first event creates the default worktree and runs" "$(claude_calls) $(cat "$own_wt/f" 2>/dev/null)" "1 other"
+stop_event "STOP 31: CI failing" "31"
+expect "a copied COPY_FILES file is not a leftover" "$(grep -c '^RECOVERED' "$STATE_DIR/state.md")" "0"
+echo dirty >"$own_wt/f"; echo precious >"$own_wt/new.txt"; mkdir -p "$own_wt/sub"; echo deep >"$own_wt/sub/n.txt"
+stop_event "STOP 31: CI failing" "31"
+expect "the next event still starts its run" "$(claude_calls)" "3"
+expect "on a clean worktree" "$(git -C "$own_wt" status --porcelain --untracked-files=all -- . ':(exclude)local.properties')" ""
+expect "with the copied file still there" "$(cat "$own_wt/local.properties" 2>/dev/null)" "key=1"
+saved="$(find "$STATE_DIR/interrupted" -name diff.patch 2>/dev/null | head -1)"
+expect_has "the edit is saved under the state" "$(cat "$saved" 2>/dev/null)" "+dirty"
+expect "and the untracked files' contents" "$(cat "$(dirname "$saved")/untracked-files/new.txt" "$(dirname "$saved")/untracked-files/sub/n.txt" 2>/dev/null | tr '\n' ' ')" "precious deep "
+expect_has "and state.md says so, without blocking" "$(cat "$STATE_DIR/state.md")" "RECOVERED: $own_wt held uncommitted changes"
+expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
+echo "adapter: an abort that fails blocks before any reset"
+mq_setup; conflict_repo
+export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/abort-wt"
+"${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$MQ_WORKTREE" origin/side
+"${G[@]}" -C "$MQ_WORKTREE" merge -q origin/develop >/dev/null 2>&1
+echo keep >"$MQ_WORKTREE/untracked.txt"
+real_git="$(command -v git)"
+printf '#!/bin/bash\nfor a in "$@"; do [ "$a" = --abort ] && { echo "error: simulated abort refusal" >&2; exit 128; }; done\nexec %q "$@"\n' "$real_git" >"$FAKE_DIR/bin/git"
+chmod +x "$FAKE_DIR/bin/git"
+stop_event "STOP 32: merge conflict with base" "32"
+rm -f "$FAKE_DIR/bin/git"   # later setups keep this directory on PATH
+expect "a failed abort starts no run" "$(claude_calls)" "0"
+expect_has "and blocks with the abort's error" "$(grep '^BLOCKED' "$STATE_DIR/state.md")" "simulated abort refusal"
+expect "the merge is still in progress" "$(test -e "$("${G[@]}" -C "$MQ_WORKTREE" rev-parse --path-format=absolute --git-path MERGE_HEAD)" && echo merging || echo gone)" "merging"
+expect_has "with its conflict markers in place (no reset)" "$(cat "$MQ_WORKTREE/f")" "<<<<<<<"
+saved="$(find "$STATE_DIR/interrupted" -name diff.patch 2>/dev/null | head -1)"
+expect_has "the backup is kept" "$(cat "$saved" 2>/dev/null)" "+<<<<<<<"
+expect "with the untracked file's contents" "$(cat "$(dirname "$saved")/untracked-files/untracked.txt" 2>/dev/null)" "keep"
+expect_has "and the abort's stderr" "$(cat "$(dirname "$saved")/abort.err" 2>/dev/null)" "simulated abort refusal"
 unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
 echo "adapter: a staged change left in the index by an unfinished merge is saved too"
@@ -536,12 +594,13 @@ echo staged >"$MQ_WORKTREE/h"; "${G[@]}" -C "$MQ_WORKTREE" add h      # a staged
 expect "the staged change is in the index only" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" "h"
 expect "and the working file of h is at HEAD" "$("${G[@]}" -C "$MQ_WORKTREE" diff --name-only HEAD -- h)" ""
 stop_event "STOP 29: merge conflict with base" "29"
-expect "the next event still starts its run" "$(claude_calls)" "1"
 saved_idx="$(find "$STATE_DIR/interrupted" -name index.patch 2>/dev/null | head -1)"
 expect_has "the staged change is saved in index.patch" "$(cat "$saved_idx" 2>/dev/null)" "+staged"
 expect_has "next to the diff against HEAD" "$(cat "$(dirname "$saved_idx")/diff.patch" 2>/dev/null)" "+<<<<<<<"
-expect "the index is reset after the save" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" ""
-expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+# git merge --abort refuses an index entry that differs from both HEAD and the working file.
+expect "the abort git refused starts no run" "$(claude_calls)" "0"
+expect_has "and blocks, naming the abort" "$(grep '^BLOCKED' "$STATE_DIR/state.md")" "aborting MERGE_HEAD failed"
+expect "with the index left as it was (no reset)" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" "h"
 unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
 echo "adapter: claude must be new enough to keep ambient settings out"
@@ -682,8 +741,68 @@ out="$("$MQ" start mq-test 10 2>&1)"; rc=$?
 expect "mq start refuses while a queue runs" "$rc" "1"
 expect_has "and says to use mq add" "$out" "use mq add"
 
+echo "mq start from a run: the queue and its watchdog outlive the run's process group"
+mq_setup; skill_copy; c="$SKILL_COPY"
+expect_has "skill_copy registers its copy for the EXIT trap" "${TMPS[*]}" "$c"
+printf '#!/bin/bash\nprintf "status=running\\npid=%%s\\nat=x\\n" "$$" >"$QUEUE_EXIT_FILE"\nsleep 30\n' >"$c/extras/fullqueue.sh"
+export FAKE_CLAUDE_OUTCOME=mq-start FAKE_MQ_STEPS=5 MQ_KILL_GRACE=1
+"$c/adapters/claude/run.sh" mq-test manual </dev/null
+qpid="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+expect_has "the run's mq start started the queue" "$(cat "$FAKE_DIR/mq-start.out" 2>/dev/null)" "started mq-test"
+sleep 1
+expect "the queue still runs after the adapter ended the run's group" "$("$MQ" status mq-test | head -1 | cut -c1-7)" "RUNNING"
+wpid="$(pgrep -f "$c/bin/mq _watch mq-test $qpid" | head -1)"
+expect "and so does its watchdog" "$([ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && echo alive || echo gone)" "alive"
+[ -n "$wpid" ] && kill "$wpid" 2>/dev/null; kill -- "-$qpid" "$qpid" 2>/dev/null
+export FAKE_CLAUDE_OUTCOME=ok; unset FAKE_MQ_STEPS
+
+# A queue that registers, leaves a worker in its group and sleeps, so a test can KILL its root.
+worker_queue() {
+  printf '#!/bin/bash\nprintf "status=running\\npid=%%s\\nat=x\\n" "$$" >"$QUEUE_EXIT_FILE"\nsleep 60 & echo "$!" >"$FAKE_DIR/worker-pid"\nsleep 60\n' >"$1/extras/fullqueue.sh"
+}
+echo "mq: a dead queue's surviving workers are stopped before DIED"
+mq_setup; skill_copy; c="$SKILL_COPY"; worker_queue "$c"
+"$c/bin/mq" start mq-test 5 >/dev/null 2>&1
+qpid="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+wait_for "$FAKE_DIR/worker-pid" "" >/dev/null; worker="$(cat "$FAKE_DIR/worker-pid")"
+printf 'kill -0 %s 2>/dev/null && echo "alive $1" >"%s/notified" || echo "gone $1" >"%s/notified"\n' "$worker" "$FAKE_DIR" "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
+kill -KILL "$qpid"
+wait_for "$FAKE_DIR/notified" "DIED" >/dev/null
+expect_has "the watchdog notifies DIED only once the dead queue's worker is gone" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "gone DIED"
+expect_has "and state.md says the group was reaped" "$(cat "$STATE_DIR/state.md")" "reaped: queue group $qpid is empty"
+kill "$worker" 2>/dev/null
+
+echo "mq start: a replacement waits until the dead queue's workers are stopped"
+mq_setup; skill_copy; c="$SKILL_COPY"; worker_queue "$c"; export MQ_WATCH_INTERVAL=30
+"$c/bin/mq" start mq-test 5 >/dev/null 2>&1
+old_q="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+wait_for "$FAKE_DIR/worker-pid" "" >/dev/null; worker="$(cat "$FAKE_DIR/worker-pid")"
+kill -KILL "$old_q"; sleep 0.2
+out="$("$c/bin/mq" start mq-test 6 2>&1)"
+expect_has "mq start on a DIED record starts the new queue" "$out" "started mq-test"
+expect "after stopping the old queue's worker" "$(kill -0 "$worker" 2>/dev/null && echo alive || echo gone)" "gone"
+new_q="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+for w in $(pgrep -f "$c/bin/mq _watch" 2>/dev/null); do kill "$w" 2>/dev/null; done
+kill -- "-$new_q" "$new_q" 2>/dev/null; kill "$worker" 2>/dev/null
+export MQ_WATCH_INTERVAL=1
+
+echo "mq add: what left the old queue's tree is stopped with its group"
+mq_setup; skill_copy; c="$SKILL_COPY"; export MQ_WATCH_INTERVAL=30
+printf '#!/bin/bash\nprintf "status=running\\npid=%%s\\nat=x\\n" "$$" >"$QUEUE_EXIT_FILE"\n( sleep 60 & echo "$!" >"$FAKE_DIR/orphan-pid" )\nsleep 60\n' >"$c/extras/fullqueue.sh"
+"$c/bin/mq" start mq-test 5 >/dev/null 2>&1
+old_q="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+wait_for "$FAKE_DIR/orphan-pid" "" >/dev/null; orphan="$(cat "$FAKE_DIR/orphan-pid")"
+rm -f "$FAKE_DIR/orphan-pid"
+"$c/bin/mq" add mq-test 6 >/dev/null 2>&1
+expect "mq add stops the old queue's reparented worker too" "$(kill -0 "$orphan" 2>/dev/null && echo alive || echo gone)" "gone"
+new_q="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+for w in $(pgrep -f "$c/bin/mq _watch" 2>/dev/null); do kill "$w" 2>/dev/null; done
+kill -- "-$new_q" "$new_q" "-$old_q" 2>/dev/null; kill "$orphan" 2>/dev/null
+wait_for "$FAKE_DIR/orphan-pid" "" >/dev/null && kill "$(cat "$FAKE_DIR/orphan-pid")" 2>/dev/null
+export MQ_WATCH_INTERVAL=1
+
 echo "mq start: registration (docs/adr/0002)"
-mq_setup; c="$(skill_copy)"
+mq_setup; skill_copy; c="$SKILL_COPY"
 printf '#!/bin/bash\nexit 3\n' >"$c/extras/fullqueue.sh"
 out="$("$c/bin/mq" start mq-test 5 2>&1)"; rc=$?
 expect "a queue that dies before it registers fails the start" "$rc" "1"
@@ -693,7 +812,7 @@ expect_none "the lock is released" "$STATE_DIR/run.lock"
 sleep 2
 expect "and no watchdog or agent run follows it" "$(claude_calls)" "0"
 
-mq_setup; c="$(skill_copy)"
+mq_setup; skill_copy; c="$SKILL_COPY"
 # A queue that takes a second to register, as one waiting on gh would.
 cat >"$c/extras/fullqueue.sh" <<'Q'
 #!/bin/bash
@@ -783,7 +902,7 @@ out="$("$MQ" answer mq-test "use option a" 2>&1)"
 expect_has "mq answer records the answer" "$(cat "$STATE_DIR/state.md")" "use option a"
 expect "and launches a run on the answer" "$(wait_for "$STATE_DIR/runs.log" "event=answer" && echo yes)" "yes"
 
-mq_setup; c="$(skill_copy)"
+mq_setup; skill_copy; c="$SKILL_COPY"
 printf '#!/bin/bash\necho "frozen $*" >>"%s/frozen-adapter"\n' "$FAKE_DIR" >"$c/adapters/claude/run.sh"
 printf '%s\n' "$c" >"$STATE_DIR/run.path"
 "$MQ" answer mq-test "use option b" >/dev/null 2>&1
