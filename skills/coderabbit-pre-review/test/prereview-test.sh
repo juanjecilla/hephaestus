@@ -32,8 +32,8 @@ run() { "$PRE" "$@" main 2>&1; }
 rc() { "$PRE" "$@" main >/dev/null 2>&1; echo $?; }
 
 echo "shell-tooling"
-repo; put a.sh $'#!/bin/bash\necho old\nfiles=$(git diff --name-only HEAD) || true\n'; commit; branch
-put a.sh $'#!/bin/bash\necho old\nfiles=$(git diff --name-only HEAD) || true\nx=$(git diff --name-only main)\ngh api repos/o/r/pulls/1/comments --jq .\nv=$(cat f 2>/dev/null || true)\n'
+repo; put a.sh $'#!/bin/bash\necho old\nfiles=$(git diff --name-only HEAD) || true\n'; commit; branch # prereview: ok, fixture text
+put a.sh $'#!/bin/bash\necho old\nfiles=$(git diff --name-only HEAD) || true\nx=$(git diff --name-only main)\ngh api repos/o/r/pulls/1/comments --jq .\nv=$(cat f 2>/dev/null || true)\n' # prereview: ok, fixture text
 commit
 out="$(run --checks shell-tooling)"
 expect_has "a new git --name-only without -z fails, at its line" "$out" "FAIL a.sh:4 shell-tooling: git path listing without -z"
@@ -41,6 +41,10 @@ expect_has "a gh api list call without --paginate fails" "$out" "FAIL a.sh:5 she
 expect_has "a read ending in || true fails" "$out" "FAIL a.sh:6 shell-tooling: a read ending in || true"
 expect_lacks "an old line in a touched file is not judged" "$out" "a.sh:3 "
 expect "and the exit is 1" "$(rc --checks shell-tooling)" "1"
+repo; branch; put r.sh $'#!/bin/bash\nread -r x <f || true\necho "a read ending in || true is fine in a string"\n'; commit
+out="$(run --checks shell-tooling)"
+expect_has "read as a command, swallowed, fails" "$out" "FAIL r.sh:2 shell-tooling: a read ending"
+expect_lacks "the word read inside a string does not" "$out" "r.sh:3"
 
 repo; branch
 put b.sh $'#!/bin/bash\nx=$(git diff -z --name-only main)\ngh api repos/o/r/pulls/1/comments --paginate --jq .\ngh api repos/o/r/issues/1/comments -f body=hi\nv=$(cat f) || exit 1\ny=$(git ls-files) # prereview: ok, names are fixed\n'

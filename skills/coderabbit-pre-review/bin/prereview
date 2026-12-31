@@ -159,7 +159,7 @@ LIST_ENDPOINT = re.compile(
     r"(?:\?[^\s\"\x27]*)?(?=[\s\"\x27]|$)")
 WRITE_CALL = re.compile(r"(\s-X\s*(POST|PATCH|PUT|DELETE)|--method\s+(POST|PATCH|PUT|DELETE)|\s-[fF]\s|--field|--raw-field|--input)")
 NAME_LIST = re.compile(r"\bgit\b[^|;&]*\b(diff|diff-tree|log|show|ls-files|status)\b[^|;&]*")
-READ_CMD = re.compile(r"(\$\(|`|\b(read|cat|gh|git|curl|jq|sed|awk|grep|find|ls)\b)")
+READ_CMD = re.compile(r"(\$\(|`|(^|[;&|(]\s*)read\s|\b(cat|gh|git|curl|jq|sed|awk|grep|find|ls)\b)")
 SWALLOW = re.compile(r"\|\|\s*(true|:|echo(\s+(\"\"|\x27\x27))?)\s*(\)|;|$|\||&&|\")")
 
 
