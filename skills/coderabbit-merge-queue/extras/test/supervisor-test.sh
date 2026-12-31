@@ -37,11 +37,17 @@ setup() {
     MQ_CACHE_HOME="$FAKE_DIR/cache" MQ_POLICY="$FAKE_DIR/policy.yml" MQ_PROFILE=t PREFLIGHT="$FAKE_DIR/bin/fake-preflight" \
     QUEUE_NOTIFY_CMD='printf "%s\n" "$1" >>"$FAKE_DIR/notified"' SETTLE_WAIT=0 WINDOW=3600 MARGIN=0 POLL=0 \
     MQ_FIX_SYNC=1 MQ_FIX_WORKTREE_ROOT="$FAKE_DIR/wt" MQ_FIX_PASS_ENV="FAKE_DIR FAKE_CLAUDE_REPORT FAKE_CLAUDE_HOOK FAKE_CLAUDE_OUTCOME" \
-    MQ_FIX_TIMEOUT=30 REQUEUE_TIMEOUT=5 DIR_LOCK_WAIT=2
-  unset FAKE_CLAUDE_REPORT FAKE_CLAUDE_HOOK FAKE_CLAUDE_OUTCOME REPO_DIR
+    MQ_FIX_TIMEOUT=30 REQUEUE_TIMEOUT=5 DIR_LOCK_WAIT=2 RESOLVE_WAIT=300 REVIEW_TIMEOUT=5400
+  unset FAKE_CLAUDE_REPORT FAKE_CLAUDE_HOOK FAKE_CLAUDE_OUTCOME
   RUNDIR="$FAKE_DIR/state/t/run"; mkdir -p "$RUNDIR/pr" "$RUNDIR/inbox" "$RUNDIR/notes" "$RUNDIR/briefs" "$FAKE_DIR/state/stamps"
   echo '{"nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}}' >"$FAKE_DIR/repo.json"
   echo '[]' >"$FAKE_DIR/prs.json"
+  # A checkout for Fix runs (REPO_DIR): a bare origin with main; prj pushes each PR's head branch to it.
+  SORIGIN="$FAKE_DIR/origin.git"; git init -q --bare -b main "$SORIGIN"
+  git clone -q "$SORIGIN" "$FAKE_DIR/checkout" 2>/dev/null
+  ( cd "$FAKE_DIR/checkout" && git checkout -q -b main && echo x >README && git add README \
+    && git -c user.email=base@x -c user.name=b commit -qm init && git push -q origin main ) 2>/dev/null
+  export REPO_DIR="$FAKE_DIR/checkout"
 }
 # prj N [DRAFT] [DECISION] [AUTHOR] [CROSS] [BASE] [HEAD]: what `gh pr view N` sees, and N in the open list
 prj() {
@@ -50,6 +56,7 @@ prj() {
     '{number:$n, isDraft:$d, reviewDecision:$dec, author:{login:$a}, isCrossRepository:$x,
       headRepositoryOwner:{login:(if $x then "forker" else "o" end)}, headRefName:$h, baseRefName:$b,
       headRefOid:$oid, state:"OPEN", mergeable:"MERGEABLE"}' >"$FAKE_DIR/pr-$1.json"
+  [ -d "${SORIGIN:-}" ] && git -C "$FAKE_DIR/checkout" push -q origin "main:refs/heads/${7:-feat-$1}" 2>/dev/null
   jq --slurpfile p "$FAKE_DIR/pr-$1.json" '[.[]|select(.number != $p[0].number)] + [$p[0]|{number,headRefName,baseRefName,isDraft}]' \
     "$FAKE_DIR/prs.json" >"$FAKE_DIR/.prs" && mv "$FAKE_DIR/.prs" "$FAKE_DIR/prs.json"
 }
@@ -201,16 +208,23 @@ expect_lacks "nor GITHUB_TOKEN" "$names" "GITHUB_TOKEN"
 expect_lacks "nor any other variable outside the allow-list" "$names" "AWS_SECRET_ACCESS_KEY"
 expect_has "the commit identity is the noreply one" "$(cat "$FAKE_DIR/claude-envnames-1")" "GIT_AUTHOR_EMAIL"
 args="$(cat "$FAKE_DIR/claude-args-1")"
-expect_has "built-in tools are named" "$args" "Bash Read Edit Write Grep Glob"
+expect_has "built-in tools are named" "$args" "Bash,Read,Edit,Write,Grep,Glob"
 expect_has "WebFetch and WebSearch are disallowed" "$args" "WebFetch WebSearch"
 expect_has "a budget cap is set" "$args" "--max-budget-usd"
 expect_has "no MCP servers" "$args" "--strict-mcp-config"
 S="$(cat "$RUNDIR/reports/7.settings.json")"
-expect_has "Bash is limited to git, gh and the build commands" "$(jq -r '.permissions.allow|map(select(startswith("Bash")))|join(" ")' <<<"$S")" "Bash(git:*) Bash(gh:*) Bash(./gradlew:*)"
+allowb="$(jq -r '.permissions.allow|map(select(startswith("Bash")))|join(" ")' <<<"$S")"
+expect_has "Bash allows git and the build commands" "$allowb" "Bash(git:*)"
+expect_has "  and the build commands" "$allowb" "Bash(./gradlew:*)"
+expect_lacks "but no generic gh (gh api -X PUT …/merge would merge)" "$allowb" "Bash(gh:*)"
+expect_lacks "and no generic gh api" "$allowb" "Bash(gh api:*)"
+expect_has "only this PR's review-comment endpoint, for replies" "$allowb" "Bash(gh api repos/o/r/pulls/7/comments:*)"
+expect_has "the gh token file cannot be read" "$S" "Read(~/.config/gh/**)"
 expect_has "gh auth is denied (no token exfiltration)" "$S" "Bash(gh auth:*)"
 expect_has "and so is merging" "$S" "Bash(gh pr merge:*)"
 expect_has "a ready PR is drafted before the run can push" "$(glog)" "pr ready 7 -R o/r --undo"
 expect "a run that pushed nothing and is ready waits to be resolved" "$(st 7 status)" "resolve"
+expect_has "the prompt names the push command for the detached worktree" "$(cat "$FAKE_DIR/claude-prompt-1")" "git push origin HEAD:feat-7"
 expect_has "the prompt carries the brief" "$(cat "$FAKE_DIR/claude-prompt-1")" "# Brief: PR #7"
 expect_lacks "and not the fixer's frontmatter" "$(cat "$FAKE_DIR/claude-prompt-1")" "tools: Bash, Read"
 
@@ -230,6 +244,19 @@ export FAKE_CLAUDE_REPORT=$'pr: 9\npushed: none\nreplies: 0\nissues: none\nready
 "$MQ" fix 9 >/dev/null 2>&1
 expect_has "needs-advice goes to the inbox with the question" "$(cat "$RUNDIR/inbox/9.md")" "is the rename safe?"
 expect "and pauses only that PR" "$(st 9 status)" "needs-advice"
+
+setup; prj 15; hist_reset; hist_write 15; unset REPO_DIR
+export FAKE_CLAUDE_REPORT=$'pr: 15\npushed: none\nreplies: 0\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none'
+"$MQ" fix 15 >/dev/null 2>&1; rc=$?
+expect "with no checkout to verify a push in, no run starts (4)" "$rc" "4"
+expect_has "and the inbox says why" "$(cat "$RUNDIR/inbox/15.md")" "is not a git checkout"
+setup; prj 16; hist_reset; hist_write 16
+export FAKE_CLAUDE_REPORT=$'pr: 16\npushed: none\nreplies: 1\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none'
+export FAKE_CLAUDE_HOOK='echo "[{\"id\":9,\"user\":{\"login\":\"o\"},\"created_at\":\"2099-01-01T00:00:00Z\",\"body\":\"@coderabbitai approve\"}]" >"$FAKE_DIR/api/repos_o_r_issues_16_comments.json"'
+"$MQ" fix 16 >/dev/null 2>&1; rc=$?
+expect "a run that posted an @coderabbitai mention is rejected (6)" "$rc" "6"
+expect_has "and the PR is Blocked naming the comment" "$(cat "$RUNDIR/inbox/16.md")" "comments 9 mention @coderabbitai"
+unset FAKE_CLAUDE_HOOK
 
 echo "verify-push (mqverify)"
 # A bare origin with main and the PR branch; REPO_DIR is a clone of it.
@@ -410,6 +437,22 @@ expect "a rate limit puts the PR back in the order" "$(st 64 status)" "queued"
 d=$(( $(cat "$(stamp_file).not-before") - $(date +%s) ))
 in_range=no; if [ "$d" -ge 115 ] && [ "$d" -le 120 ]; then in_range=yes; fi
 expect "and moves the window by the stated wait (120 s, got $d)" "$in_range" "yes"
+
+echo "supervisor: resolve spends no window"
+setup; prj 65; green 65; order 65; hist_reset; hist_write 65; put 65 status resolve
+stamp0="$(date +%s)"; printf "%s\n" "$stamp0" >"$(stamp_file)"
+sup
+expect_has "a PR waiting to be resolved is resolved inside a closed window" "$(glog)" "pr comment 65 -R o/r --body @coderabbitai resolve"
+expect "and waits for the approval" "$(st 65 status)" "merging"
+expect "the window stamp is not moved by it" "$(cat "$(stamp_file)")" "$stamp0"
+sup
+expect "not approved yet within RESOLVE_WAIT: it keeps waiting" "$(st 65 status)" "merging"
+RESOLVE_WAIT=0 "$MQ" supervisor t --once >/dev/null 2>&1
+expect "not approved after RESOLVE_WAIT: resolved once more" "$(st 65 status)" "resolve"
+sup; RESOLVE_WAIT=0 "$MQ" supervisor t --once >/dev/null 2>&1
+expect "after two resolves with no approval it goes back for a review" "$(st 65 status)" "queued"
+prj 65 false APPROVED; put 65 status resolve; sup; sup
+expect "approved after a resolve with green checks: merged" "$(st 65 status)" "merged"
 
 echo "supervisor: Family strike"
 setup; prj 70 false CHANGES_REQUESTED; green 70; order 70; hist_reset

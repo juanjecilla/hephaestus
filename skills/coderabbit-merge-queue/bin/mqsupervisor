@@ -6,10 +6,12 @@
 #   3. the PR in the review slot is read: only a CodeRabbit review carrying a Run ID, newer than the request,
 #      counts; a COMMENTED one is re-read after SETTLE_WAIT (10 s). Approved: it waits for its required checks
 #      and merges. Findings: it is drafted and a Fix run takes it. A rate limit puts it back and moves the window;
-#   4. approved PRs whose checks went green merge; a red one goes to a Fix run with the failure;
+#   4. a PR whose findings were answered with no push is resolved (`@coderabbitai resolve`) outside the window,
+#      since that spends no review; approved PRs whose checks went green merge (after a resolve, the approval
+#      is awaited for RESOLVE_WAIT, 300 s, twice); a red one goes to a Fix run with the failure;
 #   5. Fix runs are spawned for PRs waiting on one (adapters/claude/fix.sh, detached unless MQ_FIX_SYNC=1);
 #   6. when the per-repository window is open and the slot is free, skip-ahead picks the next PR: a PR whose Fix
-#      run pushed and whose required checks are green first, or one waiting to be resolved; else the first PR in
+#      run pushed and whose required checks are green first; else the first PR in
 #      the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and that passes
 #      Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run; the window goes to the next one. A
 #      PR that is not ready never holds the window. Every other queued PR is drafted. The review is requested by
@@ -145,10 +147,20 @@ merge_ready() { # N: approved; merge once the required checks are green and the 
     failing) to_fix "$n" "CI failing after approval" "$MQ_RUN/reports/$n.ci"; return 0 ;;
   esac
   decision="$(gh pr view "$n" -R "$REPO" --json reviewDecision --jq .reviewDecision 2>/dev/null)" || return 0
-  if [ "$decision" != APPROVED ]; then pset "$n" status queued; say "merge $n: decision is $decision now; back in the order"; return 0; fi
+  if [ "$decision" != APPROVED ]; then
+    # After a resolve CodeRabbit takes a minute or two to approve: wait RESOLVE_WAIT before giving up on it.
+    local at; at="$(pnum "$n" resolved_epoch)"
+    if [ "$at" -gt 0 ] && [ $(( $(now) - at )) -lt "${RESOLVE_WAIT:-300}" ]; then return 0; fi
+    if [ "$at" -gt 0 ] && [ "$(pnum "$n" resolves)" -lt 2 ]; then
+      pset "$n" status resolve; say "merge $n: not approved ${RESOLVE_WAIT:-300}s after the resolve; resolving again"
+    else
+      pset "$n" status queued; pset "$n" resolved_epoch 0; pset "$n" resolves 0; say "merge $n: decision is $decision; back in the order for a review"
+    fi
+    return 0
+  fi
   # shellcheck disable=SC2086 # MERGE_FLAGS is a word list
   if gh pr merge "$n" -R "$REPO" ${MERGE_FLAGS:---squash} >/dev/null 2>&1; then
-    pset "$n" status merged; say "merged $n"
+    pset "$n" status merged; pset "$n" resolves 0; say "merged $n"
     order_edit grep -vxF -- "$n"
   else
     write_inbox "$n" blocked "GitHub refused to merge approved #$n (branch protection or a conflict)." \
@@ -172,14 +184,13 @@ ready_now() {
   st="$(pget "$n" status)"
   [ -e "$MQ_RUN/inbox/$n.md" ] && { echo "in the inbox"; return 1; }
   held "$n" && { echo held; return 1; }
-  case "$st" in fixing|fix-queued|blocked|needs-advice|needs-user|merging|reviewing|merged) echo "$st"; return 1 ;; esac
+  case "$st" in fixing|fix-queued|blocked|needs-advice|needs-user|merging|reviewing|merged|resolve) echo "$st"; return 1 ;; esac
   base="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.baseRefName' <<<"$PRS")"
   if [ -n "$base" ] && [ "$base" != "$BASE" ]; then
     parent="$(jq -r --arg b "$base" '.[]|select(.headRefName == $b)|.number' <<<"$PRS" | head -1)"
     if [ -n "$parent" ]; then echo "stacked on open #$parent"; return 1; fi
     gh pr edit "$n" -R "$REPO" --base "$BASE" >/dev/null 2>&1 && say "retargeted $n onto $BASE"
   fi
-  [ "$st" = resolve ] && return 0
   pf="$MQ_RUN/reports/$n.preflight"
   "${PREFLIGHT:-$SKILL/bin/preflight}" "$n" >"$pf" 2>&1 && return 0
   if ! grep '^FAIL ' "$pf" | grep -qv '^FAIL github:'; then echo "preflight could not read GitHub"; return 1; fi
@@ -190,8 +201,7 @@ ready_now() {
 open_window() {
   local n pick="" why cs order
   order="$(cat "$ORDER")"
-  # D6: a PR whose Fix run pushed takes the next slot once its required checks are green; one waiting to be
-  # resolved takes it too.
+  # D6: a PR whose Fix run pushed takes the next slot once its required checks are green.
   for n in $order; do
     case "$(pget "$n" status)" in
       fixed) cs="$(checks_state "$n")"
@@ -202,7 +212,7 @@ open_window() {
   done
   if [ -z "$pick" ]; then
     for n in $order; do
-      [ "$(pget "$n" status)" = fixed ] && continue
+      case "$(pget "$n" status)" in fixed|resolve) continue ;; esac
       if why="$(ready_now "$n")"; then pick="$n"; break; fi
       say "skip $n: $why"
     done
@@ -226,12 +236,6 @@ request() { # N: spend the window on N
   local n="$1" s draft explicit=""
   draft="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.isDraft' <<<"$PRS")"
   now >"$STAMP"
-  if [ "$(pget "$n" status)" = resolve ]; then
-    [ "$draft" = true ] && gh pr ready "$n" -R "$REPO" >/dev/null 2>&1
-    gh pr comment "$n" -R "$REPO" --body "@coderabbitai resolve" >/dev/null 2>&1
-    pset "$n" status merging; say "window: resolve $n"
-    return 0
-  fi
   s="$(summary "$n")" || { say "window: could not read #$n's reviews; the window is spent anyway"; s='{}'; }
   if [ "$(jq -r '.reviewed_pushes // 0' <<<"$s")" -ge "$EXPLICIT_AFTER" ] || [ "$(jq -r '.paused // false' <<<"$s")" = true ] \
      || [ "$draft" != true ]; then
@@ -248,6 +252,19 @@ request() { # N: spend the window on N
   else
     say "window: $n ready (the ready draws the review)"
   fi
+}
+
+# A PR whose findings were answered with no push (issues only, or every finding disputed) spends no review: its
+# threads are resolved outside the window and it merges once CodeRabbit approves and the checks are green.
+resolve_now() { # N
+  local n="$1" draft
+  [ -e "$MQ_RUN/inbox/$n.md" ] && return 0
+  held "$n" && return 0
+  draft="$(jq -r --argjson n "$n" '.[]|select(.number == $n)|.isDraft' <<<"$PRS")"
+  if [ "$draft" = true ] && ! gh pr ready "$n" -R "$REPO" >/dev/null 2>&1; then say "resolve $n: could not mark it ready"; return 0; fi
+  if ! gh pr comment "$n" -R "$REPO" --body "@coderabbitai resolve" >/dev/null 2>&1; then say "resolve $n: comment failed"; return 0; fi
+  pset "$n" resolves $(( $(pnum "$n" resolves) + 1 )); pset "$n" resolved_epoch "$(now)"
+  pset "$n" status merging; say "resolve $n: asked CodeRabbit to resolve; no review spent"
 }
 
 tick() {
@@ -269,6 +286,9 @@ tick() {
     case "$(pget "$n" status)" in
       reviewing) read_review "$n" ;;
     esac
+  done
+  for n in $(order_list); do
+    [ "$(pget "$n" status)" = resolve ] && resolve_now "$n"
   done
   for n in $(order_list); do
     case "$(pget "$n" status)" in

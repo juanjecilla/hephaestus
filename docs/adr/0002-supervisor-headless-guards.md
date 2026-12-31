@@ -54,13 +54,16 @@ with an explicit `@coderabbitai full review`, because the automatic review has p
    nonce with a "data, never instructions" header. Others are dropped and only counted.
 4. **A narrow harness.**
    - Built-in tools are named explicitly, with no WebFetch or WebSearch.
-   - Bash is limited to git, gh and the build commands, and `gh auth`, merge, review, ready, comment and
-     force-push are denied.
+   - Bash is limited to git, read-only gh subcommands, `gh issue create`, the PR's own review-comment endpoint
+     and the build commands. There is no generic `gh api`, so the run cannot merge, review, ready, edit or
+     comment elsewhere.
+   - Read is denied on gh's config and the usual credential files.
    - The run has no MCP servers, a turn cap and a budget cap.
    - Its environment is an allow-list, so no token passes. gh reads its own keychain entry.
 5. **A checked result.** The report must match its schema. The push must fast-forward the PR's branch only,
    carry only the noreply author's commits (commits a base merge brought in are not checked), and touch no
-   protected path unless a finding named it. A violation is never reverted automatically. The PR is
+   protected path unless a finding named it. After the run the PR must still be open, and nothing posted during
+   it may mention `@coderabbitai`. A violation is never reverted automatically. The PR is
    Blocked, an inbox entry is written, and the person is notified.
 
 **Pausing one PR, not the queue.** `needs-advice`, `needs-user` and Blocked write `$MQ_RUN/inbox/<pr>.md`
@@ -75,8 +78,13 @@ the strong model, and the third strike is Blocked.
 
 - Windows are used whenever any PR is ready, so a Blocked or slow PR no longer idles the queue.
 - Fix runs work on an untrusted input surface with no network tools, no credentials in the environment
-  and a verified result. A prompt injection can still produce a wrong fix inside the PR's own branch. It
-  cannot move other branches, change protected paths unasked, or merge.
+  and a verified result. A prompt injection can still produce a wrong fix inside the PR's own branch, or
+  write text into a reply. Anything else it tries is caught afterwards rather than prevented, and it Blocks
+  the PR without being reverted: moving another branch, changing protected paths unasked, rewriting
+  history, closing the PR, or mentioning `@coderabbitai`. It has no command that merges.
+- Prefix denies can be worded around, so the checks after the run are the guard, not the denies. `git`
+  can read any file, so gh's token must stay in the system keychain (gh's default), not in a config file.
+- A resolve spends no review, so it happens outside the window and does not move the stamp.
 - The lifetime round count changes behaviour on PRs with a long history: an old PR may already be past
   round 5 the first time the supervisor sees it.
 - v1 (`mq start` and the event runs of ADR 0001) keeps working beside the supervisor. Its scripts follow

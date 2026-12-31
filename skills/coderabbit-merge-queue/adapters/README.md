@@ -70,11 +70,13 @@ and RUNBOOK.md "Guards":
 - check the kill switch (`stop_all_set` in `bin/mqlib.sh`) before every spawn;
 - refuse a fork PR and an author outside the Policy's `allow_logins` and the owner;
 - give the agent the brief `bin/mqbrief` wrote, and nothing it read from GitHub itself;
-- name the built-in tools, allow no network tools, limit the shell to git, gh and the build
-  commands, deny `gh auth` and every merge, review, ready and comment command, and cap turns, budget
-  and wall clock;
+- name the built-in tools, allow no network tools, limit the shell to git, read-only gh, issue
+  creation, the PR's own review-comment endpoint and the build commands (never a generic `gh api`),
+  and cap turns, budget and wall clock;
+- refuse to start without a checkout to verify a push in;
 - run the agent in an environment built from an allow-list, so no token passes;
 - validate the final report with `bin/mqreport`, verify any push with `bin/mqverify --block`, and
+  check that the PR is still open and nothing posted during the run mentions `@coderabbitai`, and
   record the outcome in `$MQ_RUN/pr/<pr>` and the inbox.
 
 [claude/fix.sh](claude/fix.sh) does this with [claude/fix-settings.json](claude/fix-settings.json),

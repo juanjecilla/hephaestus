@@ -23,7 +23,6 @@ MAJOR = re.compile(r"\b(Major|Critical)(\*\*|_)")
 BODY_FINDINGS = re.compile(r"Actionable comments posted: [1-9]|Outside diff range comments? \([1-9]")
 RATE = re.compile(r"Review limit reached|review limit is currently reached|[Rr]ate limit")
 PAUSED = re.compile(r"Reviews paused")
-EXPLICIT = re.compile(r"@coderabbitai full review")
 
 
 def load(d, name):
@@ -115,7 +114,7 @@ def summarize(a):
     unanswered = sum(1 for cs in by_review.values() for c in cs if c.get("id") not in replied)
     since = a.since or ""
     rate_wait, rate = None, False
-    paused, explicit, no_actionable = False, False, False
+    paused, no_actionable = False, False
     for c in sorted(issues, key=lambda c: c.get("created_at") or ""):
         b = c.get("body") or ""
         if login(c) == bot:
@@ -126,8 +125,6 @@ def summarize(a):
                     rate, rate_wait = True, stated_wait(b)
                 if "No actionable comments" in b:
                     no_actionable = True
-        elif login(c) in a.trusted and EXPLICIT.search(b) and (c.get("created_at") or "") > last_push_at:
-            explicit = True
     latest_paths = sorted({c.get("path") for c in latest["roots"] if c.get("path")}) if latest else []
     new_review = None
     if since:
@@ -150,7 +147,6 @@ def summarize(a):
         "family_in_latest": sorted(p for p in latest_paths if p in families),
         "unanswered": unanswered,
         "paused": paused,
-        "explicit_since_last_push": explicit,
         "last_push_at": last_push_at,
         "new_review": new_review,
         "rate_limited": rate,

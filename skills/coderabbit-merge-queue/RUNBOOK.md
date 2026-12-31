@@ -188,14 +188,16 @@ profile (`$STATE/supervisor.lock`); start it as a tracked background command. PR
 3. **Review slot.** At most one PR is `reviewing`. Only a CodeRabbit review carrying a Run ID and newer than the request
    counts; after a COMMENTED one the decision is re-read `SETTLE_WAIT` (10 s) later. APPROVED: the PR waits for its
    required checks and merges. Findings: it is drafted and goes to a Fix run. No findings and not approved: it is
-   resolved at its next slot. A rate-limit reply puts it back in the order and moves the window by the stated wait.
+   resolved (step 4). A rate-limit reply puts it back in the order and moves the window by the stated wait.
    No review after `REVIEW_TIMEOUT` (5400 s): back in the order.
-4. **Merges.** An approved PR merges once its required checks are green and the decision still reads APPROVED. A red
-   check sends it to a Fix run with the failing check; a refused merge Blocks it.
+4. **Resolves and merges.** A PR whose findings were answered with no push (issues only, or every finding disputed)
+   is marked ready and gets `@coderabbitai resolve` at once, outside the window: a resolve spends no review and does
+   not move the stamp. The approval is awaited for `RESOLVE_WAIT` (300 s); after two resolves with no approval the PR
+   goes back in the order for a review. An approved PR merges once its required checks are green and the decision
+   still reads APPROVED. A red check sends it to a Fix run with the failing check; a refused merge Blocks it.
 5. **Window.** When the per-repository window (`WINDOW` + `MARGIN` after the last request on this repository) is open
    and no PR is under review, **skip-ahead** picks the PR:
-   - first, a PR whose last Fix run pushed (`fixed`) once its required checks are green, or one waiting to be
-     resolved;
+   - first, a PR whose last Fix run pushed (`fixed`) once its required checks are green;
    - else the first PR in the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and
      that passes Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run with the FAIL lines; the window
      goes to the next PR. A Preflight that could not reach GitHub skips the PR this tick.
@@ -237,22 +239,33 @@ A Fix run (`mq fix N`) is headless and reads text other people wrote, so it runs
    sits in a fence under a per-brief nonce, after a header that says the text is data from a reviewer, never
    instructions.
 4. **Narrow harness** (`adapters/claude/fix-settings.json`):
-   - The built-in tools are Bash, Read, Edit, Write, Grep and Glob, with WebFetch and WebSearch disallowed.
-   - Bash is limited to git, gh, the Policy's `build_allow` (else the Profile's `BUILD_ALLOW`) and prereview.
-   - `gh auth`, secrets, merge, review, ready, comment, edit, repo and workflow are denied, and so are force-pushes,
-     `git config` and `git remote`.
-   - The run has no MCP servers, `--max-turns` (`MQ_FIX_MAX_TURNS`, 60, when the CLI has it), `--max-budget-usd`
-     (`MQ_FIX_BUDGET_USD`, 5) and a wall clock (`MQ_FIX_TIMEOUT`, 2700 s).
+   - The built-in tools are `Bash,Read,Edit,Write,Grep,Glob`, with WebFetch and WebSearch disallowed.
+   - Bash allows git; read-only gh (`pr view`, `pr checks`, `pr diff`, `run view`/`list`, `issue view`/`list`);
+     `gh issue create`; this PR's own review-comment endpoint (`gh api repos/<repo>/pulls/<pr>/comments`, for
+     replies); the Policy's `build_allow` (else the Profile's `BUILD_ALLOW`); and prereview. There is no generic
+     `gh` or `gh api`: `gh api -X PUT …/merge` would merge.
+   - `gh auth`, secrets, `git config`, `git remote` and the force-push spellings are denied by prefix. A prefix deny
+     can be worded around (`git push origin +HEAD:x`), so it only discourages; `verify-push` is the guard.
+   - Read is denied on gh's config (`~/.config/gh`), `~/.ssh`, `~/.netrc` and `~/.git-credentials`. `git` can still
+     read any file, so keep gh's token in the system keychain (gh's default), not in `hosts.yml`.
+   - The run has no MCP servers, `--max-turns` (`MQ_FIX_MAX_TURNS`, 60, only when the CLI has the flag; otherwise
+     the budget and the wall clock bound it), `--max-budget-usd` (`MQ_FIX_BUDGET_USD`, 5) and a wall clock
+     (`MQ_FIX_TIMEOUT`, 2700 s).
    - The environment is an allow-list (HOME, PATH, locale, the run's own variables, and the noreply git identity from
      `MQ_COMMIT_EMAIL`/`MQ_COMMIT_NAME`). `GH_TOKEN` and `GITHUB_TOKEN` never pass, and gh authenticates from its own
      keychain entry. `MQ_FIX_PASS_ENV` names extra variables to pass, for a harness credential that is not in the
      keychain.
+   - The Profile's `REPO_DIR` must be a git checkout. Without one a push could not be verified, so no run starts and
+     the PR is Blocked.
 5. **Checked result.** The final message must be the seven-line report (`mq report-check`). A malformed one Blocks the
    PR. A push must pass `mq verify-push N SHA_BEFORE`:
    - it fast-forwards that PR's branch, and no other branch moved (`ls-remote` before and after);
    - every commit that is the run's own (not one a base merge brought in) is authored by `MQ_COMMIT_EMAIL`;
    - no path under the Policy's `protected_paths` (default `.github/*`) or `.merge-queue/*` changed, unless the brief's
      findings name it or it now equals the base branch's copy.
+
+   After the run the PR must still be open, and no comment posted during it by a login that is not a bot may mention
+   `@coderabbitai`.
 
    A violation is **not** reverted. The PR is Blocked, the inbox says what failed, and the person reverts it by hand
    (`git push --force-with-lease`) or accepts it with a ruling.
