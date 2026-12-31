@@ -8,7 +8,7 @@ In the GitHub app settings for the account that owns this repository, enable Sou
 
 ## 2. Main ruleset: require CodeRabbit approval and resolved conversations
 
-Create a branch ruleset on `main` that requires the passing `CodeRabbit` status check and resolved review conversations before merge. GitHub does not enforce a CodeRabbit approval here: a bot review does not count toward `required_approving_review_count`, which stays `0`. The merge queue checks for a CodeRabbit `APPROVED` review before it merges, so that approval is enforced by the queue, not by GitHub.
+Create a branch ruleset on `main` that requires the passing `CodeRabbit` status check and resolved review conversations before merge. GitHub enforces only those two requirements. A bot review does not count toward `required_approving_review_count`, which stays `0`, so GitHub does not require a CodeRabbit approval. The merge queue merges on a CodeRabbit `APPROVED` review. When CodeRabbit's last review only commented, it merges on a PR-wide `APPROVED` review decision instead, which a human approval can set once `required_approving_review_count` is at least 1. In that case the queue merges without a CodeRabbit approval.
 
 Placeholders to replace: `OWNER` (the account that owns the repo), `REPO` (`hephaestus`), and `APP_ID` (the numeric id of the CodeRabbit GitHub app; look it up with `gh api /apps/coderabbitai --jq .id`). Do not guess the id.
 
@@ -48,8 +48,8 @@ JSON
 Notes on the body:
 
 - `required_review_thread_resolution: true` is the "resolved conversations" requirement.
-- The CodeRabbit approval is enforced as a required status check named `CodeRabbit`, bound to the app through `integration_id`. Confirm the check name the app actually posts on a test PR before relying on it.
-- `required_approving_review_count` is `0` on purpose: the gate is the CodeRabbit check, not a human approval count. Raise it if you also want a human approval. A CodeRabbit review never counts toward this count, so the CodeRabbit approval is enforced by the merge queue, not by this ruleset.
+- The `CodeRabbit` required status check is bound to the app through `integration_id`. GitHub enforces that check's pass result, not a CodeRabbit approval. Confirm the check name the app actually posts on a test PR before relying on it.
+- `required_approving_review_count` is `0` on purpose: the gate is the CodeRabbit check, not a human approval count. A CodeRabbit review never counts toward this count. Raising it also lets a human approval satisfy the merge queue's PR-wide fallback when CodeRabbit's last review only commented, so the queue would then merge without a CodeRabbit approval.
 - This file does not apply the ruleset. Run the command yourself after replacing the placeholders, and check the result under Settings > Rules.
 
 ## 3. CodeRabbit OSS limits
