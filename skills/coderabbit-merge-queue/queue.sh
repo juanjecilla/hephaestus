@@ -12,7 +12,7 @@
 #   REQUEST_AFTER  minutes to wait for an automatic review before asking (default 10)
 #   REVIEW_WAIT    minutes to wait for a review at all (default 90)
 #   MERGE_FLAGS    gh pr merge flags (default --squash)
-#   CHECKS_TIMEOUT seconds to wait for the required checks (default 5400)
+#   CHECKS_TIMEOUT, EXTRA_CHECKS  the wait for CI, see extras/checks.sh
 #   SLEEP_SCALE    multiplies every pause; 0 in the tests (default 1)
 set -u
 nap() { sleep "$(( $1 * ${SLEEP_SCALE:-1} ))"; }
@@ -22,19 +22,11 @@ REQUEST_AFTER="${REQUEST_AFTER:-10}"
 REVIEW_WAIT="${REVIEW_WAIT:-90}"
 MERGE_FLAGS="${MERGE_FLAGS:---squash}"
 
-# Only the checks the base branch *requires*: an optional check can sit "queued" forever
-# (GitHub's own `.github/dependabot.yml` check did, for 39 hours), and an unbounded
-# `gh pr checks --watch` on every check stalled the whole queue behind it.
-wait_required_checks() {
-  local pr="$1" deadline=$((SECONDS + ${CHECKS_TIMEOUT:-5400})) buckets
-  while :; do
-    buckets="$(gh pr checks "$pr" -R "$R" --required --json bucket --jq '.[].bucket' 2>/dev/null)"
-    if grep -qE 'fail|cancel' <<<"$buckets"; then echo "STOP $pr: CI failing"; return 1; fi
-    grep -q pending <<<"$buckets" || return 0
-    if [ "$SECONDS" -ge "$deadline" ]; then echo "STOP $pr: required checks still pending after ${CHECKS_TIMEOUT:-5400}s"; return 1; fi
-    nap 60
-  done
-}
+# wait_required_checks: in extras/ here, next to this script in a run copy. Without it nothing may merge.
+D="$(cd "$(dirname "$0")" && pwd)"
+CHECKS="$D/checks.sh"; [ -e "$CHECKS" ] || CHECKS="$D/extras/checks.sh"
+# shellcheck source=/dev/null  # checks.sh is linted on its own; its path is only known at run time
+. "$CHECKS" 2>/dev/null || { echo "STOP ${1:-}: checks.sh missing in $D"; exit 1; }
 BOT='coderabbit'
 
 first=1
@@ -63,7 +55,7 @@ for pr in "$@"; do
     [ "$i" -eq "$REQUEST_AFTER" ] && [ "$n" -eq 0 ] \
       && gh pr comment "$pr" -R "$R" --body "@coderabbitai review" >/dev/null
     n=$(gh api "repos/$R/pulls/$pr/reviews" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.submitted_at>\"$start\")]|length")
-    rl=$(gh api "repos/$R/issues/$pr/comments" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.updated_at>\"$start\")|select(.body|test(\"Review limit reached|rate limit\";\"i\"))]|length")
+    rl=$(gh api "repos/$R/issues/$pr/comments" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.updated_at>\"$start\")|select(.body|test(\"Review limit reached|review limit is currently reached|rate limit\";\"i\"))]|length")
     [ "$rl" -gt 0 ] && { echo "STOP $pr: rate limited"; exit 1; }
     [ "$n" -gt 0 ] && break
     # A re-review that finds nothing new posts no review at all: it answers
@@ -109,7 +101,7 @@ for pr in "$@"; do
   { [ "$state" = APPROVED ] && [ "$inline" -eq 0 ]; } \
     || { echo "STOP $pr: review state=$state inline=$inline"; exit 1; }
 
-  wait_required_checks "$pr" || exit 1
+  wait_required_checks "$pr" "$R" nap 60 || exit 1
   # shellcheck disable=SC2086
   if gh pr merge "$pr" -R "$R" $MERGE_FLAGS >/dev/null; then echo "merged $pr"; else echo "STOP $pr: merge refused"; exit 1; fi
 done

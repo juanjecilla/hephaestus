@@ -45,14 +45,21 @@ if [ "${QUEUE_NO_CAFFEINATE:-}" != 1 ] && command -v caffeinate >/dev/null 2>&1;
   caffeinate -i -w "$$" >/dev/null 2>&1 &
 fi
 printf 'status=running\npid=%s\nat=%s\n' "$$" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
+# AUTO_REFILL=1: when the list runs out, ask listprs.py for the PRs opened meanwhile (minus holds in
+# $HOLDS and everything this process already ran) and carry on; the queue is done only when none is left.
+# Giving no steps with AUTO_REFILL=1 starts from the open PRs.
+PROCESSED=","
+[ "${AUTO_REFILL:-}" = 1 ] && [ ${#steps[@]} = 0 ] && read -r -a steps <<<"$("$D/listprs.py")"
+while :; do
 for i in "${!steps[@]}"; do
   s=${steps[$i]}
+  case "$s" in *[!0-9]*) ;; *) PROCESSED="$PROCESSED$s,";; esac
   case "$s" in
     base:*)
       n=${s#base:}
       # GitHub retargets a stacked PR by itself when its base branch is deleted on merge.
       # It does so seconds after the merge, so a check made right after can still see the old base
-      # and the edit then collides with GitHub's ("A pull request already exists", after #543).
+      # and the edit then collides with GitHub's ("A pull request already exists").
       base_of() { gh pr view "$n" --repo "$R" --json baseRefName -q .baseRefName; }
       if [ "$(base_of)" = "$BASE" ]; then
         say "already on $BASE: $n"
@@ -68,6 +75,14 @@ for i in "${!steps[@]}"; do
       gh pr close "$n" --repo "$R" --comment "Superseded by #$m." >/dev/null && say "closed $n" ;;
     *) "$D/chain.sh" "$s" | tee -a "$LOG" ;;
   esac || { say "REMAINING: ${steps[*]:$i}"; record_exit stopped "${steps[*]:$i}"; exit 1; }
+done
+if [ "${AUTO_REFILL:-}" = 1 ]; then
+  say "list empty: looking for new PRs"
+  sk="${PROCESSED#,}"; sk="${sk%,}"
+  fresh="$("$D/listprs.py" --skip "$sk" 2>/dev/null)"
+  if [ -n "$fresh" ]; then say "new PRs: $fresh"; read -r -a steps <<<"$fresh"; continue; fi
+fi
+break
 done
 say "all done"
 record_exit "done" ""

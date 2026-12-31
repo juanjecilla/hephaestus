@@ -1,6 +1,6 @@
 # Bot pushes from CI: tokens and trust
 
-Learned on muviss #497, a workflow that regenerates `gradle/verification-metadata.xml` on three hosts and pushes it back to the PR branch. The same shape fits any bot-regenerated lockfile.
+Learned on a real PR, a workflow that regenerates `gradle/verification-metadata.xml` on three hosts and pushes it back to the PR branch. The same shape fits any bot-regenerated lockfile.
 
 ## A GitHub App token lives one hour
 

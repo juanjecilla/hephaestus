@@ -33,21 +33,52 @@ Read the STOP line's reason and match the row. `N` is the PR.
 
 | Reason | Do |
 |---|---|
-| `review state=CHANGES_REQUESTED inline=N` | Read the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
+| `review state=CHANGES_REQUESTED inline=N` or `… round=N/10` | Read the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. The `round=N/10` form counts CodeRabbit's rounds: at round 10 or more, see **Round cap** below. |
 | `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠). Fix them; there is nothing to reply to inline. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
 | `merge conflict with base` | Merge the base into the branch, resolve (usually both sides, plus the base's new helpers), run the touched modules' tests, push. Restart from N. |
 | `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
 | `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
 | `CI failing` | Read `gh run view <id> --log-failed` and grep for `e: `, `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
-| `rate limited` / `no review in N min` | Nothing to fix. Restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
+| `rate limited` / `no review in N min` | A stated wait up to `RATE_RETRY_MAX` (900 s) was already sat out and asked once more, so this means a long wait or a second refusal. Nothing to fix; restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
+| `could not ask for the review` / `could not mark it ready` / `GitHub unreachable` | The network dropped (or the machine slept) while the queue talked to GitHub. Nothing was spent and no request was recorded. Restart from N. `NET_FAIL_MAX` (30) is how many failed reads a poll rides out. |
+| `CI failing (<name>)` | An extra check (see **Extra checks**) failed or was cancelled. Read that check's job log. A flake or a runner that never came: `gh run rerun <id> --failed`, wait until the check no longer reads failed, then restart. Drafting and marking ready again with no new commit is not enough: the old red gate stays on that commit until the new run reports. |
 | `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
 | `merge refused` | Check branch protection and the required checks (`gh pr checks N --required`). Never `--admin`. If the cause is a conflict, handle it as above. Otherwise BLOCKED. |
-| `required checks still pending after Ns` | Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
-| `nextpr.sh missing in <dir>` | The scripts were deleted under the queue. Use `$RUN` as the queue directory, and restart from the first step that was left. |
+| `required checks still pending after Ns (…)` | The brackets name what was missing (`<check>: missing` means its run has not finished that job). Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
+| `nextpr.sh missing in <dir>` / `checks.sh missing in <dir>` | The scripts were deleted under the queue (a temp-directory cleaner). Use `$RUN` as the queue directory, and restart from the first step that was left. |
+| `round cap N reached, U findings unanswered` | Nothing was spent. Answer every open finding as the `FINAL` rows of **Round cap** say, then restart from N. |
 | `done` (`Merge queue: all done`) | See **Done** below. |
 | `died` | See **Died** below. |
 | anything else | BLOCKED, with the stop line quoted. |
+
+### Round cap (MAX_ROUNDS, default 10)
+
+A PR that CodeRabbit keeps sending back converges slowly: each fix adds code and the next review finds the
+neighbouring gap. A **round** is a CodeRabbit review that left at least one inline finding. The stop line carries
+`round=N/10`, and `extras/rounds.sh PR` prints `rounds=N majors=M unanswered=U`. Most rounds are COMMENTED while the
+decision stays CHANGES_REQUESTED, so the review state is no guide. `MAX_ROUNDS` (env) caps them:
+
+- **Rounds 1 to 9:** fix **every valid finding**, whatever its severity and however deep the design edge: a Minor too,
+  a heavier hardening too. Do not file an issue instead of fixing. An issue is only for a finding that belongs to a
+  different feature or cannot be verified here.
+- **Round 10 or more, no Major/Critical finding:** `STOP … FINAL majors=0`. Make **no code change**. File one GitHub
+  issue per finding (public repo: no infrastructure references), reply to every root comment with its issue number,
+  then restart. `nextpr.sh` sees the cap, spends no review, comments `@coderabbitai resolve`, waits for the checks and
+  merges.
+- **Round 10 or more, one or more Major/Critical:** `STOP … FINAL majors=M`. Fix **only** the Major/Critical findings
+  (one push, tests first); file an issue per Minor/nit and reply to each with its number. Rounds go on until a review
+  has no Major, at which point the bullet above applies.
+- A restart at the cap with findings still unanswered stops with `round cap N reached, U findings unanswered` and
+  spends no review.
+
+### Extra checks
+
+The queue also waits for the repo's **extra checks**: ones it must see green although no ruleset requires them. They are
+listed per repo in `default_extra_checks` in `extras/checks.sh` (`EXTRA_CHECKS="a|b"` overrides it; empty switches it
+off). Only a pass is green. A missing check is pending, and a failed or cancelled one stops the queue. A name counts only
+when a workflow on the PR's base branch defines a job that reports under exactly that name, so other repos and older bases
+do not stall.
 
 ### Done
 
@@ -72,7 +103,8 @@ These apply to every fix above.
 - Check out the PR branch in `WORKTREE`. Verify each finding against the code before acting.
 - Fix every valid finding in **one** push. Run the touched modules' tests first (the profile's `BUILD_CMD`).
 - Reply to every root inline comment only **after** the push has landed. A reply that names a commit not on GitHub misleads the reviewer.
-- File an issue for anything valid but out of scope (`gh issue create`).
+- File an issue for anything valid but out of scope (`gh issue create`). Not as a way to avoid a valid fix: see **Round cap**.
+- Do not wait for CI or a review after the push. Reply, write the report and restart; the queue's own check wait covers a run still pending, and a red one stops before a review is spent. Keep tool output small (`--log-failed | tail`, `grep`).
 - If the profile sets `MIGRATION_DIR` and the PR adds a numbered migration whose number a merged or queued PR already takes on the base branch, renumber it to the next free number in the PR before any push, and say so in the reply. Do not renumber a migration that is already on the base branch.
 
 **Ask, don't guess.** Return `needs-advice` **without pushing** when:
@@ -95,6 +127,8 @@ Use `needs-user` only for something no run can decide for the person (a product 
 ## Model and strikes
 
 The adapter chose your model before it started you. A **strike** is an earlier stop run on the same PR (counted from `runs.log`). Haiku handles strikes 0 and 1; Opus handles strikes 2 and more, or a PR whose last run returned `needs-advice`. A run that returns `needs-advice` on Haiku is run again on Opus by the adapter, so you do not restart the queue for that. If Opus returns `needs-advice`, or the PR has three strikes, the adapter writes BLOCKED for you.
+
+Each run is **fresh**: never resume an earlier run's context, and do not rely on the transcript. Everything a later run must know goes into `state.md`: design rulings ("option A: merged flag, sync version-gating tracked in a later PR") go under the PR's heading the moment you make them, so the next run does not undo them.
 
 ## Report
 
@@ -126,4 +160,5 @@ Do not restart the queue. Do not leave a PR ready that the queue would not have 
 - Order: dependencies first (stacked or conflicting PRs after what they build on), then cheapest to review.
 - A PR stacked on a branch that merged: retarget it (`gh pr edit M --base $BASE_BRANCH`), checking `baseRefName` first, since GitHub often retargets it a few seconds after the merge.
 - A stacked PR whose base was **squash**-merged still carries the base's commits. Rebuild it: `git checkout --detach origin/$BASE_BRANCH`, cherry-pick only its own commits, `git push --force-with-lease=<branch>:<old sha>`, and say so in a PR comment.
+- PRs you or other agents open while a queue runs go up as **drafts** and never mention `@coderabbitai`; the queue marks each ready on its turn.
 - Hold PRs that must not ship yet out of the list entirely (a migration a merge would auto-deploy).

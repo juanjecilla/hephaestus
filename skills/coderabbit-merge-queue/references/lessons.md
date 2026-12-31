@@ -86,7 +86,7 @@ scripts: most odd-looking lines exist for one of these.
 
 - **Time the window from the last review request, not from the last merge.**
   A fixed hour of sleep after each merge put the previous PR's CI on top of
-  it: #693 merged at 06:14, the next PR was asked at 07:14, approved at 07:23,
+  it: one PR merged at 06:14, the next PR was asked at 07:14, approved at 07:23,
   and only then started 35 minutes of CI from its `update-branch`. Update the
   next PR's branch *before* the wait (it is still a draft, so it costs no
   review) and sleep only what is left since the recorded request.
@@ -103,7 +103,9 @@ scripts: most odd-looking lines exist for one of these.
   `nextpr.sh` under a queue that was sleeping through review windows. Worktrees
   there lose their `.git` file the same way.
 - **Never edit a script a queue is running.** Bash reads it as it goes. Run
-  from a frozen copy in `~/.cache/merge-queue-run/` and edit the original.
+  from your own frozen copy in `~/.cache/merge-queue-run/<repo>-<timestamp>/`
+  (see SKILL.md) and edit the original. A shared flat copy was overwritten by
+  another session's run.
 - **Use the agent's background-task feature, not `&`.** A detached `&` gives
   no completion notification.
 - **One queue per repo.** Before starting, check for another session's queue
@@ -115,15 +117,15 @@ scripts: most odd-looking lines exist for one of these.
 
 ## Check the PR still merges before spending its review
 
-`gh pr update-branch` fails quietly on a conflict, so a PR whose base moved under it (the PR merged ahead of it touched the same lines) was reviewed, approved, and then refused at `gh pr merge` — twice in one day (#684, #558), an hour each. `nextpr.sh` now reads `mergeable` after the update (polling while GitHub reports `UNKNOWN`) and stops with `merge conflict with base (no review spent)`; `fullreview.sh` names the conflict when a merge is refused anyway.
+`gh pr update-branch` fails quietly on a conflict, so a PR whose base moved under it (the PR merged ahead of it touched the same lines) was reviewed, approved, and then refused at `gh pr merge` — twice in one day (two PRs), an hour each. `nextpr.sh` now reads `mergeable` after the update (polling while GitHub reports `UNKNOWN`) and stops with `merge conflict with base (no review spent)`; `fullreview.sh` names the conflict when a merge is refused anyway.
 
 ## An approval is not final until the merge
 
-Replying to CodeRabbit's comments can resolve its threads and earn an empty APPROVED (#563, 14:08). The full review it was still running landed eleven minutes later as CHANGES_REQUESTED, after the queue had taken the approval and started waiting for CI. Branch protection refused the merge, so nothing wrong landed, but the STOP said `merge refused`. `fullreview.sh` now reads `reviewDecision` again after the CI wait and stops with the real state.
+Replying to CodeRabbit's comments can resolve its threads and earn an empty APPROVED (14:08). The full review it was still running landed eleven minutes later as CHANGES_REQUESTED, after the queue had taken the approval and started waiting for CI. Branch protection refused the merge, so nothing wrong landed, but the STOP said `merge refused`. `fullreview.sh` now reads `reviewDecision` again after the CI wait and stops with the real state.
 
 ## Stacks whose base was squash-merged
 
-A PR stacked on a branch that later squash-merged still carries that branch's original commits, so merging the base in produces dozens of add/add conflicts (#665: 35). Rebuild instead: `git log origin/<base>..<branch>` names the PR's own commits; check out the base detached, cherry-pick only those (`git checkout --conflict=diff3 <file>` shows the common ancestor while resolving), force-push with a lease, and redo every PR stacked on top the same way. The queue's `base:N` step only retargets; the rebuild is yours.
+A PR stacked on a branch that later squash-merged still carries that branch's original commits, so merging the base in produces dozens of add/add conflicts (35 in one case). Rebuild instead: `git log origin/<base>..<branch>` names the PR's own commits; check out the base detached, cherry-pick only those (`git checkout --conflict=diff3 <file>` shows the common ancestor while resolving), force-push with a lease, and redo every PR stacked on top the same way. The queue's `base:N` step only retargets; the rebuild is yours.
 
 ## After every merge, check the rest of the queue
 
@@ -143,7 +145,37 @@ Background commands may run in zsh, where an unquoted `$list` does not split int
 
 ## Push back with a measurement
 
-A finding that asks for "strict by default" can be wrong for reasons only a run shows. #497's reviewer asked to rethrow on any resolution failure; a run showed 663 configurations fail that call on every host, so strict would have broken every job. Measure first, then either fix or reply with the number and what does guarantee the property. If the same point comes back, stop and ask the owner rather than loop.
+A finding that asks for "strict by default" can be wrong for reasons only a run shows. One reviewer's asked to rethrow on any resolution failure; a run showed 663 configurations fail that call on every host, so strict would have broken every job. Measure first, then either fix or reply with the number and what does guarantee the property. If the same point comes back, stop and ask the owner rather than loop.
+
+## A long queue filled the main session
+
+Every `STOP` cost a read-fix-reply-restart cycle in the one session that also owned the queue, so unrelated PRs piled up in a single transcript. There is no tool for an agent to `/compact` itself. The orchestrator now stays thin and a fixer subagent (own context, cheap model, worktree) does each fix and returns a seven-line report; a stack keeps one fixer so the feature stays in its head, and a repeat failure upgrades the stack to an Opus fixer. Stack membership is read once at queue start (`extras/stacks.sh`), because merging a base retargets its child onto develop and erases the link.
+
+
+## `nohup … &` hides the STOP
+
+A queue started as `nohup fullqueue.sh … &` inside a background command makes the *wrapper* exit in a second; the harness notifies "completed" for that, and nothing when the queue stops. The STOP on a PR (red `build` before review) waited about five hours until the user noticed nothing was running. Start `fullqueue.sh` directly with `run_in_background: true` so its exit is the notification. A start from the wrong directory fails with "not a git repository" for the same reason: `cd` to the repo in the same command.
+
+A second queue did the same thing (restart after a fix, `nohup … & disown`; the stop on a merge conflict waited about five hours), even with the lesson above in this file: a rule in prose is not enough. `fullqueue.sh` now refuses an untracked start (`QUEUE_TRACKED=1`), records `last-exit` at start and exit, notifies on every stop, and `status.sh` reads the record (DIED when it says running and the pid is gone). Tests: `extras/test/queue-test.sh`, "fullqueue.sh exit record" and "status.sh".
+
+## A dead network reads as an answer
+
+`gh` prints nothing when the network is down, and the scripts took nothing for an answer: one PR was reported "rate limited" (the rate-limit comment count came back empty, and empty is not `0`) and another "no full review in 60 polls" (the request was never posted, because `gh pr comment` failing was not checked), both while the Mac's network dropped. Now `nextpr.sh` stops at once with "could not ask for the review" / "could not mark it ready" and records no request, and `fullreview.sh` does not count a failed read as a poll: it asks again and stops with "GitHub unreachable" only after `NET_FAIL_MAX` (30) failed reads. Tests: "GitHub unreachable" in `extras/test/queue-test.sh`; `fake-gh` gained `flaky-view-N`.
+
+
+## A COMMENTED review can precede the APPROVED one by seconds
+
+CodeRabbit posted `COMMENTED` and, 7-8 seconds later, `APPROVED` on the same commit (three PRs in one
+backlog). `fullreview.sh` read the decision between the two and stopped with `review state=COMMENTED`, three
+false stops. It now waits `SETTLE_WAIT` (30 s) and reads the decision once more before stopping.
+
+## The round cap (MAX_ROUNDS)
+
+A hardening PR on release tooling took ten CodeRabbit rounds, each an hour, each fix introducing the gap the next review found, with twenty PRs queued behind it. The queue now counts rounds (`rounds.sh`, reviews with inline findings, not review state) and at the cap turns the findings into issues instead of another fix; only a Major at the cap goes to the owner. Counting CHANGES_REQUESTED reviews undercounts badly (4 of 10), because CodeRabbit posts most rounds as COMMENTED while the decision stays CHANGES_REQUESTED.
+
+## CodeRabbit changed its rate-limit wording
+
+In December 2026 the reply became "Your included review limit is currently reached under our Fair Usage Limits Policy ... Your next included review will be available in N seconds." The queue only matched "Review limit reached|rate limit", so a PR waited a whole hour and stopped with `no full review in 60 polls` instead of `rate limited`. The patterns now include "review limit is currently reached". When a "no full review" stop appears, read CodeRabbit's last comment on the PR before assuming it is slow.
 
 
 ## Idle context costs more than the work
