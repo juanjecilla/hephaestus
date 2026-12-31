@@ -1,0 +1,100 @@
+#!/bin/bash
+# mqverify: check what a Fix run pushed (run as `mq verify-push [-p PROFILE] [--refs-before F] [--block] PR SHA_BEFORE`).
+# Reads git, not GitHub's PR view (which lags a push). The push must:
+#   - fast-forward the PR's head branch from SHA_BEFORE (no force-push, no rewrite);
+#   - move no other branch (with --refs-before: `git ls-remote --heads origin` taken before the run);
+#   - carry only commits authored by the Profile's MQ_COMMIT_EMAIL (the noreply identity). Commits that came in
+#     from the base branch (a merge of the base) are not the run's and are not checked;
+#   - change nothing under the Policy's protected_paths (default .github/*) or .merge-queue/*, unless the path is
+#     one the brief's findings name ($MQ_RUN/briefs/PR.paths). A protected file whose content now equals the
+#     base branch's came in with a base merge and is allowed.
+# A violation is never reverted here: with --block the PR is marked Blocked, an inbox entry is written and the
+# person is notified. Prints `PASS|FAIL verify-push: <text>` lines.
+# Env (set by bin/mq): REPO, BASE_BRANCH, STATE, MQ_RUN, MQ_COMMIT_EMAIL; MQ_VERIFY_GIT_DIR (default WORKTREE,
+# else REPO_DIR) is the checkout whose object store is used.
+# Exit: 0 clean; 1 a violation, or nothing could be verified; 2 bad usage.
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+refs_before=""; block=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --refs-before) refs_before="$2"; shift 2 ;;
+    --block) block=1; shift ;;
+    *) break ;;
+  esac
+done
+pr="${1:-}"; before="${2:-}"
+{ [[ "$pr" =~ ^[0-9]+$ ]] && [[ "$before" =~ ^[0-9a-f]{7,40}$ ]]; } || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+: "${REPO:?REPO is not set (run through mq)}" "${STATE:?STATE is not set (run through mq)}"
+run_dir >/dev/null
+dir="${MQ_VERIFY_GIT_DIR:-${WORKTREE:-${REPO_DIR:-$PWD}}}"
+base="${BASE_BRANCH:-main}"
+fails=()
+fail() { fails+=("$1"); echo "FAIL verify-push: $1"; }
+finish() {
+  if [ "${#fails[@]}" -eq 0 ]; then echo "PASS verify-push: #$pr fast-forwarded by its own commits only"; exit 0; fi
+  if [ -n "$block" ]; then
+    write_inbox "$pr" blocked "The Fix run's push to #$pr failed verification: ${fails[*]}" \
+      "(a) inspect the push and revert it by hand (git push --force-with-lease), then mq resume $pr" \
+      "(b) accept it: write the ruling in notes/$pr.md and mq resume $pr" \
+      "(c) close or hold the PR"
+  fi
+  exit 1
+}
+
+head="$(gh pr view "$pr" -R "$REPO" --json headRefName --jq .headRefName 2>/dev/null)"
+[ -n "$head" ] || { fail "could not read #$pr's head branch from GitHub"; finish; }
+if ! git -C "$dir" fetch -q origin "+refs/heads/$head:refs/mq/verify/$pr" "+refs/heads/$base:refs/mq/verify-base/$pr" 2>/dev/null; then
+  fail "git fetch of $head and $base failed in $dir"; finish
+fi
+new="$(git -C "$dir" rev-parse "refs/mq/verify/$pr")"
+baseref="refs/mq/verify-base/$pr"
+git -C "$dir" cat-file -e "$before^{commit}" 2>/dev/null || { fail "$before (the head before the run) is not in $dir"; finish; }
+[ "$new" = "$(git -C "$dir" rev-parse "$before^{commit}")" ] && { echo "PASS verify-push: #$pr did not move"; exit 0; }
+
+# 1. a fast-forward of this PR's branch
+git -C "$dir" merge-base --is-ancestor "$before" "$new" || fail "not a fast-forward: $head moved from $before to $new by a rewrite"
+
+# 2. no other branch moved
+if [ -n "$refs_before" ]; then
+  if now="$(git -C "$dir" ls-remote --heads origin 2>/dev/null)"; then
+    moved="$(diff <(sort "$refs_before") <(sort <<<"$now") | sed -n 's/^[<>] [0-9a-f]*[[:space:]]*refs\/heads\///p' \
+      | grep -vxF -- "$head" | sort -u | paste -sd, -)"
+    [ -n "$moved" ] && fail "other branches moved during the run: $moved"
+  else
+    fail "git ls-remote failed; cannot tell whether other branches moved"
+  fi
+fi
+
+# 3. authors: the run's own commits only (not those the base brought in)
+want="${MQ_COMMIT_EMAIL:-}"
+if [ -z "$want" ]; then
+  fail "the Profile sets no MQ_COMMIT_EMAIL, so the authors cannot be checked"
+else
+  while IFS=' ' read -r sha email; do
+    [ -n "$sha" ] || continue
+    [ "$email" = "$want" ] || fail "commit ${sha:0:10} is authored by $email, not $want"
+  done < <(git -C "$dir" log --format='%H %ae' "$new" "^$before" "^$baseref")
+fi
+
+# 4. protected paths
+pol="$(policy_file)" || { fail "could not read the Policy on $base"; finish; }
+globs="$("$SKILL/bin/mqpolicy" --file "$pol" list protected_paths --default '.github/*')"
+globs="$globs"$'\n'".merge-queue/*"
+allowed="$MQ_RUN/briefs/$pr.paths"
+while IFS= read -r -d '' f; do
+  hit=""
+  while IFS= read -r g; do
+    [ -n "$g" ] || continue
+    # shellcheck disable=SC2053 # a glob on purpose; `*` crosses `/`
+    [[ $f == $g ]] && { hit=1; break; }
+  done <<<"$globs"
+  [ -n "$hit" ] || continue
+  a="$(git -C "$dir" rev-parse -q --verify "$new:$f" 2>/dev/null)"; b="$(git -C "$dir" rev-parse -q --verify "$baseref:$f" 2>/dev/null)"
+  [ "$a" = "$b" ] && continue                       # now as on the base: a base merge brought it
+  [ -r "$allowed" ] && grep -qxF -- "$f" "$allowed" && continue   # a finding pointed there
+  fail "touches protected path $f, which no finding named"
+done < <(git -C "$dir" diff -z --name-only "$before" "$new")
+finish

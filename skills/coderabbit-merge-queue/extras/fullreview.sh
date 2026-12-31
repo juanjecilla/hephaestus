@@ -5,7 +5,8 @@
 #      CHECKS_TIMEOUT and EXTRA_CHECKS (see checks.sh), REPO (owner/name, else the cwd's), MERGE_FLAGS (--squash),
 #      RATE_RETRY_MAX (longest stated rate-limit wait to sit out and ask again, 900),
 #      RATE_MARGIN (seconds added to that wait, 60), STAMP (nextpr.sh's request record),
-#      MAX_ROUNDS (CHANGES_REQUESTED reviews before the final round, 10), FINAL_RESOLVE (set by nextpr.sh).
+#      MAX_ROUNDS (CHANGES_REQUESTED reviews before the final round, 10), FINAL_RESOLVE (set by nextpr.sh),
+#      FIX_ALL_THROUGH (rounds that fix every valid finding, 5; later rounds with no Major become issues).
 pr=$1; since=$2
 POLL="${POLL:-60}"
 
@@ -84,6 +85,11 @@ if [ "$st" != "APPROVED" ] && [ "$(gh pr view "$pr" --json reviewDecision -q .re
       else
         echo "STOP $pr: review state=$st round=$rn/${MAX_ROUNDS:-10} FINAL majors=$mj: fix ONLY the Major/Critical findings; file one issue per Minor/nit, reply to each; restart (rounds go on until a review has no Major)"
       fi
+      exit 1
+    fi
+    # Past fix_all_through_round (FIX_ALL_THROUGH, default 5) a round with no Major becomes issues, not fixes.
+    if [ -n "$rn" ] && [ "$rn" -gt "${FIX_ALL_THROUGH:-5}" ] && [ "${mj:-0}" -eq 0 ]; then
+      echo "STOP $pr: review state=$st round=$rn/${MAX_ROUNDS:-10} ISSUES majors=0: past round ${FIX_ALL_THROUGH:-5} with no Major: file one issue per finding, reply to each with its number, restart; the queue resolves and merges with no further review"
       exit 1
     fi
     echo "STOP $pr: review state=$st round=${rn:-?}/${MAX_ROUNDS:-10}"; exit 1
