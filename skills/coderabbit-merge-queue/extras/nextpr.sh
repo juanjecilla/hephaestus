@@ -3,7 +3,8 @@
 # Env: REPO (owner/name, else the cwd's), STAMP (file holding when this queue last asked for a review),
 #      MARGIN (seconds added to the window, 180: CodeRabbit starts its hour at its own reply, not at ours),
 #      MERGEABLE_POLL (seconds between asks while GitHub reports mergeable UNKNOWN, 10),
-#      MAX_ROUNDS (CHANGES_REQUESTED reviews a PR may take before its findings become issues, 10).
+#      MAX_ROUNDS (CHANGES_REQUESTED reviews a PR may take before its findings become issues, 10),
+#      MQ_PREFLIGHT (1 runs bin/preflight before the review is requested; a FAIL stops with no review spent; default 0).
 #
 # The window runs from the last review request, not from the last merge. Sleeping a full WINDOW after
 # each merge put the previous PR's CI wait on top of the window: one PR merged at 06:14, another was asked
@@ -46,6 +47,19 @@ if [ -n "$rn" ] && [ "$rn" -ge "${MAX_ROUNDS:-10}" ]; then
     gh pr ready "$pr" --repo "$R" >/dev/null 2>&1 || { echo "STOP $pr: could not mark it ready (GitHub unreachable? no review spent)"; exit 1; }
     since=$(date -u -d '-1 min' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1M +%Y-%m-%dT%H:%M:%SZ)
     FINAL_RESOLVE=1 STAMP="$STAMP" exec "$D/fullreview.sh" "$pr" "$since"
+  fi
+fi
+# Preflight (MQ_PREFLIGHT=1, default off): the deterministic gate, while the PR is still a draft and nothing is
+# spent. Every line goes to the log; the first FAIL is the stop reason. PREFLIGHT overrides the path (a hand-run
+# copy of extras/ has no bin/). PREFLIGHT_GIT_DIR, MQ_POLICY and PREREVIEW pass through to it.
+if [ "${MQ_PREFLIGHT:-0}" = 1 ]; then
+  pf="${PREFLIGHT:-$D/../bin/preflight}"
+  [ -x "$pf" ] || { echo "STOP $pr: preflight missing at $pf (no review spent)"; exit 1; }
+  pout="$(REPO="$R" "$pf" "$pr" 2>&1)"; prc=$?
+  while IFS= read -r line; do echo "preflight $line"; done <<<"$pout"
+  if [ "$prc" -ne 0 ]; then
+    first="$(grep -m1 '^FAIL ' <<<"$pout" | sed 's/^FAIL //')"
+    echo "STOP $pr: preflight failed: ${first:-exit $prc} (no review spent)"; exit 1
   fi
 fi
 # A refused call is a dropped network, not an answer: stop here, before anything is asked or recorded.

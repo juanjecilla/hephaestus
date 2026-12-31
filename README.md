@@ -28,6 +28,7 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 | Skill | Does | Needs |
 |---|---|---|
 | [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks. On each stop or finish an agent run reads [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md), fixes what it can, restarts the queue or asks you. Runs headless on Claude Code through an adapter; the runbook is portable | bash, gh, jq, and for the agent runs `claude` |
+| [`coderabbit-pre-review`](skills/coderabbit-pre-review) | deterministic checks over a branch's diff for the findings that send PRs back for another round (git paths without `-z`, unpaginated reads, swallowed failures, locale and store-listing parity, migration numbers, test names, docs and PR-text drift), plus a checklist for the judgement calls. The queue's Preflight runs it | git, python3, jq |
 
 [`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session.
 
@@ -58,7 +59,7 @@ Claude Code:
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
 
-Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`).
+Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight and pre-review suites too).
 
 ## Try it in two minutes
 

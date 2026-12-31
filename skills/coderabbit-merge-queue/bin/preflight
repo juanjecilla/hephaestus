@@ -1,0 +1,221 @@
+#!/bin/bash
+# preflight: the deterministic gate before a PR's review is requested (GLOSSARY: Preflight).
+#   preflight [--draft-on-fail] PR
+# Prints one line per check, `PASS|WARN|FAIL <check>: <text>`, and exits 1 when any line is FAIL, else 0.
+# Read-only: it asks GitHub, and fetches the PR's head and base into the checkout's object store (no
+# working-tree change). With --draft-on-fail it also drafts a ready PR that fails, so no push spends a review.
+# Checks: github (every read answered), mergeable, required-checks, policy-checks (Policy required_checks),
+#   threads (unanswered root CodeRabbit comments, via extras/rounds.sh), author (Policy allow_logins),
+#   template (.github/pull_request_template.md headings in the body), links (Closes/Refs), size
+#   (Policy size_warn), protected (Policy protected_paths), prereview (the coderabbit-pre-review skill).
+# The Policy is read from the PR's BASE branch, never its head, so a PR cannot loosen its own gate.
+# Env: REPO (owner/name, else the cwd's)
+#      MQ_POLICY          a Policy file to use instead of the base branch's (an empty file means the defaults)
+#      PREFLIGHT_GIT_DIR  checkout to run prereview in (default: the cwd); not a git repo: prereview is skipped
+#      PREFLIGHT_FETCH    0 to skip `git fetch` of the head and base (default 1)
+#      PREREVIEW          path to prereview (default: beside this skill, or a copy under the run directory)
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+draft=""
+[ "${1:-}" = --draft-on-fail ] && { draft=1; shift; }
+pr="${1:-}"
+[[ "$pr" =~ ^[0-9]+$ ]] || { sed -n '2,3p' "$0" | sed 's/^# //' >&2; exit 2; }
+
+failed=""
+say() { # LEVEL CHECK TEXT
+  printf '%s %s: %s\n' "$1" "$2" "$3"
+  [ "$1" = FAIL ] && failed=1
+  return 0
+}
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+
+R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)}"
+[ -n "$R" ] || { say FAIL github "could not tell the repository (set REPO)"; exit 1; }
+
+if ! gh pr view "$pr" -R "$R" --json mergeable,baseRefName,headRefOid,body,author,isDraft >"$TMPD/pr.json" 2>"$TMPD/err" \
+   || ! jq -e . "$TMPD/pr.json" >/dev/null 2>&1; then
+  say FAIL github "gh pr view $pr did not answer: $(head -1 "$TMPD/err")"; exit 1
+fi
+field() { jq -r "$1 // empty" "$TMPD/pr.json"; }
+base="$(field .baseRefName)"; oid="$(field .headRefOid)"; author="$(field .author.login)"
+field .body >"$TMPD/body"
+
+# A file on the base branch, decoded. Exit 0 with the text, 3 when the branch has no such file, 1 when GitHub failed.
+base_file() { # path
+  local out rc
+  out="$(gh api "repos/$R/contents/$1?ref=$base" --jq 'if type == "object" then .content // "" else "" end' 2>"$TMPD/err")"; rc=$?
+  if [ "$rc" -ne 0 ]; then grep -qiE 'not found|404' "$TMPD/err" && return 3; return 1; fi
+  [ -n "$out" ] || return 3
+  out="$(printf '%s' "$out" | tr -d '\n')"
+  printf '%s' "$out" | base64 -d 2>/dev/null || printf '%s' "$out" | base64 -D
+}
+
+# The Policy, from the base branch unless MQ_POLICY names one.
+if [ -n "${MQ_POLICY:-}" ]; then
+  policy="$MQ_POLICY"
+else
+  policy="$TMPD/policy.yml"
+  base_file .merge-queue/config.yml >"$policy"; rc=$?
+  if [ "$rc" -eq 1 ]; then say FAIL github "could not read .merge-queue/config.yml on $base"; : >"$policy"
+  elif [ "$rc" -eq 3 ]; then : >"$policy"; fi
+fi
+[ -e "$policy" ] || { say FAIL policy "MQ_POLICY names $policy, which does not exist"; policy="$TMPD/none.yml"; : >"$policy"; }
+MQP="${MQPOLICY:-$SKILL/bin/mqpolicy}"
+pol() { "$MQP" --file "$policy" "$@"; }
+if ! pol json >/dev/null 2>"$TMPD/err"; then
+  say FAIL policy "$(head -1 "$TMPD/err")"; : >"$TMPD/none.yml"; policy="$TMPD/none.yml"
+fi
+
+# mergeable: GitHub answers UNKNOWN while it recomputes after a push.
+case "$(field .mergeable)" in
+  CONFLICTING) say FAIL mergeable "merge conflict with base" ;;
+  MERGEABLE) say PASS mergeable "no conflict with $base" ;;
+  *) say WARN mergeable "GitHub has not computed it yet ($(field .mergeable))" ;;
+esac
+
+# required-checks: "no required checks reported" is an answer; any other failed read is not, and never a pass.
+out="$(gh pr checks "$pr" --required -R "$R" --json name,bucket --jq '.[]|"\(.bucket)\t\(.name)"' 2>&1)"; rc=$?
+if grep -qE $'^(fail|cancel)\t' <<<"$out"; then
+  say FAIL required-checks "CI failing before review ($(awk -F'\t' '$1 ~ /fail|cancel/ {print $2}' <<<"$out" | paste -sd, -))"
+elif [ "$rc" -ne 0 ] && ! grep -qE 'no (required )?checks reported' <<<"$out"; then
+  say FAIL github "gh pr checks $pr did not answer: $(head -1 <<<"$out")"
+elif grep -qE $'^pending\t' <<<"$out"; then say PASS required-checks "pending (the queue waits for them)"
+else say PASS required-checks "green or none required"; fi
+
+# policy-checks: names the Policy wants green although no ruleset requires them.
+names="$(pol list required_checks --default '')"
+if [ -n "$names" ]; then
+  out="$(gh pr checks "$pr" -R "$R" --json name,bucket --jq '.[]|"\(.bucket)\t\(.name)"' 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && ! grep -qE $'^(pass|fail|pending|skipping|cancel)\t|no checks reported' <<<"$out"; then
+    say FAIL github "gh pr checks $pr did not answer: $(head -1 <<<"$out")"
+  else
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      state="$(CHECK_NAME="$name" awk -F'\t' '$2 == ENVIRON["CHECK_NAME"] { print $1 }' <<<"$out" | head -1)"
+      case "$state" in
+        fail|cancel) say FAIL policy-checks "CI failing before review ($name)" ;;
+        pass) say PASS policy-checks "$name" ;;
+        *) say WARN policy-checks "$name: ${state:-missing}" ;;
+      esac
+    done <<<"$names"
+  fi
+fi
+
+# threads: an unanswered finding sent back to review is approved by the next resolve.
+rinfo="$(REPO="$R" "$SKILL/extras/rounds.sh" "$pr" 2>/dev/null)"
+un="$(sed -n 's/.*unanswered=\([0-9][0-9]*\).*/\1/p' <<<"$rinfo")"
+if [ -z "$un" ]; then say FAIL github "could not count the review threads (rounds.sh: ${rinfo:-no answer})"
+elif [ "$un" -gt 0 ]; then say FAIL threads "$un root CodeRabbit comments have no reply"
+else say PASS threads "every root CodeRabbit comment has a reply"; fi
+
+# author: only when the Policy lists logins.
+logins="$(pol list allow_logins --default '')"
+if [ -n "$logins" ]; then
+  if grep -qxF -- "$author" <<<"$logins"; then say PASS author "$author is allowed"
+  else say FAIL author "$author is not in the Policy's allow_logins"; fi
+fi
+
+# template: every heading of the base branch's PR template appears in the body.
+base_file .github/pull_request_template.md >"$TMPD/template"; rc=$?
+if [ "$rc" -eq 1 ]; then say FAIL github "could not read .github/pull_request_template.md on $base"
+elif [ "$rc" -eq 3 ]; then say PASS template "no PR template on $base"
+else
+  missing=""
+  while IFS= read -r h; do
+    h="$(sed -E 's/[[:space:]]+$//' <<<"$h")"
+    grep -qxF -- "$h" <(sed -E 's/\r$//; s/[[:space:]]+$//' "$TMPD/body") || missing="${missing:+$missing, }$h"
+  done < <(sed -E 's/\r$//' "$TMPD/template" | grep -E '^#{1,6} ')
+  if [ -n "$missing" ]; then say FAIL template "the body lacks the template's headings: $missing"
+  else say PASS template "every template heading is in the body"; fi
+fi
+
+# links: Closes/Fixes/Resolves #N closes the issue on merge, and only on a merge into the default branch.
+closes="$(grep -oiE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' "$TMPD/body" | grep -oE '[0-9]+' | paste -sd, -)"
+refs="$(grep -oiE '\brefs? #[0-9]+' "$TMPD/body" | grep -oE '[0-9]+' | paste -sd, -)"
+if [ -z "$closes" ] && [ -z "$refs" ]; then
+  say WARN links "no Closes #N or Refs #N: a linked-issue check has nothing to match"
+elif [ -n "$closes" ]; then
+  default="$(gh repo view "$R" --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null)"
+  if [ -n "$default" ] && [ "$base" != "$default" ]; then
+    say WARN links "Closes #$closes on a PR into $base: GitHub closes issues only on merges into $default; use Refs, close by hand"
+  else
+    say PASS links "Closes #$closes: the PR must deliver all of it; Refs #N for part of it"
+  fi
+else
+  say PASS links "Refs #$refs"
+fi
+
+# size and protected paths, from every page of the PR's files.
+if ! gh api "repos/$R/pulls/$pr/files" --paginate --jq '.[].filename' >"$TMPD/files" 2>"$TMPD/err"; then
+  say FAIL github "could not list the PR's files: $(head -1 "$TMPD/err")"
+else
+  limit="$(pol get size_warn.files --default 8)"
+  code=0
+  while IFS= read -r f; do
+    case "$f" in ''|*.md|docs/*) ;; *) code=$((code + 1)) ;; esac
+  done <"$TMPD/files"
+  if [ "$code" -gt "$limit" ]; then say WARN size "$code non-doc files (over $limit): reviews of large PRs run more rounds; split it"
+  else say PASS size "$code non-doc files"; fi
+  hit=""
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    while IFS= read -r f; do
+      # shellcheck disable=SC2053 # $a is a glob on purpose; `*` crosses `/`
+      if [[ $f == $a ]]; then hit="$hit$a"$'\n'; break; fi
+    done <"$TMPD/files"
+  done <<<"$(pol list size_warn.areas --default '')"
+  n="$(grep -c . <<<"$hit")"
+  if [ "$n" -gt 1 ]; then say WARN size "touches $n areas ($(grep . <<<"$hit" | paste -sd, - | sed 's/,/, /g')): one area per PR"; fi
+  hit=""
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    while IFS= read -r f; do
+      # shellcheck disable=SC2053 # a glob on purpose
+      if [[ $f == $a ]]; then hit="${hit:+$hit, }$f"; fi
+    done <"$TMPD/files"
+  done <<<"$(pol list protected_paths --default '')"
+  [ -n "$hit" ] && say WARN protected "touches protected paths ($hit): the owner reviews these"
+fi
+
+# prereview: the diff checks, run in a checkout without touching its working tree.
+pre="${PREREVIEW:-}"
+if [ -z "$pre" ]; then
+  for c in "$SKILL/../coderabbit-pre-review/bin/prereview" "$SKILL/pre-review/bin/prereview"; do
+    [ -x "$c" ] && { pre="$c"; break; }
+  done
+fi
+dir="${PREFLIGHT_GIT_DIR:-$PWD}"
+if [ -z "$pre" ] || [ ! -x "$pre" ]; then
+  say WARN prereview "skipped: prereview not found (set PREREVIEW)"
+elif ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+  say WARN prereview "skipped: $dir is not a git checkout (set PREFLIGHT_GIT_DIR)"
+else
+  if [ "${PREFLIGHT_FETCH:-1}" != 0 ]; then
+    git -C "$dir" fetch -q origin "$base" "pull/$pr/head" 2>/dev/null || say WARN prereview "git fetch of $base and the PR head failed"
+  fi
+  baseref="origin/$base"
+  git -C "$dir" rev-parse -q --verify "$baseref^{commit}" >/dev/null || baseref="$base"
+  if ! git -C "$dir" cat-file -e "$oid^{commit}" 2>/dev/null; then
+    say WARN prereview "skipped: head $oid is not in $dir"
+  elif ! git -C "$dir" rev-parse -q --verify "$baseref^{commit}" >/dev/null; then
+    say WARN prereview "skipped: no $base in $dir"
+  else
+    pout="$(cd "$dir" && PRBODY_FILE="$TMPD/body" MQ_POLICY="$policy" MQPOLICY="$MQP" "$pre" "$baseref" "$oid" 2>&1)"; rc=$?
+    while IFS= read -r line; do
+      case "$line" in
+        PASS\ *|WARN\ *|FAIL\ *) lvl="${line%% *}"; rest="${line#* }"
+          # `-:0 check: ok` carries no location
+          rest="${rest#-:0 }"; say "$lvl" prereview "$rest" ;;
+      esac
+    done <<<"$pout"
+    if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && ! grep -q '^FAIL ' <<<"$pout"; }; then
+      say FAIL prereview "exited $rc: $(tail -1 <<<"$pout")"
+    fi
+  fi
+fi
+
+if [ -n "$failed" ] && [ -n "$draft" ] && [ "$(jq -r .isDraft "$TMPD/pr.json")" = false ]; then
+  if gh pr ready "$pr" -R "$R" --undo >/dev/null 2>&1; then echo "INFO drafted: $pr failed preflight"
+  else say FAIL github "could not draft $pr"; fi
+fi
+[ -z "$failed" ]

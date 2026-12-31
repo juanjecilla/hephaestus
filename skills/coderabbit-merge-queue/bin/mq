@@ -56,6 +56,8 @@ launch() {
   run="$CACHE/$PROFILE-$ts-$$"
   mkdir "$run" || die "run copy $run already exists"
   cp -R "$SKILL/." "$run/" && rm -rf "$run/.git"
+  # preflight runs prereview from the sibling skill; freeze it with the rest.
+  [ -d "$SKILL/../coderabbit-pre-review" ] && cp -R "$SKILL/../coderabbit-pre-review" "$run/pre-review"
   printf '%s\n' "$@" >"$STATE/queue.steps"
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
   # detached, so the queue's own exit is not held up by a long run.

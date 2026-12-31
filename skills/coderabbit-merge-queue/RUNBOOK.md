@@ -39,6 +39,8 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
 | `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
+| `preflight failed: <check>: …` | Preflight (`MQ_PREFLIGHT=1`) refused the PR before its review; nothing was spent. The text after `preflight failed:` is the first FAIL line, and `queue.log` holds every `preflight …` line. Run `bin/preflight N` from `$RUN` to see them again. Fix each FAIL as its check says: `required-checks`/`policy-checks` as `CI failing`, `mergeable` as `merge conflict with base (no review spent)`, `threads` by replying to every root comment, `template`/`links` by editing the PR body (no push needed), `prereview` by fixing the named `path:line` (see the coderabbit-pre-review skill). `github` is a dropped network. Then restart from N. |
+| `preflight missing at <path>` | The queue runs from a copy without `bin/` (a hand-run copy of `extras/`). Restart with `mq start`, or set `PREFLIGHT`, or unset `MQ_PREFLIGHT`. |
 | `CI failing` | Read `gh run view <id> --log-failed` and grep for `e: `, `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
 | `rate limited` / `no review in N min` | A stated wait up to `RATE_RETRY_MAX` (900 s) was already sat out and asked once more, so this means a long wait or a second refusal. Nothing to fix; restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
 | `could not ask for the review` / `could not mark it ready` / `GitHub unreachable` | The network dropped (or the machine slept) while the queue talked to GitHub. Nothing was spent and no request was recorded. Restart from N. `NET_FAIL_MAX` (30) is how many failed reads a poll rides out. |
@@ -106,6 +108,8 @@ These apply to every fix above.
 - File an issue for anything valid but out of scope (`gh issue create`). Not as a way to avoid a valid fix: see **Round cap**.
 - Do not wait for CI or a review after the push. Reply, write the report and restart; the queue's own check wait covers a run still pending, and a red one stops before a review is spent. Keep tool output small (`--log-failed | tail`, `grep`).
 - If the profile sets `MIGRATION_DIR` and the PR adds a numbered migration whose number a merged or queued PR already takes on the base branch, renumber it to the next free number in the PR before any push, and say so in the reply. Do not renumber a migration that is already on the base branch.
+
+- Before the push, run the coderabbit-pre-review skill: `bin/prereview origin/$BASE_BRANCH` in `WORKTREE` must print no FAIL, and work through its `checklist.md` for the items the fix touched. A fix that adds a new finding spends the next round.
 
 **Ask, don't guess.** Return `needs-advice` **without pushing** when:
 - you would dispute a CodeRabbit finding;

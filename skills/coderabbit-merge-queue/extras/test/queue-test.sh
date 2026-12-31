@@ -678,6 +678,20 @@ mq_setup
 mkdir -p "$STATE_DIR"; printf 'status=done\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
 expect_has "mq status prints the verdict" "$("$MQ" status example-test 2>&1)" "DONE"
 
+# The Policy, Preflight and pre-review suites run in their own shells (they build their own fakes and git repos);
+# their counts are added to this one's.
+for suite in "$HERE/policy-preflight-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
+  [ -x "$suite" ] || { bad "suite $suite is missing"; continue; }
+  echo; basename "$suite"
+  sout="$("$suite" 2>&1)"; src=$?
+  sed -n '/^  FAIL /p' <<<"$sout"
+  p="$(sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\1/p' <<<"$sout")"
+  f="$(sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\2/p' <<<"$sout")"
+  echo "  $p passed, $f failed"
+  pass=$((pass + ${p:-0})); fail=$((fail + ${f:-0}))
+  [ "$src" -eq 0 ] || [ "${f:-0}" -gt 0 ] || bad "$(basename "$suite") exited $src"
+done
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
