@@ -77,12 +77,8 @@ reap_dead_queue() {
 }
 # queue_alive PID: PID is alive and is still the recorded queue (same start time, when the record
 # has one; a record from an older copy has none and falls back to the pid).
-queue_alive() {
-  local started
-  kill -0 "$1" 2>/dev/null || return 1
-  started="$(record_field started)"
-  [ -z "$started" ] || [ "$(proc_start "$1")" = "$started" ]
-}
+# Only a verified identity counts (_proc_is 0): this decides what gets signalled.
+queue_alive() { _proc_is "$1" "$(record_field started)"; }
 # stop_group PGID: freeze the group, TERM it, wait MQ_STOP_WAIT seconds (10), KILL what is left,
 # and return 1 if it is still not empty. A pid that never led a group has none: nothing to do.
 stop_group() {

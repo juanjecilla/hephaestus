@@ -6,8 +6,10 @@
 #   take_lock            the profile lock (docs/adr/0002). Returns 1 after LOCK_WAIT seconds.
 #                        Skips when MQ_LOCK_OWNER already holds it (a run calling mq).
 #   release_lock         releases the lock (and its agent record), only if this shell still owns it
+#                        and no agent it started is alive; else both stay and it returns 1
 #   proc_start PID       the process's start time (`ps -o lstart`, C locale, spaces squeezed);
 #                        empty when it is gone. A pid with another start time is another process.
+#   _proc_is PID START   the identity check built on it (see there): lock owner, agent, queue
 #   notify_user MSG      a line in $STATE/notify.log, then a desktop notification (osascript on
 #                        macOS, notify-send elsewhere) when one exists; never fails
 #   run_with_timeout S CMD…   runs CMD in a process group of its own; at S seconds sends TERM
@@ -31,51 +33,82 @@ load_profile() {
 
 proc_start() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }
 
-# The lock is a symlink whose target is the owner's token, `<pid>:<nonce>`. symlink(2) creates
-# it and its content in one step, so there is never a lock without an owner. The nonce makes a
-# token unique to one acquisition, so a reused pid never passes for an old owner.
+# _proc_is PID START: one identity check for every pid this skill records (the lock's owner, the
+# agent's group leader, the queue). 0: PID is alive with that start time (an empty START, from an
+# older record, checks the pid alone). 1: PID is gone, or is another process (a reused pid).
+# 2: PID is alive but ps could not read its start time. A holder treats 2 as alive (unverifiable
+# means held); anything that signals treats only 0 as the process it recorded.
+_proc_is() {
+  local now
+  kill -0 "$1" 2>/dev/null || return 1
+  [ -n "$2" ] || return 0
+  now="$(proc_start "$1")"
+  [ -n "$now" ] || return 2
+  [ "$now" = "$2" ]
+}
+
+# The lock is a symlink whose target is the owner's token, `<pid>:<nonce>@<start>`, start being
+# proc_start with `_` for its spaces. symlink(2) creates it and its content in one step, so there
+# is never a lock without an owner. The nonce makes a token unique to one acquisition; the start
+# time makes its pid an identity: a pid reused after a crash or a reboot is not the owner. A token
+# with no `@` (an older copy's) checks its pid alone.
 _lock_owner() { readlink "$LOCK" 2>/dev/null; }
-# A token is alive while its pid is, or while the agent its owner started is: an adapter KILLed
+_token_start() { case "$1" in *@*) local s="${1#*@}"; echo "${s//_/ }" ;; esac; }
+_owner_alive() { _proc_is "${1%%:*}" "$(_token_start "$1")"; [ $? -ne 1 ]; }
+# A token is alive while its owner is, or while the agent its owner started is: an adapter KILLed
 # outside its trap leaves its agent running in a group of its own, still working in the worktree.
-_token_alive() { kill -0 "${1%%:*}" 2>/dev/null || _agent_alive "$1"; }
+_token_alive() { _owner_alive "$1" || _agent_alive "$1"; }
 
 # The agent record, $STATE/run.agent: `<token> <pgid> <start time>`, written by the agent's group
-# leader itself before it execs the agent (_timeout_fallback with AGENT_RECORD set), so no agent
-# work happens unrecorded. _agent_alive TOKEN: the record names TOKEN and that group still has a
-# process. A live leader must have the recorded start time (else its pid was reused: the group is
-# gone, since a pid is never reused while a group with its id exists). A group whose leader is gone
-# cannot be checked that way and counts as alive: unverifiable means held, never signalled.
+# leader itself before it execs the agent (_agent_leader), so no agent work happens unrecorded.
+# _agent_alive TOKEN: the record names TOKEN and that group still has a process. A live leader must
+# be the recorded one (_proc_is; else its pid was reused: the group is gone, since a pid is never
+# reused while a group with its id exists). A group whose leader is gone cannot be checked that
+# way and counts as alive: unverifiable means held, never signalled.
 _agent_alive() {
   local t g s
   read -r t g s 2>/dev/null <"$AGENT_REC" || return 1
   [ "$t" = "$1" ] && [ -n "$g" ] || return 1
   kill -0 -- "-$g" 2>/dev/null || return 1
-  if kill -0 "$g" 2>/dev/null && [ "$(proc_start "$g")" != "$s" ]; then return 1; fi
-  return 0
+  _proc_is "$g" "$s"; [ $? -ne 1 ] || ! kill -0 "$g" 2>/dev/null
 }
-# _drop_agent_record TOKEN: removes the record only if it names TOKEN.
+# _drop_agent_record TOKEN: removes the record if it names TOKEN, and never while that group is
+# alive: then it returns 1 and the record stays. Every caller goes through this, so a live agent
+# always keeps its record, and with it the lock (_token_alive).
 _drop_agent_record() {
   local t
   read -r t _ 2>/dev/null <"$AGENT_REC" || return 0
-  [ "$t" = "$1" ] && rm -f "$AGENT_REC"
-  return 0
+  [ "$t" = "$1" ] || return 0
+  _agent_alive "$1" && return 1
+  rm -f "$AGENT_REC"
 }
 
-# Removes the lock only if its owner is still TOKEN, the dead one the caller saw. Breakers take
-# $LOCK.break first and check again inside it, so two contenders that saw the same dead owner
-# cannot both remove: the second sees the first one's replacement and leaves it. A break dir
-# older than a minute belongs to a breaker that died inside it, and is cleared.
+# $LOCK.break is the lock's mutex (a mkdir): whatever removes the lock or the agent record, and
+# the agent's leader between its record and its start, holds it, so none of them can interleave.
+# A mutex dir older than a minute belongs to a holder that died inside it, and is cleared.
+_mutex_try() {
+  mkdir "$LOCK.break" 2>/dev/null && return 0
+  find "$LOCK.break" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
+  return 1
+}
+# _mutex_enter: waits for the mutex, up to MQ_MUTEX_WAIT seconds (90, past the stale minute).
+_mutex_enter() {
+  local i
+  for i in $(seq 1 $(( ${MQ_MUTEX_WAIT:-90} * 10 ))); do _mutex_try && return 0; sleep 0.1; done
+  return 1
+}
+_mutex_leave() { rmdir "$LOCK.break" 2>/dev/null; return 0; }
+
+# Removes the lock only if its owner is still TOKEN, the dead one the caller saw, and nothing it
+# started is alive. Inside the mutex the owner is read again, so two contenders that saw the same
+# dead owner cannot both remove: the second sees the first one's replacement and leaves it.
 _break_stale() {
-  local token="$1" brk="$LOCK.break"
-  if ! mkdir "$brk" 2>/dev/null; then
-    find "$brk" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
-    return 1   # another breaker is at it: wait like any contender
-  fi
+  local token="$1"
+  _mutex_try || return 1   # another holder is at it: wait like any contender
   if [ "$(_lock_owner)" = "$token" ] && ! _token_alive "$token"; then
-    _drop_agent_record "$token"; rm -f "$LOCK"
+    _drop_agent_record "$token" && rm -f "$LOCK"
   fi
-  rmdir "$brk" 2>/dev/null
-  return 0
+  _mutex_leave
 }
 
 take_lock() {
@@ -83,8 +116,9 @@ take_lock() {
   if [ -n "${MQ_LOCK_OWNER:-}" ] && [ "$(_lock_owner)" = "$MQ_LOCK_OWNER" ]; then
     return 0
   fi
-  local token waited=0 owner
-  token="$$:$(date +%s).$RANDOM$RANDOM"
+  local token waited=0 owner start
+  start="$(proc_start $$)"
+  token="$$:$(date +%s).$RANDOM$RANDOM@${start// /_}"
   until ln -sn "$token" "$LOCK" 2>/dev/null; do
     owner="$(_lock_owner)"
     if [ -n "$owner" ] && ! _token_alive "$owner"; then
@@ -99,13 +133,20 @@ take_lock() {
   TOOK_LOCK=1
 }
 
-# Nobody else removes a lock whose owner is alive, so the check and the rm cannot be split by
-# a replacement.
+# The one way an owner lets go. Under the mutex: the lock goes only while it still names this
+# shell's token and the agent record, if any, could be dropped (its group is gone). While the
+# agent's group lives, lock and record both stay (returns 1); this shell is done with them, and
+# the next contender breaks the lock once that group is gone (_break_stale).
 release_lock() {
-  if [ -n "${TOOK_LOCK:-}" ]; then
-    if [ "$(_lock_owner)" = "${LOCK_TOKEN:-}" ]; then _drop_agent_record "$LOCK_TOKEN"; rm -f "$LOCK"; fi
-    TOOK_LOCK=
+  [ -n "${TOOK_LOCK:-}" ] || return 0
+  TOOK_LOCK=
+  local rc=0
+  _mutex_enter || return 1   # a stuck mutex: the lock stays, and goes stale with this shell
+  if [ "$(_lock_owner)" = "${LOCK_TOKEN:-}" ]; then
+    if _drop_agent_record "$LOCK_TOKEN"; then rm -f "$LOCK"; else rc=1; fi
   fi
+  _mutex_leave
+  return "$rc"
 }
 
 notify_user() {
@@ -119,6 +160,26 @@ notify_user() {
   return 0
 }
 
+# _agent_leader RECORD TOKEN LOCK CMD…: the agent's group leader, between its fork and CMD. Under
+# the mutex, so no release or break interleaves: a live agent already recorded (an earlier attempt
+# whose group outlived its caller) means no second one, and nothing is touched; else it writes
+# `<token> <its pgid> <its start time>`, renamed into place so a reader never sees half of it,
+# and starts CMD only while the lock still names TOKEN and that owner is alive. An owner KILLed
+# before the record landed, or a lock released or broken meanwhile, means CMD never starts, and
+# the record (this leader's own, nothing having run) goes.
+_agent_leader() {
+  local r="$1" t="$2" s ot; LOCK="$3"; AGENT_REC="$1"; shift 3
+  _mutex_enter || exit 70
+  if read -r ot _ 2>/dev/null <"$r" && _agent_alive "$ot"; then _mutex_leave; exit 70; fi
+  s="$(proc_start $$)"
+  if ! { printf '%s %s %s\n' "$t" "$$" "$s" >"$r.tmp.$$" && mv -f "$r.tmp.$$" "$r"; }; then
+    rm -f "$r.tmp.$$"; _mutex_leave; exit 70
+  fi
+  if [ "$(_lock_owner)" != "$t" ] || ! _owner_alive "$t"; then rm -f "$r"; _mutex_leave; exit 70; fi
+  _mutex_leave
+  exec "$@"
+}
+
 # Not timeout(1): it returns as soon as the command it started exits, so a descendant that ignores
 # TERM outlives it and keeps the worktree after the lock is released; and it reports an outside
 # KILL as 137 like its own, so a crash would pass for a timeout.
@@ -127,27 +188,19 @@ run_with_timeout() { _timeout_fallback "$@"; }
 # The command runs as the leader of its own process group (job control). The watcher signals that
 # whole group at the deadline. Whenever the leader exits, the group is supervised until it is
 # empty: TERM, then KILL after the grace, so no child it started outlives the call.
-# With AGENT_RECORD and LOCK_TOKEN set (shell variables, not exported), the leader first writes
-# the agent record (`<token> <its pid> <its start time>`, see _agent_alive), then execs CMD.
+# With AGENT_RECORD and LOCK_TOKEN set (shell variables, not exported), the leader is
+# _agent_leader: it records itself in the agent record before CMD runs.
 _timeout_fallback() {
   local secs="$1"; shift
   local grace="${MQ_KILL_GRACE:-30}" flag pid watcher rc
   flag="$(mktemp)"
   set -m
   if [ -n "${AGENT_RECORD:-}" ] && [ -n "${LOCK_TOKEN:-}" ]; then
-    # bash -c: $$ is the leader's own pid there (bash 3.2 has no BASHPID). The record is
-    # renamed into place, so a reader never sees half of it. Then the lock's owner must still be
-    # alive: one KILLed before the record landed may have had its lock broken already (a breaker
-    # checks the pid, then the record; this checks them the other way round), so the agent does
-    # not start, and the record goes.
-    bash -c 'r=$1 t=$2; shift 2
-      s="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | tr -s " " | sed "s/^ //; s/ \$//")"
-      printf "%s %s %s\n" "$t" "$$" "$s" >"$r.tmp.$$" && mv -f "$r.tmp.$$" "$r" || exit 70
-      if ! kill -0 "${t%%:*}" 2>/dev/null; then
-        read -r rt _ 2>/dev/null <"$r" && [ "$rt" = "$t" ] && rm -f "$r"
-        exit 70
-      fi
-      exec "$@"' _ "$AGENT_RECORD" "$LOCK_TOKEN" "$@" & pid=$!
+    # bash -c, so $$ is the leader's own pid (bash 3.2 has no BASHPID); it gets the functions it
+    # needs by value, since nothing here is exported.
+    bash -c "$(declare -f proc_start _proc_is _token_start _owner_alive _lock_owner _agent_alive \
+      _mutex_try _mutex_enter _mutex_leave _agent_leader)
+      _agent_leader \"\$@\"" _ "$AGENT_RECORD" "$LOCK_TOKEN" "$LOCK" "$@" & pid=$!
   else
     "$@" & pid=$!
   fi

@@ -27,20 +27,31 @@ signal arrived, which started an agent Run nobody asked for.
 ### The lock
 
 - The lock is a **symlink**, `$STATE/run.lock`, whose target is the owner's **token**,
-  `<pid>:<nonce>`. `ln -s` is one `symlink(2)` call, so the lock and its owner appear together:
-  there is no ownerless state to recover. The nonce makes a token unique to one acquisition.
+  `<pid>:<nonce>@<start>`, `<start>` being the owner's start time (`proc_start`, `_` for its
+  spaces). `ln -s` is one `symlink(2)` call, so the lock and its owner appear together: there is
+  no ownerless state to recover. The nonce makes a token unique to one acquisition; the start
+  time makes the pid an **identity**, so a pid that a crash or a reboot handed to another process
+  is not the owner. A token without `@` (an older copy's) checks its pid alone, so old and new
+  copies still read each other's locks.
+- **One identity check**, `_proc_is PID START` in `mqlib.sh`, serves the lock's owner, the agent's
+  group leader and `mq`'s queue record: alive with that start time; gone or another start time
+  is not the process. When `ps` cannot read a live pid's start time, a holder counts it as alive
+  (unverifiable means held) and anything that signals counts it as not proven.
 - **Acquire**: `ln -sn <token> run.lock`. On failure, read the owner. A live owner means wait (one
   second, up to `LOCK_WAIT`, then fail).
-- **Break a stale lock** (its pid is gone) only under a breaker sub-lock, `run.lock.break` (a
-  `mkdir`). Inside it, read the owner **again** and remove the lock only if it is still the dead
-  token the contender saw. A contender that saw the same dead owner but comes second finds the
+- **Break a stale lock** (its owner is gone and no agent it started lives) only under the lock's
+  mutex, `run.lock.break` (a `mkdir`). Inside it, read the owner **again** and remove the lock
+  only if it is still the dead token the contender saw. A contender that saw the same dead owner but comes second finds the
   first contender's live token and leaves it. Acquisition itself never removes anything.
-- A breaker holds `run.lock.break` for a few milliseconds. A break directory older than a minute
-  belongs to a breaker that died inside it and is removed. The residual risk is a breaker paused
-  for more than a minute between its two reads, which we accept.
-- **Release** removes the lock only if its target is still this shell's token. Only a breaker
-  removes someone else's lock, and only when that owner is dead, so a live owner's check and
-  `rm` cannot be split by a replacement.
+- The mutex is held for a few milliseconds by whatever removes the lock or the agent record
+  (a breaker, a release) and by the agent's leader between writing its record and starting the
+  agent, so none of them interleave. A mutex directory older than a minute belongs to a holder
+  that died inside it and is removed. The residual risk is a holder paused for more than a minute
+  inside it, which we accept.
+- **Release** (`release_lock`, the only way an owner lets go, its EXIT trap included) removes the
+  lock only if its target is still this shell's token **and** the agent record naming that token
+  can be dropped. Only a breaker removes someone else's lock, and only when that owner is dead,
+  so a live owner's check and `rm` cannot be split by a replacement.
 - **Re-entry**: a Run exports `MQ_LOCK_OWNER=<token>`, and a `take_lock` whose lock already
   carries that token returns at once. This is how the `mq` a Run calls avoids waiting on its own
   lock.
@@ -54,7 +65,14 @@ signal arrived, which started an agent Run nobody asked for.
   be checked that way and counts as alive: unverifiable means held, and nothing signals it. The
   dead adapter's `run_with_timeout` watcher is a separate process and still ends the agent at its
   deadline; if that watcher died too, the waiters skip after `LOCK_WAIT` and notify the person.
-  Release and a breaker remove the record only when it names their token.
+- **A live agent keeps its record, and the record keeps the lock.** `_drop_agent_record`, which
+  every caller goes through, removes the record only when it names the caller's token and that
+  group is gone. So an adapter whose EXIT trap runs while the agent lives (it was TERMed, or an
+  outside KILL ended only the subshell supervising the agent) releases nothing: the lock and the
+  record stay, the adapter BLOCKs instead of starting another attempt, and the next event waits
+  until the group is gone and then breaks the lock as stale. The leader, under the mutex, also
+  refuses to start while a live agent is already recorded, so a single record always names the
+  one agent that may be running.
 
 ### Registration
 
@@ -96,9 +114,10 @@ would be signalled; a start time cannot be checked for a leader that is gone.
 
 | Area | Invariant | Where |
 |---|---|---|
-| Lock ownership | The lock is free only when its owner's pid is gone **and** no agent group recorded against its token is alive (or unverifiable). Nothing removes a live owner's lock; only its owner or a breaker under `run.lock.break` removes it. | `mqlib.sh` `_token_alive`, `_break_stale`, `release_lock` |
-| Lock ownership | The agent's group is recorded by its own leader before the agent runs, and the leader then starts the agent only if the lock's owner is still alive (a breaker reads pid then record, the leader record then pid); the record is removed only once that group is gone, or by the token it names. | `_timeout_fallback`, `run.sh` |
-| Saved before a reset | Before `reset --hard`: branch, status, diff against HEAD, the staged diff, every untracked file's contents, and whatever sits at a path HEAD tracks but the index deleted (ignored files included). A failed save, or a failed abort, resets nothing. Other ignored files are never written by the reset. | `run.sh` `save_worktree`, `recover_worktree` |
+| Process identity | A recorded process is a pid **and** its start time, checked in one place; a reused pid is never the owner, the agent or the queue. Unverifiable (`ps` fails on a live pid) means held for a lock, not proven for a signal. | `mqlib.sh` `proc_start`, `_proc_is` |
+| Lock ownership | The lock is free only when its owner is gone (by identity) **and** no agent group recorded against its token is alive (or unverifiable). Nothing removes a live owner's lock; only its owner or a breaker, under the mutex `run.lock.break`, removes it. | `mqlib.sh` `_token_alive`, `_break_stale`, `release_lock` |
+| Lock ownership | The agent's group is recorded by its own leader before the agent runs, under the mutex; the leader starts the agent only while the lock still names its token and that owner is alive, and never while another recorded agent lives. The record is removed only by the token it names and only once that group is gone (`_drop_agent_record`), and while it stays no release removes the lock, whoever calls it (normal exit, EXIT trap after a signal, an interrupted supervisor). | `_agent_leader`, `_drop_agent_record`, `release_lock`, `run.sh` |
+| Saved before a reset | Before `reset --hard`: branch, status, diff against HEAD, the staged diff, every untracked file's contents, and whatever obstructs a path HEAD tracks that the index or the working tree deleted or retyped: a file or directory at that path, or a file at one of its parents (ignored ones included). A failed save, or a failed abort, resets nothing. Other ignored files are never written by the reset. | `run.sh` `save_worktree`, `recover_worktree` |
 | Saved before a checkout | The checkout never writes over an ignored file (`--no-overwrite-ignore`); a refusal is BLOCKED with the file in place. A person's worktree is never reset for plain edits. | `run.sh` `setup_worktree` |
 | Verified before a kill | A recorded queue pid is signalled only while it is alive with the recorded start time, or, dead, through its own group. A reused pid is never signalled. | `status.sh`, `mq` `queue_alive`, `reap_dead_queue` |
 | Verified before a resolve | No `@coderabbitai resolve` while a CodeRabbit root comment has no reply; a count that could not be read is an error, never 0. The runbook adds: each reply really answers its finding, and the review body has none open. | `extras/unanswered.sh`, `queue.sh`, `fullreview.sh`, `RUNBOOK.md` Before a resolve |
@@ -126,5 +145,7 @@ would be signalled; a start time cannot be checked for a leader that is gone.
   Start no new queue while a queue from before this change is running on the same profile.
 - The tests exercise each part deterministically: two contenders on one dead owner (with a pause
   between seeing it and breaking it, `MQ_LOCK_BREAK_PAUSE`), release after a takeover, a dead
-  breaker, two `mq start`s against a queue slow to register, a queue that dies before it
-  registers, and a queue whose child's death would run its failure branch.
+  breaker, a lock whose pid now belongs to another process, a release (and an adapter whose
+  supervising subshell was KILLed) while the agent's group lives, two `mq start`s against a
+  queue slow to register, a queue that dies before it registers, and a queue whose child's death
+  would run its failure branch.

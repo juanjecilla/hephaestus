@@ -630,6 +630,27 @@ expect "an ignored file where the base now tracks one blocks the checkout instea
 expect_has "and the BLOCKED says why" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "would be overwritten"
 export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
+echo "adapter: an ignored directory or file in the way of a tracked path is kept"
+mq_setup; conflict_repo
+( cd "$FAKE_DIR/main" && mkdir d && echo x >d/x && "${G[@]}" add d/x && "${G[@]}" commit -qm d && "${G[@]}" push -q origin develop )
+export REPO_DIR="$FAKE_DIR/main"; unset MQ_WORKTREE WORKTREE
+OLD_HOME="$HOME"; export HOME="$FAKE_DIR/home"
+own_wt="$HOME/.cache/mq/worktrees/mq-test"
+stop_event "STOP 34: CI failing" "34"
+excl="$(git -C "$own_wt" rev-parse --path-format=absolute --git-path info/exclude)"; mkdir -p "$(dirname "$excl")"
+# HEAD and the index still track file f and d/x; the working tree has an ignored directory at f
+# and an ignored file at d. No index deletion: only the working tree changed.
+rm "$own_wt/f"; mkdir "$own_wt/f"; echo important >"$own_wt/f/important"; echo f >>"$excl"
+rm -r "$own_wt/d"; echo d-file >"$own_wt/d"; echo d >>"$excl"
+expect "the setup: both tracked paths read as deleted, nothing staged" "$(git -C "$own_wt" status --porcelain --untracked-files=all | tr '\n' ' ')" " D d/x  D f "
+stop_event "STOP 34: CI failing" "34"
+saved="$(find "$STATE_DIR/interrupted" -name head-paths.list 2>/dev/null | head -1)"
+expect "an ignored directory at a path HEAD tracks as a file is saved before the reset" "$(cat "$(dirname "$saved")/head-paths/f/important" 2>/dev/null)" "important"
+expect "an ignored file at a parent of a path HEAD tracks is saved too" "$(cat "$(dirname "$saved")/head-paths/d" 2>/dev/null)" "d-file"
+expect "both are listed" "$(tr '\n' ' ' <"$saved" 2>/dev/null)" "d f "
+expect "the reset then put HEAD's copies back, and the run went on" "$(cat "$own_wt/f" "$own_wt/d/x" 2>/dev/null | tr '\n' ' ')$(claude_calls)" "other x 2"
+export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
 echo "adapter: an abort that fails blocks before any reset"
 mq_setup; conflict_repo
 export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/abort-wt"
@@ -752,6 +773,19 @@ stop_event "STOP 51: CI failing"
 expect "a lock whose owner is gone is stale and taken" "$(claude_calls)" "1"
 expect_none "and released after the run" "$STATE_DIR/run.lock"
 
+# lstart_token PID: the start time as a lock token carries it
+lstart_token() { LC_ALL=C ps -o lstart= -p "$1" | tr -s ' ' | sed 's/^ //; s/ $//' | tr ' ' _; }
+mq_setup
+sleep 60 & live=$!
+ln -s "$live:reused@Sat_Jan_1_00:00:00_2000" "$STATE_DIR/run.lock"
+stop_event "STOP 54: CI failing"
+expect "a lock whose pid now belongs to another process (another start time) is stale and taken" "$(claude_calls)" "1"
+expect "and that process is never signalled" "$(kill -0 "$live" 2>/dev/null && echo alive || echo gone)" "alive"
+ln -s "$live:same@$(lstart_token "$live")" "$STATE_DIR/run.lock"
+LOCK_WAIT=1 "$ADAPTER" mq-test "STOP 55: CI failing" </dev/null >/dev/null 2>&1; rc=$?
+expect "a lock whose owner has the recorded start time is held (skip, 75)" "$rc:$(claude_calls)" "75:1"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null; rm -f "$STATE_DIR/run.lock"
+
 echo "adapter: two events never run at once"
 mq_setup; export FAKE_CLAUDE_SLEEP=1
 "$ADAPTER" mq-test "manual" </dev/null & a=$!
@@ -769,6 +803,23 @@ kill -KILL "$a"; wait "$a" 2>/dev/null   # the adapter only: no EXIT trap, its a
 "$ADAPTER" mq-test manual </dev/null
 expect "the next event waits for the orphaned agent instead of starting a second one" "$(tr '\n' ' ' <"$FAKE_DIR/overlap.log")" "start end start end "
 expect_none "and the agent record is gone once both are done" "$STATE_DIR/run.agent"
+expect_none "with the lock" "$STATE_DIR/run.lock"
+unset FAKE_CLAUDE_SLEEP
+
+echo "adapter: a run interrupted while its agent lives on keeps the lock (paired probe)"
+mq_setup; export FAKE_CLAUDE_SLEEP=3
+"$ADAPTER" mq-test manual </dev/null & a=$!
+wait_for "$FAKE_DIR/overlap.log" "start" >/dev/null
+lead="$(cut -d' ' -f2 "$STATE_DIR/run.agent")"
+kill -KILL "$(ps -o ppid= -p "$lead" | tr -d ' ')"   # only the subshell running run_with_timeout
+wait "$a"
+expect "the adapter finished while its agent lives on" "$(kill -0 -- "-$lead" 2>/dev/null && echo alive || echo gone)" "alive"
+expect "the agent record stays" "$(cut -d' ' -f2 "$STATE_DIR/run.agent" 2>/dev/null)" "$lead"
+expect "and so does the lock, past the adapter's exit" "$(readlink "$STATE_DIR/run.lock" | cut -d: -f1)" "$a"
+expect_has "the event is BLOCKED as interrupted" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "while its agent kept running"
+"$ADAPTER" mq-test manual </dev/null
+expect "the next event waits for that agent instead of starting a second one" "$(tr '\n' ' ' <"$FAKE_DIR/overlap.log")" "start end start end "
+expect_none "and the record is gone once both are done" "$STATE_DIR/run.agent"
 expect_none "with the lock" "$STATE_DIR/run.lock"
 unset FAKE_CLAUDE_SLEEP
 
@@ -796,6 +847,21 @@ bash -c '. "$1"; load_profile mq-test; LOCK_TOKEN=999999:gone AGENT_RECORD="$AGE
 expect "an agent whose adapter died before its record landed does not start" "$rc" "70"
 expect_none "it never ran" "$FAKE_DIR/ran"
 expect_none "and leaves no record behind" "$STATE_DIR/run.agent"
+
+echo "mqlib: release keeps the lock and the record while the agent's group lives"
+mq_setup
+bash -c '. "$1"; load_profile mq-test; take_lock; AGENT_RECORD="$AGENT_REC"
+  _timeout_fallback 20 sleep 3 >/dev/null 2>&1 &
+  for _ in $(seq 1 50); do [ -s "$AGENT_REC" ] && break; sleep 0.1; done
+  release_lock; echo "release=$?"' _ "$LIB" >"$FAKE_DIR/rel"
+expect "release refuses while the agent's group lives" "$(cat "$FAKE_DIR/rel")" "release=1"
+expect "the lock stays" "$([ -L "$STATE_DIR/run.lock" ] && echo held || echo gone)" "held"
+expect "the record names its token" "$(cut -d' ' -f1 "$STATE_DIR/run.agent" 2>/dev/null)" "$(readlink "$STATE_DIR/run.lock")"
+LOCK_WAIT=1 holder X 0
+expect "a contender cannot take it while that group lives, though its owner is gone" "$(cat "$FAKE_DIR/lock.log")" "nolock X"
+LOCK_WAIT=10 holder Y 0
+expect "once the group is gone the lock is stale and taken" "$(tail -2 "$FAKE_DIR/lock.log" | tr '\n' ' ')" "start Y end Y "
+expect_none "and the record went with it" "$STATE_DIR/run.agent"
 
 echo "mqlib: the lock (docs/adr/0002)"
 mq_setup

@@ -39,8 +39,10 @@ block() { # text: write BLOCKED for a person, tell them, and stop
 
 # Only one run per profile at a time: a second event waits for the first (LOCK_WAIT). The lock
 # stays held while this adapter lives or the agent it starts does: the agent's group leader writes
-# $STATE/run.agent before the agent starts, so an adapter KILLed past its EXIT trap leaves a lock
-# that the next event waits on until that agent's group is gone (mqlib.sh, docs/adr/0002).
+# $STATE/run.agent before the agent starts, and release_lock (this EXIT trap included) keeps both
+# while that group lives. So an adapter KILLed past its trap, or one whose run was interrupted
+# while the agent went on, leaves a lock the next event waits on until the group is gone
+# (mqlib.sh, docs/adr/0002).
 unset MQ_LOCK_OWNER
 if ! take_lock; then
   echo "run.sh: the $PROFILE lock is held; $EVENT skipped" >&2
@@ -169,9 +171,10 @@ own_checkout() {
 # The save goes to $STATE/interrupted/<time>/: branch, status, diff.patch against HEAD, index.patch
 # for the staged changes (a staged change whose working file was put back to HEAD is in no diff
 # against HEAD), the untracked list and a copy of each untracked file under untracked-files/, and
-# under head-paths/ whatever sits at a path HEAD tracks but the index deleted (the list in
-# head-paths.list): the reset writes HEAD's copy there, and an ignored file at such a path is in
-# no other list. Other ignored files (build output) are never written by the reset and stay.
+# under head-paths/ whatever obstructs a path HEAD tracks that the working tree deleted or turned
+# into another type (the list in head-paths.list): a directory or a file at that path, or a file
+# at one of its parents. The reset removes it to write HEAD's copy, and an ignored one is in no
+# other list. Other ignored files (build output) are never written by the reset and stay.
 # A failed save, or an abort that fails (its stderr goes to abort.err), returns before anything is
 # reset, so the event is BLOCKED with the worktree as it was. Nothing uses git stash, which the
 # worktree shares with the main checkout. COPY_FILES are the adapter's own copies: never dirt.
@@ -232,18 +235,36 @@ save_worktree() {
     && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
-    && git -C "$WT" diff --cached --no-renames --name-only -z --diff-filter=D HEAD -- "$@" >"$dir/head-paths.z" \
+    && git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT HEAD -- "$@" >"$dir/head-paths.z" \
     || return 1
   while IFS= read -r -d '' f; do
     mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
   done <"$dir/untracked.z"
   : >"$dir/head-paths.list" || return 1
   while IFS= read -r -d '' f; do
-    [ -e "$WT/$f" ] || [ -L "$WT/$f" ] || continue
+    f="$(obstruction "$f")" || continue
+    [ -e "$dir/head-paths/$f" ] || [ -L "$dir/head-paths/$f" ] && continue   # saved already
     printf '%s\n' "$f" >>"$dir/head-paths.list" \
       && mkdir -p "$dir/head-paths/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/head-paths/$f" || return 1
   done <"$dir/head-paths.z"
   rm -f "$dir/untracked.z" "$dir/head-paths.z"
+}
+# obstruction PATH: for a path HEAD tracks that is deleted or of another type in the working tree,
+# prints what the reset would remove to write it back: a non-directory at one of its parents, or
+# whatever sits at PATH itself (a directory, a symlink, a file the index no longer tracks). Fails
+# when nothing is in the way.
+obstruction() {
+  local p="$1" at="" rest="$1" c
+  while :; do
+    c="${rest%%/*}"; at="${at:+$at/}$c"
+    if [ "$at" = "$p" ]; then
+      [ -e "$WT/$at" ] || [ -L "$WT/$at" ] || return 1
+      printf '%s\n' "$at"; return 0
+    fi
+    if [ -L "$WT/$at" ] || { [ -e "$WT/$at" ] && [ ! -d "$WT/$at" ]; }; then printf '%s\n' "$at"; return 0; fi
+    [ -d "$WT/$at" ] || return 1
+    rest="${rest#*/}"
+  done
 }
 if ! wt_err="$(setup_worktree)"; then
   block "the $EVENT run could not prepare its worktree: $(tr '\n' ' ' <<<"$wt_err" | cut -c1-300). Options: (a) fix the checkout (REPO_DIR, MQ_WORKTREE), then mq answer $PROFILE \"retry\"; (b) handle the event by hand."
@@ -291,7 +312,14 @@ Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_
       --model "$model" --settings "$SETTINGS" --setting-sources "" --strict-mcp-config \
       --permission-mode dontAsk --no-session-persistence ) >>"$STATE/runs.out" 2>&1
   rc=$?
-  _drop_agent_record "$LOCK_TOKEN"   # run_with_timeout returns only once the agent's group is gone
+  # run_with_timeout returns once the agent's group is gone, unless something KILLed the subshell
+  # running it: then the group may live on, and _drop_agent_record keeps its record (and with it
+  # the lock, past this adapter's exit) until it is gone. Nothing else may start meanwhile.
+  if ! _drop_agent_record "$LOCK_TOKEN"; then
+    block "the $EVENT run ($model) was interrupted (exit $rc) while its agent kept running; the lock stays held until that agent's process group ($(cut -d' ' -f2 "$AGENT_REC" 2>/dev/null)) exits, and nothing was restarted"
+    outcome=error; log_run "$attempt" "$model" "$outcome"
+    break
+  fi
 
   section="$(tail -n +"$((mark + 1))" "$STATE_MD")"
   field() { sed -n "s/^$1: *//p" <<<"$section" | head -1; }
