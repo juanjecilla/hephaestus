@@ -40,7 +40,7 @@ item is what that study saw.
 ## Landing pages, store listings and copy
 
 18. When a user-visible feature changes, update every listing and every locale in the same PR; why: one locale or one store updated alone was raised again in later rounds.
-19. Keep every store text under its character limit, counted in characters; why: an accented translation can pass a byte count and still fail the store's limit, or the reverse.
+19. Measure every locale's store text against its character limit, counted in characters; why: a translated description ran past the store's limit because only the source text was measured, and a byte count rejects accented text that is within it.
 20. Make copy claim only what the app does, and update the privacy policy when a new host or data flow appears; why: marketing claims and privacy wording were checked against the code by the reviewer.
 
 ## Comments, KDoc and PR text

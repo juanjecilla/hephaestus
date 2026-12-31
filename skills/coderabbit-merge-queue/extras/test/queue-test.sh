@@ -636,6 +636,7 @@ expect_has "the notify hook names the frozen adapter" "$(cat "$STATE_DIR/notify.
 expect "the queue finishes and its done line runs an agent (haiku)" "$(wait_for "$STATE_DIR/runs.log" "event=done" && echo yes)" "yes"
 expect_has "the done run's line is in runs.log" "$(cat "$STATE_DIR/runs.log")" "event=done"
 expect "a run copy was made under the cache, never over an old one" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name "example-test-*" 2>/dev/null | wc -l | tr -d ' ')" "1"
+expect "and the pre-review skill is frozen into it, for preflight" "$(find "$FAKE_DIR/cache"/example-test-*/pre-review/bin -name prereview 2>/dev/null | wc -l | tr -d ' ')" "1"
 
 mq_setup
 printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$$" >"$FAKE_DIR/.rec" && mkdir -p "$STATE_DIR" && cp "$FAKE_DIR/.rec" "$STATE_DIR/last-exit"
@@ -681,7 +682,11 @@ expect_has "mq status prints the verdict" "$("$MQ" status example-test 2>&1)" "D
 # The Policy, Preflight and pre-review suites run in their own shells (they build their own fakes and git repos);
 # their counts are added to this one's.
 for suite in "$HERE/policy-preflight-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
-  [ -x "$suite" ] || { bad "suite $suite is missing"; continue; }
+  if [ ! -x "$suite" ]; then
+    # The pre-review skill is a sibling; a copy of this skill alone has no such suite, and that is not a failure.
+    case "$suite" in */coderabbit-pre-review/*) echo; echo "  skipped: coderabbit-pre-review is not installed beside this skill"; continue ;; esac
+    bad "suite $suite is missing"; continue
+  fi
   echo; basename "$suite"
   sout="$("$suite" 2>&1)"; src=$?
   sed -n '/^  FAIL /p' <<<"$sout"

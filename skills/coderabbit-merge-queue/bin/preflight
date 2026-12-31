@@ -11,7 +11,8 @@
 # The Policy is read from the PR's BASE branch, never its head, so a PR cannot loosen its own gate.
 # Env: REPO (owner/name, else the cwd's)
 #      MQ_POLICY          a Policy file to use instead of the base branch's (an empty file means the defaults)
-#      PREFLIGHT_GIT_DIR  checkout to run prereview in (default: the cwd); not a git repo: prereview is skipped
+#      PREFLIGHT_GIT_DIR  checkout to run prereview in (default: the Profile's REPO_DIR, else the cwd); not a git
+#                         repo: prereview is skipped
 #      PREFLIGHT_FETCH    0 to skip `git fetch` of the head and base (default 1)
 #      PREREVIEW          path to prereview (default: beside this skill, or a copy under the run directory)
 set -u
@@ -184,7 +185,7 @@ if [ -z "$pre" ]; then
     [ -x "$c" ] && { pre="$c"; break; }
   done
 fi
-dir="${PREFLIGHT_GIT_DIR:-$PWD}"
+dir="${PREFLIGHT_GIT_DIR:-${REPO_DIR:-$PWD}}"
 if [ -z "$pre" ] || [ ! -x "$pre" ]; then
   say WARN prereview "skipped: prereview not found (set PREREVIEW)"
 elif ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then

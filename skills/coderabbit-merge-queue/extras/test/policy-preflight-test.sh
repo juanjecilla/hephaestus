@@ -9,7 +9,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; X="$(dirname "$HERE")"; SKILL="$(dirname 
 MQP="$SKILL/bin/mqpolicy"; PF="$SKILL/bin/preflight"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com \
   GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
-unset MQ_POLICY MQ_PREFLIGHT PREFLIGHT PREREVIEW PREFLIGHT_GIT_DIR
+unset MQ_POLICY MQ_PREFLIGHT PREFLIGHT PREREVIEW PREFLIGHT_GIT_DIR REPO_DIR
 pass=0; fail=0
 ok()   { pass=$((pass + 1)); echo "  ok   $1"; }
 bad()  { fail=$((fail + 1)); echo "  FAIL $1"; }
@@ -164,6 +164,8 @@ prj 1 "$(git -C "$G" rev-parse HEAD)" main "Refs #5" MERGEABLE false
 expect_has "--draft-on-fail drafts a ready PR that fails" "$(pf --draft-on-fail 1)" "INFO drafted: 1 failed preflight"
 expect_has "with gh pr ready --undo" "$(cat "$FAKE_DIR/log")" "pr ready 1 -R o/r --undo"
 
+setup; unset PREFLIGHT_GIT_DIR
+expect_has "with no PREFLIGHT_GIT_DIR, the Profile's REPO_DIR is the checkout" "$(cd / && REPO_DIR="$G" pf 1)" "PASS prereview: shell-tooling: ok"
 setup; export PREFLIGHT_GIT_DIR=/
 expect_has "no checkout skips prereview with a WARN, not a FAIL" "$(pf 1)" "WARN prereview: skipped: / is not a git checkout"
 setup; prj 1 0123456789abcdef0123456789abcdef01234567 main "Refs #5"

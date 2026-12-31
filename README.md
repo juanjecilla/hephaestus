@@ -57,7 +57,7 @@ Claude Code:
 ```
 *Checked 2026-11-21: both lines install v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes.*
 
-Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
+Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, and the pair `coderabbit-merge-queue` / `coderabbit-pre-review`: the queue's Preflight runs `prereview`, and `prereview` reads the Policy with the queue's `bin/mqpolicy` (without it, it runs its default checks). Copy both.
 
 Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight and pre-review suites too).
 
