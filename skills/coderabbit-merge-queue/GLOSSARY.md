@@ -28,8 +28,18 @@ An earlier Stop on the same PR. The first Stop has no strikes; the Run that hand
 model. A PR that keeps stopping accumulates strikes, and the strong model takes over from the second.
 
 **Profile**
-The settings for one repository's queue: its base branch, merge flags, bot policy, build commands and
-files to copy into a worktree. One file per repo, kept outside the skill.
+The settings for one repository's queue on one machine: its base branch, merge flags, bot policy, build commands
+and files to copy into a worktree. One file per repo, kept outside the skill. Distinct from the committed Policy.
+
+**Policy**
+The committed, per-repository file `.merge-queue/config.yml`. It holds the required checks, the preflight
+checks, the round cap, the bot policy, the login allow-list and the protected paths. It travels with the
+repository, so every machine and every person applies the same rules. Distinct from the machine-local Profile.
+Schema: [policy.example.yml](policy.example.yml); read with `bin/mqpolicy`.
+
+**Preflight**
+A deterministic gate that runs before any review is requested. A PR that fails Preflight is not sent to
+CodeRabbit. `bin/preflight PR`; `nextpr.sh` runs it when `MQ_PREFLIGHT=1`.
 
 **Blocked**
 A state in which no run will act until a person answers: the Run wrote a question into the state, the

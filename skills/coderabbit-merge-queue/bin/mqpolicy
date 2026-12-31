@@ -1,0 +1,201 @@
+#!/bin/bash
+# mqpolicy: read the repository's Policy (.merge-queue/config.yml) without yq or PyYAML.
+#   mqpolicy get  KEY [--default V]   print one value; KEY is dotted (size_warn.files). A scalar prints raw,
+#                                     true/false as such; a map or list prints as compact JSON.
+#   mqpolicy list KEY                 print a list one item per line: scalars raw, maps as compact JSON
+#   mqpolicy json                     print the whole Policy as JSON
+# Options (before the command): --file F   read F instead of the default location.
+# Location: --file, else $MQ_POLICY, else <git toplevel of the cwd>/.merge-queue/config.yml.
+# A missing file reads as an empty Policy, so every key falls back to its --default.
+# Exit: 0 found; 1 key missing and no --default; 2 bad usage or a file outside the YAML subset.
+# The subset (see policy.example.yml): nested maps, block lists of scalars or maps, flow lists [a, b],
+# plain/single/double-quoted scalars, true/false/null, integers, and # comments. Anchors, block scalars
+# (| and >), multi-document files and flow maps are refused with exit 2, never guessed at.
+set -u
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --file) [ $# -ge 2 ] || usage; file="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+key=""; default=""; has_default=""
+case "$cmd" in
+  get|list) [ $# -ge 1 ] || usage; key="$1"; shift ;;
+  json) ;;
+  *) usage ;;
+esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --default) [ $# -ge 2 ] || usage; default="$2"; has_default=1; shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+if [ -z "$file" ]; then
+  if [ -n "${MQ_POLICY:-}" ]; then file="$MQ_POLICY"
+  else
+    top="$(git rev-parse --show-toplevel 2>/dev/null)" && file="$top/.merge-queue/config.yml"
+  fi
+fi
+
+# YAML subset -> JSON. Strict: anything it does not understand is an error, not a silent default.
+# shellcheck disable=SC2016 # python source, not shell
+prog='
+import json, re, sys
+
+def fail(n, msg):
+    sys.stderr.write("mqpolicy: line %d: %s\n" % (n, msg)); sys.exit(2)
+
+def strip_comment(s):
+    out, q = [], None
+    for i, c in enumerate(s):
+        if q:
+            out.append(c)
+            if c == q: q = None
+        elif c in "\"\x27":
+            q = c; out.append(c)
+        elif c == "#" and (i == 0 or s[i - 1] in " \t"):
+            break
+        else:
+            out.append(c)
+    return "".join(out).rstrip()
+
+def split_flow(s, n):
+    items, cur, q = [], [], None
+    for c in s:
+        if q:
+            cur.append(c)
+            if c == q: q = None
+        elif c in "\"\x27":
+            q = c; cur.append(c)
+        elif c == ",":
+            items.append("".join(cur)); cur = []
+        elif c in "[]{}":
+            fail(n, "nested flow collections are outside the subset")
+        else:
+            cur.append(c)
+    if q: fail(n, "unterminated quote")
+    last = "".join(cur)
+    if last.strip() or items: items.append(last)
+    return [scalar(x.strip(), n) for x in items]
+
+def scalar(s, n):
+    if s.startswith("["):
+        if not s.endswith("]"): fail(n, "unterminated flow list")
+        inner = s[1:-1].strip()
+        return [] if not inner else split_flow(inner, n)
+    if s.startswith("{") or s[:1] in "&*|>!%@`":
+        fail(n, "%r is outside the subset (flow map, anchor, alias, tag or block scalar)" % s)
+    if len(s) >= 2 and s[0] == s[-1] == "\"":
+        return json.loads(s)
+    if len(s) >= 2 and s[0] == s[-1] == "\x27":
+        return s[1:-1].replace("\x27\x27", "\x27")
+    if s[:1] in "\"\x27": fail(n, "unterminated quote")
+    if s in ("true", "True"): return True
+    if s in ("false", "False"): return False
+    if s in ("null", "~", ""): return None
+    if re.fullmatch(r"-?[0-9]+", s): return int(s)
+    return s
+
+KEY = re.compile(r"^([A-Za-z0-9_.-]+|\"[^\"]*\"|\x27[^\x27]*\x27):(?:\s+(.*))?$")
+
+def parse(lines):
+    rows = []
+    for n, raw in enumerate(lines, 1):
+        if "\t" in raw[: len(raw) - len(raw.lstrip())]: fail(n, "tab in indentation")
+        s = strip_comment(raw.rstrip("\r\n"))
+        if not s.strip(): continue
+        if s.strip() in ("---", "..."):
+            if rows: fail(n, "multi-document files are outside the subset")
+            continue
+        rows.append((n, len(s) - len(s.lstrip(" ")), s.strip()))
+    pos = [0]
+
+    def block(ind):
+        n, i, t = rows[pos[0]]
+        if t.startswith("- ") or t == "-": return seq(i)
+        return mapping(i)
+
+    def value_after(n, ind, rest):
+        if rest is None or rest == "":
+            if pos[0] < len(rows) and (rows[pos[0]][1] > ind or (rows[pos[0]][1] == ind and rows[pos[0]][2].startswith("-"))):
+                return block(rows[pos[0]][1])
+            return None
+        return scalar(rest, n)
+
+    def mapping(ind):
+        out = {}
+        while pos[0] < len(rows):
+            n, i, t = rows[pos[0]]
+            if i < ind: break
+            if i > ind: fail(n, "unexpected indentation")
+            if t.startswith("-"): break
+            m = KEY.match(t)
+            if not m: fail(n, "expected key: value, got %r" % t)
+            k = m.group(1)
+            if k[:1] in "\"\x27": k = k[1:-1]
+            if k in out: fail(n, "duplicate key %r" % k)
+            pos[0] += 1
+            out[k] = value_after(n, ind, m.group(2))
+        return out
+
+    def seq(ind):
+        out = []
+        while pos[0] < len(rows):
+            n, i, t = rows[pos[0]]
+            if i < ind or not (t.startswith("- ") or t == "-"): break
+            if i > ind: fail(n, "unexpected indentation")
+            rest = t[1:].strip()
+            if rest == "":
+                pos[0] += 1
+                out.append(value_after(n, ind, None)); continue
+            if KEY.match(rest) and not rest.startswith(("\"", "\x27", "[")):
+                # "- key: v" opens a map whose further keys sit under the key, two columns in.
+                inner = i + (len(t) - len(rest))
+                rows[pos[0]] = (n, inner, rest)
+                out.append(mapping(inner)); continue
+            pos[0] += 1
+            out.append(scalar(rest, n))
+        return out
+
+    if not rows: return {}
+    doc = block(rows[0][1])
+    if pos[0] < len(rows): fail(rows[pos[0]][0], "unexpected indentation")
+    if not isinstance(doc, dict): fail(rows[0][0], "the Policy must be a map at the top level")
+    return doc
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f: lines = f.readlines()
+except FileNotFoundError:
+    lines = []
+print(json.dumps(parse(lines)))
+'
+
+json="$(python3 -I -c "$prog" "${file:-/nonexistent/.merge-queue/config.yml}")" || exit 2
+
+[ "$cmd" = json ] && { jq -c . <<<"$json"; exit 0; }
+
+# The dotted path as a jq path array, so keys with odd characters cannot become jq syntax.
+jpath="$(jq -cn --arg k "$key" '$k | split(".")')"
+found="$(jq -c --argjson p "$jpath" 'try getpath($p) catch null | if . == null then empty else . end' <<<"$json")"
+if [ -z "$found" ]; then
+  [ -n "$has_default" ] || { echo "mqpolicy: no $key in ${file:-the Policy}" >&2; exit 1; }
+  if [ "$cmd" = list ]; then
+    [ -n "$default" ] && printf '%s\n' "$default"
+  else
+    printf '%s\n' "$default"
+  fi
+  exit 0
+fi
+case "$cmd" in
+  get) jq -r 'if type == "object" or type == "array" then tojson else tostring end' <<<"$found" ;;
+  list) jq -r 'if type == "array" then .[] else . end
+               | if type == "object" or type == "array" then tojson else tostring end' <<<"$found" ;;
+esac
