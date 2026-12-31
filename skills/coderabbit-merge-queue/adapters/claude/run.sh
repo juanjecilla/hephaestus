@@ -37,7 +37,10 @@ block() { # text: write BLOCKED for a person, tell them, and stop
   notify_user "Merge queue $PROFILE is blocked: $1"
 }
 
-# Only one run per profile at a time: a second event waits for the first (LOCK_WAIT).
+# Only one run per profile at a time: a second event waits for the first (LOCK_WAIT). The lock
+# stays held while this adapter lives or the agent it starts does: the agent's group leader writes
+# $STATE/run.agent before the agent starts, so an adapter KILLed past its EXIT trap leaves a lock
+# that the next event waits on until that agent's group is gone (mqlib.sh, docs/adr/0002).
 unset MQ_LOCK_OWNER
 if ! take_lock; then
   echo "run.sh: the $PROFILE lock is held; $EVENT skipped" >&2
@@ -139,7 +142,9 @@ setup_worktree() { # prints what failed
       own_checkout || return 1
       err="$(git -C "$WT" fetch -q origin 2>&1)" || { echo "git fetch in $WT failed: $err"; return 1; }
       recover_worktree || return 1
-      err="$(git -C "$WT" checkout -q --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
+      # --no-overwrite-ignore: git otherwise writes over an ignored file at a path $base tracks,
+      # with no copy anywhere. Refused, the event is BLOCKED and the file stays.
+      err="$(git -C "$WT" checkout -q --no-overwrite-ignore --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
     fi
     local f
     for f in ${COPY_FILES:-}; do
@@ -163,7 +168,10 @@ own_checkout() {
 #     nothing saved or discarded, since it may be a person's work.
 # The save goes to $STATE/interrupted/<time>/: branch, status, diff.patch against HEAD, index.patch
 # for the staged changes (a staged change whose working file was put back to HEAD is in no diff
-# against HEAD), the untracked list and a copy of each untracked file under untracked-files/.
+# against HEAD), the untracked list and a copy of each untracked file under untracked-files/, and
+# under head-paths/ whatever sits at a path HEAD tracks but the index deleted (the list in
+# head-paths.list): the reset writes HEAD's copy there, and an ignored file at such a path is in
+# no other list. Other ignored files (build output) are never written by the reset and stay.
 # A failed save, or an abort that fails (its stderr goes to abort.err), returns before anything is
 # reset, so the event is BLOCKED with the worktree as it was. Nothing uses git stash, which the
 # worktree shares with the main checkout. COPY_FILES are the adapter's own copies: never dirt.
@@ -203,7 +211,7 @@ recover_worktree() {
   if own_worktree; then
     err="$(git -C "$WT" clean -fdq -- "${ex[@]}" 2>&1)" || { echo "git clean in $WT failed after saving to $dir: $err"; return 1; }
   fi
-  printf '\n## %s worktree recovered\n\nRECOVERED: %s held %s from an earlier run; saved to %s (branch, status, diff.patch, index.patch, untracked list and untracked-files/), then %s.\n' \
+  printf '\n## %s worktree recovered\n\nRECOVERED: %s held %s from an earlier run; saved to %s (branch, status, diff.patch, index.patch, untracked list and untracked-files/, head-paths/), then %s.\n' \
     "$(stamp)" "$WT" "$what" "$dir" "$([ -n "$ops" ] && echo "aborted and the tracked files reset" || echo "reset and cleaned")" >>"$STATE_MD"
   notify_user "Merge queue $PROFILE: the worktree held $what from an earlier run; saved to $dir and reset"
   # Untracked files the reset kept in a worktree that is not ours still ride along: BLOCKED.
@@ -224,11 +232,18 @@ save_worktree() {
     && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
+    && git -C "$WT" diff --cached --no-renames --name-only -z --diff-filter=D HEAD -- "$@" >"$dir/head-paths.z" \
     || return 1
   while IFS= read -r -d '' f; do
     mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
   done <"$dir/untracked.z"
-  rm -f "$dir/untracked.z"
+  : >"$dir/head-paths.list" || return 1
+  while IFS= read -r -d '' f; do
+    [ -e "$WT/$f" ] || [ -L "$WT/$f" ] || continue
+    printf '%s\n' "$f" >>"$dir/head-paths.list" \
+      && mkdir -p "$dir/head-paths/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/head-paths/$f" || return 1
+  done <"$dir/head-paths.z"
+  rm -f "$dir/untracked.z" "$dir/head-paths.z"
 }
 if ! wt_err="$(setup_worktree)"; then
   block "the $EVENT run could not prepare its worktree: $(tr '\n' ' ' <<<"$wt_err" | cut -c1-300). Options: (a) fix the checkout (REPO_DIR, MQ_WORKTREE), then mq answer $PROFILE \"retry\"; (b) handle the event by hand."
@@ -269,10 +284,14 @@ Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_
   export PATH="$RUN/bin:$PATH"
   # --setting-sources "": the user's, the project's and the local settings files stay out, so
   # their hooks and allow rules cannot widen what an unattended run may do.
+  # AGENT_RECORD (not exported): the agent's group is recorded against this lock (see above).
+  # shellcheck disable=SC2034  # read by run_with_timeout (mqlib.sh) in the subshell below
+  AGENT_RECORD="$AGENT_REC"
   ( cd "$WT" && run_with_timeout "${MQ_RUN_TIMEOUT:-1800}" claude -p "$PROMPT" \
       --model "$model" --settings "$SETTINGS" --setting-sources "" --strict-mcp-config \
       --permission-mode dontAsk --no-session-persistence ) >>"$STATE/runs.out" 2>&1
   rc=$?
+  _drop_agent_record "$LOCK_TOKEN"   # run_with_timeout returns only once the agent's group is gone
 
   section="$(tail -n +"$((mark + 1))" "$STATE_MD")"
   field() { sed -n "s/^$1: *//p" <<<"$section" | head -1; }

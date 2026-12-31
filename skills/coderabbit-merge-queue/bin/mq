@@ -64,13 +64,24 @@ spawn() {
 # notification started may share the group), and only on the recorded pid's group, never on a
 # group looked up from a process: for a pid that never led one, that would be the caller's own.
 # Returns 1 when the group would not empty, so nothing new starts beside it.
+# A pid that is alive with another start time than the record's was reused: the queue's group is
+# gone (no pid is reused while a group with its id exists), so there is nothing to reap, and that
+# process and its group are never signalled.
 reap_dead_queue() {
   local pid
   [ "$(record_field status)" = running ] || return 0
   pid="$(record_field pid)"
   [ -n "$pid" ] || return 0
-  kill -0 "$pid" 2>/dev/null && return 0          # alive: not dead, nothing to reap
+  kill -0 "$pid" 2>/dev/null && return 0          # alive (the queue, or a reused pid): nothing to reap
   stop_group "$pid"
+}
+# queue_alive PID: PID is alive and is still the recorded queue (same start time, when the record
+# has one; a record from an older copy has none and falls back to the pid).
+queue_alive() {
+  local started
+  kill -0 "$1" 2>/dev/null || return 1
+  started="$(record_field started)"
+  [ -z "$started" ] || [ "$(proc_start "$1")" = "$started" ]
 }
 # stop_group PGID: freeze the group, TERM it, wait MQ_STOP_WAIT seconds (10), KILL what is left,
 # and return 1 if it is still not empty. A pid that never led a group has none: nothing to do.
@@ -125,6 +136,8 @@ pending_steps() {
   done <"$STATE/queue.steps" 2>/dev/null
 }
 
+# RUNNING only while the recorded pid is the queue (status.sh compares its start time too), so
+# mq add never stops a process that merely inherited a dead queue's pid.
 queue_is_running() {
   case "$("$SKILL/extras/status.sh" "$STATE/last-exit" 2>/dev/null | head -1)" in
     RUNNING*) return 0 ;; *) return 1 ;;
@@ -254,7 +267,7 @@ cmd_watch() {
     rec_pid="$(record_field pid)"; rec_status="$(record_field status)"
     [ "$rec_pid" = "$pid" ] || exit 0           # superseded by a later queue
     [ "$rec_status" = running ] || exit 0       # the queue wrote its own exit: already notified
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! queue_alive "$pid"; then
       # Under the lock, so no start slips in between the reap and the notification; the DIED
       # run this notification launches takes the lock after it is released.
       take_lock || true

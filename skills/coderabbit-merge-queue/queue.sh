@@ -15,6 +15,7 @@
 #   CHECKS_TIMEOUT seconds to wait for the required checks (default 5400)
 #   SLEEP_SCALE    multiplies every pause; 0 in the tests (default 1)
 set -u
+QD="$(cd "$(dirname "$0")" && pwd)"
 nap() { sleep "$(( $1 * ${SLEEP_SCALE:-1} ))"; }
 R="${REPO:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 WINDOW="${WINDOW:-3600}"
@@ -79,9 +80,9 @@ for pr in "$@"; do
       [ "$n" -gt 0 ] && break
       if [ "$(gh pr view "$pr" -R "$R" --json reviewDecision --jq .reviewDecision)" = CHANGES_REQUESTED ]; then
         # Never resolve away findings nobody answered: a resolve flips the decision to APPROVED.
-        unanswered=$(gh api "repos/$R/pulls/$pr/comments" --paginate --jq '.[]' | jq -s --arg bot "$BOT" '
-          ([.[]|select(.in_reply_to_id!=null and (.user.login|test($bot)|not))|.in_reply_to_id]) as $answered
-          | [.[]|select(.in_reply_to_id==null and (.user.login|test($bot)))|select(.id as $i|$answered|index($i)|not)]|length')
+        # An unknown count (a failed fetch) is no 0: stop rather than resolve.
+        unanswered=$(REPO="$R" "$QD/extras/unanswered.sh" "$pr") \
+          || { echo "STOP $pr: could not count unanswered review comments"; exit 1; }
         [ "$unanswered" != 0 ] && { echo "STOP $pr: review state=CHANGES_REQUESTED inline=$unanswered unanswered"; exit 1; }
         gh pr comment "$pr" -R "$R" --body "@coderabbitai resolve" >/dev/null
         for _ in $(seq 1 15); do

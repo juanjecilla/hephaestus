@@ -21,7 +21,10 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
 2. **Take the profile lock** (`take_lock` in `bin/mqlib.sh`; the protocol is in
    [docs/adr/0002](../../../docs/adr/0002-profile-lock-and-queue-registration.md)) before it
    starts anything, and release it on exit. Two events must never run at once. A run that calls
-   `mq` has `MQ_LOCK_OWNER` set to the lock's token so `mq` does not wait on its own lock. If
+   `mq` has `MQ_LOCK_OWNER` set to the lock's token so `mq` does not wait on its own lock. The
+   agent's group leader records itself in `$STATE/run.agent` against that token before the agent
+   starts (`run_with_timeout` with `AGENT_RECORD`), so the lock stays held while the agent lives
+   even if the adapter is KILLed. If
    the lock stays held past `LOCK_WAIT`, exit 75, log the skip and notify the person
    (`notify_user`): nothing else tells them the queue is still stopped. Do not run.
    Then **read the strikes and check the event** under the lock: an event whose record no
@@ -53,8 +56,10 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    not). A timed-out run is BLOCKED, not retried. Report a timeout only when the deadline fired:
    a run KILLed from elsewhere (exit 137) is an error.
    Before the checkout, **recover what an earlier run left in the worktree**. Save its branch,
-   status, diff, staged (index) diff, untracked list and the untracked files themselves under
-   `$STATE/interrupted/`, and say so in `state.md`. A merge, cherry-pick, revert or rebase in
+   status, diff, staged (index) diff, untracked list and the untracked files themselves, and
+   whatever sits at a path HEAD tracks but the index deleted (an ignored file there is in no other
+   list, and the reset writes over it), under `$STATE/interrupted/`, and say so in `state.md`.
+   The checkout runs with `--no-overwrite-ignore`, so it never writes over an ignored file. A merge, cherry-pick, revert or rebase in
    progress (or unmerged paths) is then aborted and the tracked files reset, in any worktree; an
    abort that fails is BLOCKED with its stderr and nothing reset. Plain edits and new files are
    reset and cleaned in the adapter's own worktree only; in one the person named

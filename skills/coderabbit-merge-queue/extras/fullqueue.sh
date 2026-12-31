@@ -16,8 +16,11 @@ fi
 # What this process printed, so the exit record can name the STOP line.
 EXIT_FILE="${QUEUE_EXIT_FILE:-$D/last-exit}"
 # The running record goes first, before any network call: `mq start` waits for this pid to show
-# up here before it lets anything else look at the queue (docs/adr/0002).
-printf 'status=running\npid=%s\nat=%s\n' "$$" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
+# up here before it lets anything else look at the queue (docs/adr/0002). `started` is this
+# process's start time, normalized as status.sh and mqlib.sh's proc_start read it: a pid that
+# shows another start time later (reused, after a reboot) is not this queue and is never signalled.
+started="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')"
+printf 'status=running\npid=%s\nstarted=%s\nat=%s\n' "$$" "$started" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
 R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBranchRef.name)}"
 # Every gh call below, and the ones chain.sh/nextpr.sh/fullreview.sh make, goes to R.

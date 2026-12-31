@@ -58,6 +58,11 @@ for _ in $(seq 1 "${REVIEW_WAIT:-60}"); do
   fin=$(gh pr view "$pr" --repo "$R" --json comments -q "[.comments[]|select(.author.login==\"coderabbitai\" and .createdAt>\"$since\" and (.body|test(\"Full review finished\")))]|length")
   if [ "$fin" != "0" ]; then
     st=$(gh pr view "$pr" --repo "$R" --json reviewDecision -q .reviewDecision); [ "$st" = "APPROVED" ] && break
+    # A resolve approves every open finding, answered or not (queue.sh has the same guard). An
+    # unknown count (the comments request failed) is no 0: stop rather than resolve.
+    unanswered=$(REPO="$R" "$(dirname "$0")/unanswered.sh" "$pr") \
+      || { echo "STOP $pr: could not count unanswered review comments"; exit 1; }
+    [ "$unanswered" != 0 ] && { echo "STOP $pr: review state=CHANGES_REQUESTED inline=$unanswered unanswered"; exit 1; }
     gh pr comment "$pr" --repo "$R" --body "@coderabbitai resolve" >/dev/null; sleep "${RESOLVE_WAIT:-120}"
     st=$(gh pr view "$pr" --repo "$R" --json reviewDecision -q .reviewDecision); break
   fi

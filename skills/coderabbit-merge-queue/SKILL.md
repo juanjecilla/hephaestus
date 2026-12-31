@@ -19,7 +19,9 @@ judgement.
   live there.
 - [queue.sh](queue.sh) and [extras/](extras/): the scripts. `fullqueue.sh` runs
   one ordered step list (`N`, `base:N`, `close:N:M`); `status.sh` reads its
-  exit record (`RUNNING`, `DONE`, `STOPPED`, `DIED`).
+  exit record (`RUNNING`, `DONE`, `STOPPED`, `DIED`); `unanswered.sh` counts
+  CodeRabbit's unanswered root comments before any resolve, and fails rather
+  than print `0` when it cannot read them.
 - [GLOSSARY.md](GLOSSARY.md): the terms (Window, Step, Stop, Run, Strike,
   Profile, Blocked, Stack).
 - [bin/mq](bin/mq): the CLI that starts a queue, adds to it, shows its status

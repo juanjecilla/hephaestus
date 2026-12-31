@@ -44,6 +44,17 @@ signal arrived, which started an agent Run nobody asked for.
 - **Re-entry**: a Run exports `MQ_LOCK_OWNER=<token>`, and a `take_lock` whose lock already
   carries that token returns at once. This is how the `mq` a Run calls avoids waiting on its own
   lock.
+- **The agent keeps the lock too.** The agent runs in a process group of its own, so a KILL of
+  the adapter alone (no EXIT trap runs) leaves it working in the worktree. Before the agent
+  starts, its group leader writes `$STATE/run.agent`: `<token> <pgid> <start time>`. A token is
+  alive while its pid is **or** while that record names it and the group still has a process, so
+  the next event waits for the agent instead of starting a second one on the same worktree. The
+  token itself never changes (re-entry and release compare it exactly). A live leader with
+  another start time is a reused pid, and the group is gone; a group whose leader is gone cannot
+  be checked that way and counts as alive: unverifiable means held, and nothing signals it. The
+  dead adapter's `run_with_timeout` watcher is a separate process and still ends the agent at its
+  deadline; if that watcher died too, the waiters skip after `LOCK_WAIT` and notify the person.
+  Release and a breaker remove the record only when it names their token.
 
 ### Registration
 
@@ -64,12 +75,33 @@ signal arrived, which started an agent Run nobody asked for.
    registration, so it never watches a queue that was never there.
 4. Only then does `mq` release the lock. Any later `mq start` sees `RUNNING` and refuses.
 
+The running record also carries `started=`, the queue's start time (`ps -o lstart`, C locale,
+spaces squeezed, the same in `fullqueue.sh`, `status.sh` and `mqlib.sh`'s `proc_start`). A pid
+that is alive with another start time (a reboot, or a long-dead queue, freed it) is not the
+queue: `status.sh` says `DIED`, `mq add` signals nothing, the watchdog reports `DIED`, and the
+reap below leaves it alone. A record without `started=` (an older frozen copy) falls back to the
+pid alone. Accepted residual risk: a `ps` that fails on a live queue reads it as `DIED`, so a
+`mq start` then would run a second queue beside it; it never makes anything signal a process.
+
 Before step 1, a record that says `running` for a pid that is gone (`DIED`) is **reaped**: the
 dead queue's root is gone, but workers in its group (`chain.sh`, `queue.sh`) may still merge.
 `mq` freezes, TERMs and if need be KILLs the recorded pid's group and confirms it is empty; if
 it will not empty, the start fails and nothing new runs beside it. The watchdog does the same,
 under the lock, before it sends `DIED`. Only the recorded pid's group is signalled, and only
-for a dead `running` record: a queue that wrote its own exit is left alone.
+for a dead `running` record: a queue that wrote its own exit is left alone. Accepted residual
+risk: after a reboot, a group whose id equals the dead pid but whose leader has already exited
+would be signalled; a start time cannot be checked for a leader that is gone.
+
+### Invariants
+
+| Area | Invariant | Where |
+|---|---|---|
+| Lock ownership | The lock is free only when its owner's pid is gone **and** no agent group recorded against its token is alive (or unverifiable). Nothing removes a live owner's lock; only its owner or a breaker under `run.lock.break` removes it. | `mqlib.sh` `_token_alive`, `_break_stale`, `release_lock` |
+| Lock ownership | The agent's group is recorded by its own leader before the agent runs, and the leader then starts the agent only if the lock's owner is still alive (a breaker reads pid then record, the leader record then pid); the record is removed only once that group is gone, or by the token it names. | `_timeout_fallback`, `run.sh` |
+| Saved before a reset | Before `reset --hard`: branch, status, diff against HEAD, the staged diff, every untracked file's contents, and whatever sits at a path HEAD tracks but the index deleted (ignored files included). A failed save, or a failed abort, resets nothing. Other ignored files are never written by the reset. | `run.sh` `save_worktree`, `recover_worktree` |
+| Saved before a checkout | The checkout never writes over an ignored file (`--no-overwrite-ignore`); a refusal is BLOCKED with the file in place. A person's worktree is never reset for plain edits. | `run.sh` `setup_worktree` |
+| Verified before a kill | A recorded queue pid is signalled only while it is alive with the recorded start time, or, dead, through its own group. A reused pid is never signalled. | `status.sh`, `mq` `queue_alive`, `reap_dead_queue` |
+| Verified before a resolve | No `@coderabbitai resolve` while a CodeRabbit root comment has no reply; a count that could not be read is an error, never 0. The runbook adds: each reply really answers its finding, and the review body has none open. | `extras/unanswered.sh`, `queue.sh`, `fullreview.sh`, `RUNBOOK.md` Before a resolve |
 
 ### Stopping a queue (`mq add`)
 

@@ -48,28 +48,38 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
 | `CI failing` | Read `gh run view <id> --log-failed` and grep for compile errors (`e:` followed by a space), `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Fix the cause, run the failing module's tests locally with the profile's `BUILD_CMD` until they pass, and push the fix once under the fixer rules (draft first). Then restart from N. A failure the PR did not cause (a flaky test, a runner or network error in the log): push nothing, rerun the failed jobs (`gh run rerun <id> --failed`), confirm the rerun shows `pending`, and restart from N. Never restart a PR whose failing check is neither fixed nor rerun: it stops again and costs a strike. |
 | `rate limited`, `rate limited (full review)`, `no review in N min` or `no full review in N polls` | Nothing to fix. Restart from N. If the decision is still CHANGES_REQUESTED, a pushed fix does not prove every finding was handled, and `@coderabbitai resolve` would approve whatever is left. Before you comment it, run the check in **Before a resolve** below; if it finds anything, handle it as the `CHANGES_REQUESTED` row (verify, fix, one push, reply to every comment), never `resolve`. Only when it finds nothing, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
-| `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
+| `review state=CHANGES_REQUESTED inline=N unanswered` | The queue's own resolve (`queue.sh`, or `fullreview.sh` after "Full review finished" with no new review) refused: the findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
+| `could not count unanswered review comments` | The queue was about to resolve, but its comments request failed, so it resolved nothing. Run the count in **Before a resolve** yourself. If it works, handle the PR as that section says (findings left: the `CHANGES_REQUESTED` row; none: restart from N). If the request keeps failing (auth, rate limit, outage), BLOCKED with its error. |
 | `merge refused` | Check branch protection and the required checks (`gh pr checks N --required`). Never `--admin`. If the cause is a conflict, handle it as above. Otherwise BLOCKED. |
 | `required checks still pending after Ns` | Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
 | `could not retarget onto <base>` | Check `gh pr view N --json baseRefName,state`. Already on the base: restart from the step after it. A base branch that still exists and an edit that keeps failing: BLOCKED with the error. |
 | `could not close (superseded by #M)` | Check `gh pr view N --json state`. Already closed: restart from the step after it. Otherwise BLOCKED with what `gh pr close` said. |
 | `closed without merging` | Someone closed N. Restart with the steps after it (leave N out) and say so in the report. |
-| `nextpr.sh missing in <dir>` | The scripts were deleted under the queue. `<dir>` is normally `$RUN/extras`: check `$RUN/extras/nextpr.sh`. If it is missing, `$RUN` is the damaged copy, and the `mq` on your `PATH` is `$RUN/bin/mq`, whose `mq start` would copy that same damaged directory: do not restart. BLOCKED, with the steps left; options: (a) the person restores the skill and runs `mq start $PROFILE <steps>` from an intact installed copy themselves (`mq answer` would rerun this damaged copy); (b) they skip the queue for now. If `$RUN/extras/nextpr.sh` is there (the message named another directory), restart from the first step that was left. |
+| `nextpr.sh missing in <dir>` | `chain.sh` prints this when `nextpr.sh` is missing **or not executable**: the scripts were deleted or damaged under the queue. `<dir>` is normally `$RUN/extras`: check `test -x "$RUN/extras/nextpr.sh"`. If that fails (missing, or there without its execute bit), `$RUN` is the damaged copy, and the `mq` on your `PATH` is `$RUN/bin/mq`, whose `mq start` would copy that same damaged directory: do not restart. BLOCKED, with the steps left; options: (a) the person restores the skill and runs `mq start $PROFILE <steps>` from an intact installed copy themselves (`mq answer` would rerun this damaged copy); (b) they skip the queue for now. If `$RUN/extras/nextpr.sh` is there and executable (the message named another directory), restart from the first step that was left. |
 | `done` (`Merge queue: all done`) | See **Done** below. |
 | `died` | See **Died** below. |
 | anything else | BLOCKED, with the stop line quoted. |
 
 ### Before a resolve
 
-`@coderabbitai resolve` approves every open finding at once, fixed or not, so a row that says to resolve means: first prove nothing is left. Count the CodeRabbit root comments nobody answered, as `queue.sh` does before its own resolve:
+`@coderabbitai resolve` approves every open finding at once, fixed or not, so a row that says to resolve means: first prove nothing is left. The queue's own resolves (`queue.sh`, `fullreview.sh`) make the first check below themselves (`extras/unanswered.sh`) and stop instead of resolving.
 
-```bash
-gh api "repos/$REPO/pulls/N/comments" --paginate --jq '.[]' | jq -s '
-  ([.[]|select(.in_reply_to_id!=null and (.user.login|test("coderabbit")|not))|.in_reply_to_id]) as $answered
-  | [.[]|select(.in_reply_to_id==null and (.user.login|test("coderabbit")))|select(.id as $i|$answered|index($i)|not)]|length'
-```
+1. **No unanswered root comment.** Fetch every page into a file first, then count, as two commands; never pipe the fetch into `jq`, because a failed or partial fetch then counts as `0`:
 
-It must print `0`. Then read the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`): each finding there ("Outside diff range", nitpicks) must be fixed on the branch, which you check against the code, not against a reply. Anything left is a finding to handle, not to resolve.
+   ```bash
+   gh api "repos/$REPO/pulls/N/comments" --paginate --jq '.[]' > "$STATE/comments-N.json"
+   ```
+   ```bash
+   jq -s '
+     ([.[]|select(.in_reply_to_id!=null and (.user.login|test("coderabbit")|not))|.in_reply_to_id]) as $answered
+     | [.[]|select(.in_reply_to_id==null and (.user.login|test("coderabbit")))|select(.id as $i|$answered|index($i)|not)]|length' "$STATE/comments-N.json"
+   ```
+
+   Count only when the fetch exited `0`. A fetch that failed, or printed an error, leaves the count **unknown**, never `0`: retry it once, then BLOCKED with its error. The count must print `0`.
+2. **Every answered root comment is really answered.** A reply only lowers the count. For each root comment that has one, read the reply: it must say "fixed in `<sha>`" (check that the fix is on the branch, against the code) or give the reason the finding does not apply. A reply that only promises a fix ("will fix", "good catch"), or a fix that is not on the branch, leaves the finding open.
+3. **No open finding in the review body.** Read the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`): each finding there ("Outside diff range", nitpicks) must be fixed on the branch, which you check against the code, not against a reply.
+
+Anything left by any of the three is a finding to handle (the `CHANGES_REQUESTED` row), not to resolve.
 
 ### Done
 

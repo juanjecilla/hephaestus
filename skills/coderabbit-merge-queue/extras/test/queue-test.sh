@@ -103,6 +103,42 @@ setup; pr 9 APPROVED; checks 9 "$REQ_PASS"; touch "$FAKE_DIR/fail-merge"
 out="$("$X/fullreview.sh" 9 "$SINCE")"
 expect_has "a refused merge stops" "$out" "STOP 9: merge refused"
 
+# comments N ROOT_IDS [REPLIED_IDS]: CodeRabbit root comments on PR N, and a person's reply to some
+comments() {
+  local roots="$2" replied="${3:-}" id out='[]'
+  mkdir -p "$FAKE_DIR/api"
+  for id in $roots; do out="$(jq --argjson i "$id" '. + [{"id":$i,"in_reply_to_id":null,"user":{"login":"coderabbitai[bot]"}}]' <<<"$out")"; done
+  for id in $replied; do out="$(jq --argjson i "$id" '. + [{"id":($i+1000),"in_reply_to_id":$i,"user":{"login":"someone"}}]' <<<"$out")"; done
+  echo "$out" >"$FAKE_DIR/api/repos_o_r_pulls_$1_comments.json"
+}
+echo "unanswered.sh"
+setup; comments 50 "1 2 3" "2"
+expect "it counts the root comments nobody answered" "$(REPO=o/r "$X/unanswered.sh" 50)" "2"
+setup
+expect "no comments at all is a real 0" "$(REPO=o/r "$X/unanswered.sh" 51)" "0"
+setup; comments 52 "1"; touch "$FAKE_DIR/fail-api"
+out="$(REPO=o/r "$X/unanswered.sh" 52 2>/dev/null)"; rc=$?
+expect "a failed comments request is an error, not 0" "$rc:$out" "1:"
+
+echo "fullreview.sh: its own resolve after Full review finished"
+# finished N: no new review, but CodeRabbit's "Full review finished" after SINCE; decision CHANGES_REQUESTED
+finished() { pr "$1" none CHANGES_REQUESTED develop "Full review finished"
+  echo '{"reviews":[],"comments":[],"reviewDecision":"APPROVED","headRefOid":"abc","baseRefName":"develop"}' >"$FAKE_DIR/on-comment-$1.json"; }
+setup; finished 60; comments 60 "1 2" "2"; checks 60 "$REQ_PASS"
+out="$("$X/fullreview.sh" 60 "$SINCE")"
+expect "an unanswered finding stops before the resolve" "$out" "STOP 60: review state=CHANGES_REQUESTED inline=1 unanswered"
+expect "no resolve is asked for" "$(grep -c 'resolve' "$FAKE_DIR/log")" "0"
+expect_none "and nothing merges" "$FAKE_DIR/merged-60"
+setup; finished 61; comments 61 "1"; checks 61 "$REQ_PASS"; touch "$FAKE_DIR/fail-api"
+out="$("$X/fullreview.sh" 61 "$SINCE" 2>/dev/null)"
+expect "a comments request that fails stops too, instead of counting 0" "$out" "STOP 61: could not count unanswered review comments"
+expect "with no resolve" "$(grep -c 'resolve' "$FAKE_DIR/log")" "0"
+expect_none "and no merge" "$FAKE_DIR/merged-61"
+setup; finished 62; comments 62 "1 2" "1 2"; checks 62 "$REQ_PASS"
+out="$("$X/fullreview.sh" 62 "$SINCE")"
+expect "every finding answered: it resolves" "$(grep -c 'pr comment 62 --repo o/r --body @coderabbitai resolve' "$FAKE_DIR/log")" "1"
+expect_has "and merges on the approval that brings" "$out" "merged 62"
+
 echo "fullqueue.sh"
 setup; pr 10 APPROVED develop
 out="$(cd / && BASE_BRANCH=develop "$X/fullqueue.sh" base:10)"
@@ -331,6 +367,21 @@ setup; qpr 23 CHANGES_REQUESTED; checks 23 "$REQ_PASS"
 out="$(SLEEP_SCALE=0 REPO=o/r "$Q" 23)"
 expect "queue.sh stops on changes requested" "$out" "STOP 23: review state=CHANGES_REQUESTED inline=0"
 
+# qsilent N: a re-review that posts nothing (status "Review completed"); decision CHANGES_REQUESTED
+qsilent() {
+  echo "{\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"CHANGES_REQUESTED\",\"headRefOid\":\"abc\"}" >"$FAKE_DIR/pr-$1.json"
+  mkdir -p "$FAKE_DIR/api"; echo '[]' >"$FAKE_DIR/api/repos_o_r_pulls_$1_reviews.json"
+  echo '{"statuses":[{"context":"CodeRabbit","description":"Review completed"}]}' >"$FAKE_DIR/api/repos_o_r_commits_abc_status.json"
+}
+setup; qsilent 24; comments 24 "1 2"; checks 24 "$REQ_PASS"
+out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 24)"
+expect "queue.sh refuses to resolve unanswered findings" "$out" "STOP 24: review state=CHANGES_REQUESTED inline=2 unanswered"
+expect "and asks for no resolve" "$(grep -c resolve "$FAKE_DIR/log")" "0"
+setup; qsilent 25; comments 25 "1"; checks 25 "$REQ_PASS"; touch "$FAKE_DIR/fail-api-repos_o_r_pulls_25_comments"
+out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 25 2>/dev/null)"
+expect "queue.sh stops when it cannot count them, instead of reading 0" "$out" "STOP 25: could not count unanswered review comments"
+expect "and asks for no resolve" "$(grep -c resolve "$FAKE_DIR/log")" "0"
+
 # ---- mq, the Claude adapter, the lock ----------------------------------------------------
 SKILL_DIR="$(dirname "$X")"
 ADAPTER="$SKILL_DIR/adapters/claude/run.sh"
@@ -557,6 +608,28 @@ expect_has "and state.md says so, without blocking" "$(cat "$STATE_DIR/state.md"
 expect "nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
 export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
+echo "adapter: an ignored file the reset or the checkout would overwrite is kept"
+mq_setup; conflict_repo
+export REPO_DIR="$FAKE_DIR/main"; unset MQ_WORKTREE WORKTREE
+OLD_HOME="$HOME"; export HOME="$FAKE_DIR/home"
+own_wt="$HOME/.cache/mq/worktrees/mq-test"
+stop_event "STOP 33: CI failing" "33"
+excl="$(git -C "$own_wt" rev-parse --path-format=absolute --git-path info/exclude)"; mkdir -p "$(dirname "$excl")"
+git -C "$own_wt" rm -q --cached f; echo f >>"$excl"; echo precious-ignored >"$own_wt/f"
+expect "the setup: f is deleted in the index and ignored, with new contents" "$(git -C "$own_wt" status --porcelain --ignored -- f | tr '\n' ' ')" "D  f !! f "
+stop_event "STOP 33: CI failing" "33"
+saved="$(find "$STATE_DIR/interrupted" -name head-paths.list 2>/dev/null | head -1)"
+expect "the ignored file at a path HEAD tracks is saved before the reset" "$(cat "$(dirname "$saved")/head-paths/f" 2>/dev/null)" "precious-ignored"
+expect "and listed" "$(cat "$saved" 2>/dev/null)" "f"
+expect "the reset then put HEAD's copy back, and the run went on" "$(cat "$own_wt/f") $(claude_calls)" "other 2"
+: >"$excl"
+( cd "$FAKE_DIR/main" && echo theirs >cfg && "${G[@]}" add cfg && "${G[@]}" commit -qm cfg && "${G[@]}" push -q origin develop )
+echo cfg >>"$excl"; echo mine >"$own_wt/cfg"
+stop_event "STOP 33: CI failing" "33"
+expect "an ignored file where the base now tracks one blocks the checkout instead of being overwritten" "$(cat "$own_wt/cfg") $(claude_calls)" "mine 2"
+expect_has "and the BLOCKED says why" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "would be overwritten"
+export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
 echo "adapter: an abort that fails blocks before any reset"
 mq_setup; conflict_repo
 export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/abort-wt"
@@ -686,6 +759,43 @@ mq_setup; export FAKE_CLAUDE_SLEEP=1
 wait "$a" "$b"
 expect "the two runs did not overlap (start, end, start, end)" "$(tr '\n' ' ' <"$FAKE_DIR/overlap.log")" "start end start end "
 unset FAKE_CLAUDE_SLEEP
+
+echo "adapter: a KILLed adapter's agent keeps the lock (paired probe)"
+mq_setup; export FAKE_CLAUDE_SLEEP=3
+"$ADAPTER" mq-test manual </dev/null & a=$!
+wait_for "$FAKE_DIR/overlap.log" "start" >/dev/null
+expect "the agent recorded its group against the lock before it ran" "$(cut -d' ' -f1 "$STATE_DIR/run.agent" 2>/dev/null)" "$(readlink "$STATE_DIR/run.lock")"
+kill -KILL "$a"; wait "$a" 2>/dev/null   # the adapter only: no EXIT trap, its agent lives on
+"$ADAPTER" mq-test manual </dev/null
+expect "the next event waits for the orphaned agent instead of starting a second one" "$(tr '\n' ' ' <"$FAKE_DIR/overlap.log")" "start end start end "
+expect_none "and the agent record is gone once both are done" "$STATE_DIR/run.agent"
+expect_none "with the lock" "$STATE_DIR/run.lock"
+unset FAKE_CLAUDE_SLEEP
+
+mq_setup
+set -m; sleep 60 & other=$!; set +m   # a group leader, as the agent's is
+ln -s "999999:gone" "$STATE_DIR/run.lock"
+printf '999999:gone %s Sat Jan 1 00:00:00 2000\n' "$other" >"$STATE_DIR/run.agent"
+stop_event "STOP 52: CI failing"
+expect "an agent record whose pid now has another start time holds nothing" "$(claude_calls)" "1"
+expect "and that process is never signalled" "$(kill -0 "$other" 2>/dev/null && echo alive || echo gone)" "alive"
+kill "$other" 2>/dev/null; wait "$other" 2>/dev/null
+
+mq_setup
+set -m; bash -c 'sleep 30 & echo $! >"$1/leaderless-child"; exit 0' _ "$FAKE_DIR" & lead=$!; set +m
+wait "$lead" 2>/dev/null; wait_for "$FAKE_DIR/leaderless-child" "" >/dev/null; child="$(cat "$FAKE_DIR/leaderless-child")"
+ln -s "999999:gone" "$STATE_DIR/run.lock"
+printf '999999:gone %s whenever\n' "$lead" >"$STATE_DIR/run.agent"
+LOCK_WAIT=1 "$ADAPTER" mq-test "STOP 53: CI failing" </dev/null >/dev/null 2>&1; rc=$?
+expect "an agent group whose leader is gone cannot be verified, so the lock stays held (skip, 75)" "$rc:$(claude_calls)" "75:0"
+expect "and nothing signals that group" "$(kill -0 "$child" 2>/dev/null && echo alive || echo gone)" "alive"
+kill "$child" 2>/dev/null; rm -f "$STATE_DIR/run.lock" "$STATE_DIR/run.agent"
+
+mq_setup
+bash -c '. "$1"; load_profile mq-test; LOCK_TOKEN=999999:gone AGENT_RECORD="$AGENT_REC" _timeout_fallback 5 touch "$2/ran"' _ "$LIB" "$FAKE_DIR"; rc=$?
+expect "an agent whose adapter died before its record landed does not start" "$rc" "70"
+expect_none "it never ran" "$FAKE_DIR/ran"
+expect_none "and leaves no record behind" "$STATE_DIR/run.agent"
 
 echo "mqlib: the lock (docs/adr/0002)"
 mq_setup
@@ -894,6 +1004,30 @@ printf 'status=stopped\npid=999999\nat=x\nstop=STOP 1: x\nremaining=1\n' >"$STAT
 printf 'printf %%s "$1" >"%s/notified"\n' "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
 "$MQ" _watch mq-test 999999
 expect_none "a queue that wrote its own exit is not notified twice" "$FAKE_DIR/notified"
+
+echo "mq: a pid reused by another process is not the queue"
+setup; touch "$FAKE_DIR/hold"
+( unset REPO; "$X/fullqueue.sh" base:10 >/dev/null 2>&1 ) & fq=$!
+wait_for "$FAKE_DIR/last-exit" "started=" >/dev/null
+expect_has "fullqueue.sh records its start time, and status.sh reads it back as the queue" "$("$X/status.sh" "$FAKE_DIR/last-exit")" "RUNNING"
+rm -f "$FAKE_DIR/hold"; wait "$fq" 2>/dev/null
+mq_setup
+sleep 100 & other=$!
+printf 'status=running\npid=%s\nstarted=Sat Jan 1 00:00:00 2000\nat=2026-12-12T00:00:00Z\n' "$other" >"$STATE_DIR/last-exit"
+expect_has "a running record whose pid has another start time is DIED" "$("$MQ" status mq-test 2>&1 | head -1)" "is now another process"
+printf -- '--- mq queue x: base:3\n' >"$STATE_DIR/queue.log"; : >"$STATE_DIR/queue.steps"; pr 3 APPROVED develop
+out="$("$MQ" add mq-test base:3 2>&1)"; rc=$?
+expect "mq add starts the new queue" "$rc" "0"
+expect "and never signals the process that has the old pid" "$(kill -0 "$other" 2>/dev/null && echo alive || echo gone)" "alive"
+wait_for "$STATE_DIR/last-exit" "status=done" >/dev/null 2>&1; sleep 1
+printf 'status=running\npid=%s\nstarted=Sat Jan 1 00:00:00 2000\nat=x\n' "$other" >"$STATE_DIR/last-exit"
+printf 'printf %%s "$1" >"%s/notified"\n' "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
+"$MQ" _watch mq-test "$other"
+expect_has "the watchdog reports the queue DIED" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "DIED"
+expect "without signalling that process" "$(kill -0 "$other" 2>/dev/null && echo alive || echo gone)" "alive"
+printf 'status=running\npid=%s\nstarted=%s\nat=x\n' "$other" "$(bash -c '. "$1"; proc_start "$2"' _ "$LIB" "$other")" >"$STATE_DIR/last-exit"
+expect_has "the same pid with its own start time is RUNNING" "$("$MQ" status mq-test 2>&1 | head -1)" "RUNNING"
+kill "$other" 2>/dev/null; wait "$other" 2>/dev/null
 
 echo "mq answer"
 mq_setup

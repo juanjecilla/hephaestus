@@ -6,7 +6,9 @@
 #                    checks-N.2.json… the k-th call reads the k-th file (the last one repeats)
 #   repo.json        what `gh repo view --json …` sees
 #   api/<path>.json  what `gh api <path>` returns, `/` in the path written as `_` (missing: [])
-# A file fail-<verb> (e.g. fail-merge) makes that verb exit 1. A file race-edit-N holding a branch
+# A file fail-<verb> (e.g. fail-merge) makes that verb exit 1; fail-api (every path) or fail-api-<path>
+# (`/` written as `_`) makes `gh api` exit 1 with output on stderr only, as a failed request does. While a file hold exists, every call waits.
+# A file race-edit-N holding a branch
 # makes `pr edit N` fail the way it does when GitHub retargeted N first, and sets that base.
 # A file on-comment-N.json replaces pr-N.json on the next `pr comment N` (a review that a
 # fresh request brings in). A `--watch` over a pending
@@ -25,7 +27,9 @@ while [ $# -gt 0 ]; do
     *) args+=("$1"); shift ;;
   esac
 done
+while [ -e "$FAKE_DIR/hold" ]; do sleep 0.1; done
 if [ "${args[0]:-}" = api ]; then
+  { [ -e "$FAKE_DIR/fail-api" ] || [ -e "$FAKE_DIR/fail-api-$(tr / _ <<<"${args[1]}")" ]; } && { echo "gh: HTTP 502: Bad Gateway" >&2; exit 1; }
   f="$FAKE_DIR/api/$(tr / _ <<<"${args[1]}").json"
   if [ -e "$f" ]; then jq -r "$filter" "$f"; else jq -rn "[] | $filter"; fi
   exit 0
