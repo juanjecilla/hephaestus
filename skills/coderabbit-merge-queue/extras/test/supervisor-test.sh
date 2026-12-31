@@ -408,7 +408,8 @@ review_setup 64; is 1 "Review limit reached. Your next included review will be a
 sup
 expect "a rate limit puts the PR back in the order" "$(st 64 status)" "queued"
 d=$(( $(cat "$(stamp_file).not-before") - $(date +%s) ))
-expect "and moves the window by the stated wait (120 s)" "$([ "$d" -ge 115 ] && [ "$d" -le 120 ] && echo yes || echo "$d")" "yes"
+in_range=no; if [ "$d" -ge 115 ] && [ "$d" -le 120 ]; then in_range=yes; fi
+expect "and moves the window by the stated wait (120 s, got $d)" "$in_range" "yes"
 
 echo "supervisor: Family strike"
 setup; prj 70 false CHANGES_REQUESTED; green 70; order 70; hist_reset

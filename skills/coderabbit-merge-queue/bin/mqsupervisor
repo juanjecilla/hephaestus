@@ -131,7 +131,7 @@ family_strike() { # N SUMMARY
     [ -n "$p" ] && tr ',' '\n' <<<"$claimed" | grep -qxF -- "$p" && hit="$p"
   done < <(jq -r '.family_in_latest[]' <<<"$s")
   if [ -n "$hit" ]; then
-    pset "$n" strikes $(( $(pget "$n" strikes | grep -E '^[0-9]+$' || echo 0) + 1 ))
+    pset "$n" strikes $(( $(pnum "$n" strikes) + 1 ))
     pset "$n" strike_run "$run"
     say "strike $n: round $(jq -r .rounds <<<"$s") flags the Family $hit again after a claimed fix"
   fi

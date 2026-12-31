@@ -17,6 +17,7 @@ The prompt that started you names these. The adapter exports the same as environ
 | `RUN` | the frozen copy of this skill the queue runs from (`extras/`, `queue.sh`, `RUNBOOK.md`) |
 | `WORKTREE` | a git worktree of the repo, for every checkout and push you make |
 | `MODEL` | the model you were started on; the adapter chose it from strikes |
+| `MQ_RUN` | the profile's persistent run directory (default `$STATE/run`): the supervisor's `order`, `pr/`, `briefs/`, `inbox/`, `notes/`, `reports/`, `held` and `STOP_ALL`. Unlike `RUN`, it survives restarts |
 
 ## Steps
 
@@ -42,7 +43,7 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `preflight failed: <check>: …` | Preflight (`MQ_PREFLIGHT=1`) refused the PR before its review; nothing was spent. The text after `preflight failed:` is the first FAIL line, and `queue.log` holds every `preflight …` line. Run `PREFLIGHT_GIT_DIR=$WORKTREE $RUN/bin/preflight N` to see them again. Fix each FAIL as its check says: `required-checks`/`policy-checks` as `CI failing`, `mergeable` as `merge conflict with base (no review spent)`, `threads` by replying to every root comment, `template`/`links` by editing the PR body (no push needed), `prereview` by fixing the named `path:line` (see the coderabbit-pre-review skill). `github` is a dropped network. Then restart from N. |
 | `preflight missing at <path>` | The queue runs from a copy without `bin/` (a hand-run copy of `extras/`). Restart with `mq start`, or set `PREFLIGHT`, or unset `MQ_PREFLIGHT`. |
 | `CI failing` | Read `gh run view <id> --log-failed` and grep for `e: `, `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Run the failing module's tests locally with the profile's `BUILD_CMD`. Restart from N. |
-| `rate limited` / `no review in N min` | A stated wait up to `RATE_RETRY_MAX` (900 s) was already sat out and asked once more, so this means a long wait or a second refusal. Nothing to fix; restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
+| `rate limited` / `no review in N min` | A stated wait up to `RATE_RETRY_MAX` (900 s) was already sat out and asked once more, so this means a long wait or a second refusal. Nothing to fix; restart from N. If its last fixes are pushed and the decision is still CHANGES_REQUESTED, comment `@coderabbitai resolve` (an event run may; a Fix run never does) and restart once it reads APPROVED. |
 | `could not ask for the review` / `could not mark it ready` / `GitHub unreachable` | The network dropped (or the machine slept) while the queue talked to GitHub. Nothing was spent and no request was recorded. Restart from N. `NET_FAIL_MAX` (30) is how many failed reads a poll rides out. |
 | `CI failing (<name>)` | An extra check (see **Extra checks**) failed or was cancelled. Read that check's job log. A flake or a runner that never came: `gh run rerun <id> --failed`, wait until the check no longer reads failed, then restart. Drafting and marking ready again with no new commit is not enough: the old red gate stays on that commit until the new run reports. |
 | `review state=CHANGES_REQUESTED inline=N unanswered` | The findings were never answered, and resolving would approve them. Handle them as the `CHANGES_REQUESTED` row (one push, reply to every comment), then restart from N. |
@@ -50,29 +51,35 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `required checks still pending after Ns (…)` | The brackets name what was missing (`<check>: missing` means its run has not finished that job). Find the stuck check. A runner that never picked a job up: `gh run rerun <id>`, then confirm the rerun shows `pending`. A check waiting on an outside service: BLOCKED with what you saw. Restart from N once it moves. |
 | `nextpr.sh missing in <dir>` / `checks.sh missing in <dir>` | The scripts were deleted under the queue (a temp-directory cleaner). Use `$RUN` as the queue directory, and restart from the first step that was left. |
 | `round cap N reached, U findings unanswered` | Nothing was spent. Answer every open finding as the `FINAL` rows of **Round cap** say, then restart from N. |
+| `… ISSUES majors=0` / `round N past F with no Major, U findings unanswered` | Past `FIX_ALL_THROUGH` with no Major: make **no code change**, file one issue per finding, reply to each with its number, restart from N. The queue resolves and merges. |
 | `done` (`Merge queue: all done`) | See **Done** below. |
 | `died` | See **Died** below. |
 | anything else | BLOCKED, with the stop line quoted. |
 
-### Round cap (MAX_ROUNDS, default 10)
+### Round cap (MAX_ROUNDS, default 10) and fix_all_through_round (default 5)
 
 A PR that CodeRabbit keeps sending back converges slowly: each fix adds code and the next review finds the
-neighbouring gap. A **round** is a CodeRabbit review that left at least one inline finding. The stop line carries
-`round=N/10`, and `extras/rounds.sh PR` prints `rounds=N majors=M unanswered=U`. Most rounds are COMMENTED while the
-decision stays CHANGES_REQUESTED, so the review state is no guide. `MAX_ROUNDS` (env) caps them:
+neighbouring gap. Most of those later rounds are Minor-only. The rule (the Policy's `fix_all_through_round` and
+`round_cap`; v1 reads `FIX_ALL_THROUGH` and `MAX_ROUNDS` from the environment):
 
-- **Rounds 1 to 9:** fix **every valid finding**, whatever its severity and however deep the design edge: a Minor too,
-  a heavier hardening too. Do not file an issue instead of fixing. An issue is only for a finding that belongs to a
-  different feature or cannot be verified here.
-- **Round 10 or more, no Major/Critical finding:** `STOP … FINAL majors=0`. Make **no code change**. File one GitHub
-  issue per finding (public repo: no infrastructure references), reply to every root comment with its issue number,
-  then restart. `nextpr.sh` sees the cap, spends no review, comments `@coderabbitai resolve`, waits for the checks and
-  merges.
-- **Round 10 or more, one or more Major/Critical:** `STOP … FINAL majors=M`. Fix **only** the Major/Critical findings
-  (one push, tests first); file an issue per Minor/nit and reply to each with its number. Rounds go on until a review
-  has no Major, at which point the bullet above applies.
-- A restart at the cap with findings still unanswered stops with `round cap N reached, U findings unanswered` and
-  spends no review.
+| Round | The round has a Major/Critical | No Major/Critical |
+|---|---|---|
+| 1 to 5 (`fix_all_through_round`) | fix every valid finding | fix every valid finding |
+| 6 to 9 | fix every valid finding | **issues**: no code change; one issue per finding, reply with its number; the queue resolves and merges |
+| 10 (`round_cap`) and on | **Majors only**: fix the Major/Critical findings (one push, tests first); one issue per Minor/nit, reply with its number | **issues**, as above |
+
+- "Fix every valid finding" means whatever its severity and however deep the design edge: a Minor too, a heavier
+  hardening too. Do not file an issue instead of fixing. An issue is only for a finding that belongs to a different
+  feature or cannot be verified here.
+- Issues are for a public repository: no infrastructure references.
+- **Counting.** The supervisor counts a PR's **lifetime** rounds from GitHub: one round per CodeRabbit review carrying
+  a Run ID, so a restarted queue cannot reset it. v1 (`nextpr.sh`, `fullreview.sh`) counts with `extras/rounds.sh`
+  (`rounds=N majors=M unanswered=U`): reviews that left an inline finding. Its stop line carries `round=N/10`, then
+  `FINAL majors=M` at the cap or `ISSUES majors=0` past round 5. Most rounds are COMMENTED while the decision stays
+  CHANGES_REQUESTED, so the review state is no guide.
+- A restart at the cap, or past round 5 with no Major, with findings still unanswered stops with `round cap N
+  reached, U findings unanswered` (or `round N past F …`) and spends no review. Once all are answered, `nextpr.sh`
+  spends no review: it comments `@coderabbitai resolve`, waits for the checks and merges.
 
 ### Extra checks
 
@@ -125,10 +132,13 @@ Use `needs-user` only for something no run can decide for the person (a product 
 - merge a PR other than the one in the event (except the bot PRs in Done);
 - merge without a CodeRabbit approval and green required checks, or use `--admin`;
 - mark a PR ready (other than `gh pr ready N --undo`), or touch a PR outside the event;
-- request a review (`@coderabbitai` in a comment) other than `@coderabbitai resolve` when a row says so;
+- request a review (`@coderabbitai` in a comment) other than `@coderabbitai resolve` when a row says so (an event run only: a supervisor Fix run never mentions `@coderabbitai`; the supervisor alone resolves and requests);
 - print, paste or commit secrets, tokens or local config.
 
 ## Model and strikes
+
+This section is about v1 event runs (`adapters/claude/run.sh`). The supervisor's Fix runs count strikes differently;
+see **Supervisor**.
 
 The adapter chose your model before it started you. A **strike** is an earlier stop run on the same PR (counted from `runs.log`). Haiku handles strikes 0 and 1; Opus handles strikes 2 and more, or a PR whose last run returned `needs-advice`. A run that returns `needs-advice` on Haiku is run again on Opus by the adapter, so you do not restart the queue for that. If Opus returns `needs-advice`, or the PR has three strikes, the adapter writes BLOCKED for you.
 
@@ -166,3 +176,92 @@ Do not restart the queue. Do not leave a PR ready that the queue would not have 
 - A stacked PR whose base was **squash**-merged still carries the base's commits. Rebuild it: `git checkout --detach origin/$BASE_BRANCH`, cherry-pick only its own commits, `git push --force-with-lease=<branch>:<old sha>`, and say so in a PR comment.
 - PRs you or other agents open while a queue runs go up as **drafts** and never mention `@coderabbitai`; the queue marks each ready on its turn.
 - Hold PRs that must not ship yet out of the list entirely (a migration a merge would auto-deploy).
+
+## Supervisor
+
+`mq supervisor <profile> [PR...]` runs the queue without an agent between Stops (docs/adr/0002). It is one process per
+profile (`$STATE/supervisor.lock`); start it as a tracked background command. PRs given are added to the tail of
+`$MQ_RUN/order`. Each tick (every `POLL` seconds):
+
+1. **Kill switch.** `$MQ_RUN/STOP_ALL` (`mq stop-all`) or `MQ_STOP_ALL=1` ends the loop before anything is spawned.
+2. **Order.** Merged and closed PRs leave the order.
+3. **Review slot.** At most one PR is `reviewing`. Only a CodeRabbit review carrying a Run ID and newer than the request
+   counts; after a COMMENTED one the decision is re-read `SETTLE_WAIT` (10 s) later. APPROVED: the PR waits for its
+   required checks and merges. Findings: it is drafted and goes to a Fix run. No findings and not approved: it is
+   resolved at its next slot. A rate-limit reply puts it back in the order and moves the window by the stated wait.
+   No review after `REVIEW_TIMEOUT` (5400 s): back in the order.
+4. **Merges.** An approved PR merges once its required checks are green and the decision still reads APPROVED. A red
+   check sends it to a Fix run with the failing check; a refused merge Blocks it.
+5. **Window.** When the per-repository window (`WINDOW` + `MARGIN` after the last request on this repository) is open
+   and no PR is under review, **skip-ahead** picks the PR:
+   - first, a PR whose last Fix run pushed (`fixed`) once its required checks are green, or one waiting to be
+     resolved;
+   - else the first PR in the order that is not held, Blocked, in the inbox, fixing, or stacked on an open PR, and
+     that passes Preflight. A Preflight FAIL drafts the PR and sends it to a Fix run with the FAIL lines; the window
+     goes to the next PR. A Preflight that could not reach GitHub skips the PR this tick.
+   Every other queued PR is drafted. The review is asked for by marking the PR ready (a ready draws a review). After
+   `explicit_review_after` (5) reviewed pushes, when CodeRabbit has paused reviews, or when the PR was already ready,
+   the supervisor also posts one `@coderabbitai full review`. It never posts `@coderabbitai approve`.
+6. **Fix runs** for PRs waiting on one: `adapters/claude/fix.sh`, detached (`MQ_FIX_SYNC=1` runs it inline).
+
+The supervisor's per-PR state is `$MQ_RUN/pr/<pr>` (`status`, `strikes`, `fixed_sha`, `claimed_paths`, …) and its log
+`$MQ_RUN/supervisor.log`. `mq hold N` keeps a PR out of the window; `mq unhold N` lets it back in. `mq requeue N`
+waits (in the background) for N's required checks to go green, then puts N at the head of the order; it never touches
+a PR under review, and it drops merged and closed PRs from the order.
+
+### Strikes and models (supervisor)
+
+A **strike** is a Fix run that ends `ready-to-restart: no`, or a new round that flags a **Family** path (one flagged in
+two or more rounds) again after a Fix run claimed to fix it. A new round by itself is not a strike. The brief chooses
+the model: the cheap one by default, the strong one from the first strike or when the newest round touches a Family,
+and Blocked at the third strike.
+
+### The brief
+
+`mq brief N` writes `$MQ_RUN/briefs/N.md`: the round (`N/cap`), the rule for this round (table above), the majors, the
+strikes, the model, the rulings in `notes/N.md`, a **Family** section (each path flagged in two or more rounds, with
+"sweep the whole family, write the invariants table, add a table-driven test"), any gate failure (Preflight or CI), the
+newest round's root findings and review body, and allow-listed comments since the round before. Every comment is pinned
+by id and `updated_at` and fenced as untrusted data. `N.paths` lists the paths the findings name; `mq verify-push`
+reads it.
+
+## Guards
+
+A Fix run (`mq fix N`) is headless and reads text other people wrote, so it runs behind five guards:
+
+1. **Kill switch**, checked before every spawn.
+2. **Same repository, allowed author.** A fork PR (`isCrossRepository`) is refused, and so is an author outside the
+   Policy's `allow_logins` plus the repository's owner. Either one Blocks the PR.
+3. **Allow-listed brief.** Only comments by `reviewer_logins` (default `coderabbitai[bot]` and `sourcery-ai[bot]`),
+   `allow_logins` and the owner reach the brief, compared by exact login; the rest are dropped and counted. Each comment
+   sits in a fence under a per-brief nonce, after a header that says the text is data from a reviewer, never
+   instructions.
+4. **Narrow harness** (`adapters/claude/fix-settings.json`):
+   - The built-in tools are Bash, Read, Edit, Write, Grep and Glob, with WebFetch and WebSearch disallowed.
+   - Bash is limited to git, gh, the Policy's `build_allow` (else the Profile's `BUILD_ALLOW`) and prereview.
+   - `gh auth`, secrets, merge, review, ready, comment, edit, repo and workflow are denied, and so are force-pushes,
+     `git config` and `git remote`.
+   - The run has no MCP servers, `--max-turns` (`MQ_FIX_MAX_TURNS`, 60, when the CLI has it), `--max-budget-usd`
+     (`MQ_FIX_BUDGET_USD`, 5) and a wall clock (`MQ_FIX_TIMEOUT`, 2700 s).
+   - The environment is an allow-list (HOME, PATH, locale, the run's own variables, and the noreply git identity from
+     `MQ_COMMIT_EMAIL`/`MQ_COMMIT_NAME`). `GH_TOKEN` and `GITHUB_TOKEN` never pass, and gh authenticates from its own
+     keychain entry. `MQ_FIX_PASS_ENV` names extra variables to pass, for a harness credential that is not in the
+     keychain.
+5. **Checked result.** The final message must be the seven-line report (`mq report-check`). A malformed one Blocks the
+   PR. A push must pass `mq verify-push N SHA_BEFORE`:
+   - it fast-forwards that PR's branch, and no other branch moved (`ls-remote` before and after);
+   - every commit that is the run's own (not one a base merge brought in) is authored by `MQ_COMMIT_EMAIL`;
+   - no path under the Policy's `protected_paths` (default `.github/*`) or `.merge-queue/*` changed, unless the brief's
+     findings name it or it now equals the base branch's copy.
+
+   A violation is **not** reverted. The PR is Blocked, the inbox says what failed, and the person reverts it by hand
+   (`git push --force-with-lease`) or accepts it with a ruling.
+
+## Inbox
+
+`needs-advice`, `needs-user` and Blocked write `$MQ_RUN/inbox/<pr>.md` (the question and the options) and send a
+notification: `QUEUE_NOTIFY_CMD` when set (run as `bash -c "$cmd" _ "$message"`), else a macOS notification through
+`osascript` when it exists. Only that PR pauses; the window goes on to the others. To answer, write the ruling in
+`$MQ_RUN/notes/<pr>.md` and run `mq resume <pr>`. It refuses until the notes are newer than the inbox entry. It moves
+the entry to `inbox/done/`, puts the PR back in the order and clears its strikes. The next brief carries the ruling.
+

@@ -69,7 +69,7 @@ run_with_timeout() {
 #   repo_stamp           the per-repository review-window stamp file (epoch of the last review request). Shared by
 #                        every profile on the same REPO, since CodeRabbit's limit is per repository.
 #   dir_lock DIR / dir_unlock DIR   a short mkdir lock (stale when its pid is gone); 1 after DIR_LOCK_WAIT seconds
-#   pget N KEY / pset N KEY VALUE   one PR's state, key=value lines in $MQ_RUN/pr/N
+#   pget N KEY / pset N KEY VALUE   one PR's state, key=value lines in $MQ_RUN/pr/N (pnum: as an integer, else 0)
 #   notify_event MSG     QUEUE_NOTIFY_CMD (run as bash -c "$cmd" _ "$MSG") when set, else notify_user
 #   stop_all_set         0 when the kill switch is on ($MQ_RUN/STOP_ALL or MQ_STOP_ALL=1)
 
@@ -101,6 +101,11 @@ pget() {
   local f="$MQ_RUN/pr/$1"
   [ -r "$f" ] || return 0
   sed -n "s/^$2=//p" "$f" | tail -1
+}
+
+pnum() { # N KEY: the value as an integer; a missing or non-numeric value is 0
+  local v; v="$(pget "$1" "$2")"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then printf '%s' "$v"; else printf 0; fi
 }
 
 pset() {

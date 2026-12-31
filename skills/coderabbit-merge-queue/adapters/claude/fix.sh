@@ -130,7 +130,7 @@ pset "$pr" status fixing
 rc=$?
 
 strike() { # reason: a Fix run that did not get the PR ready
-  local s; s=$(( $(pget "$pr" strikes | grep -E '^[0-9]+$' || echo 0) + 1 ))
+  local s; s=$(( $(pnum "$pr" strikes) + 1 ))
   pset "$pr" strikes "$s"
   if [ "$s" -ge 3 ]; then
     write_inbox "$pr" blocked "#$pr reached $s strikes ($1)." "(a) fix it by hand, then mq resume $pr" \
@@ -141,9 +141,11 @@ strike() { # reason: a Fix run that did not get the PR ready
 }
 
 if [ "$rc" -ne 0 ]; then
-  write_inbox "$pr" blocked "The Fix run on #$pr $([ "$rc" -eq 124 ] && echo "ran past ${MQ_FIX_TIMEOUT:-2700}s" || echo "failed (exit $rc)"); see $out." \
+  what="failed (exit $rc)"; outcome=error
+  if [ "$rc" -eq 124 ]; then what="ran past ${MQ_FIX_TIMEOUT:-2700}s"; outcome=timeout; fi
+  write_inbox "$pr" blocked "The Fix run on #$pr $what; see $out." \
     "(a) look at the run's output and fix by hand, then mq resume $pr" "(b) mq resume $pr to try again"
-  log "$([ "$rc" -eq 124 ] && echo timeout || echo error)"; exit 6
+  log "$outcome"; exit 6
 fi
 
 # 5. the report, then the push
