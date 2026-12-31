@@ -93,7 +93,7 @@ do not stall.
 
 The queue finished. Do two things and nothing else:
 
-1. **Bot PRs** (only when the profile's `BOT_PRS` is `merge-when-green`; `ignore` skips this). CodeRabbit skips bot-authored PRs, so the queue never merges them. For each open bot PR (Dependabot, Renovate), one at a time: if its required checks are green (`gh pr checks <n> --required`), approve and squash-merge it (`gh pr review <n> --approve`, then `gh pr merge <n> --squash`); after each merge re-read the others, since they can now conflict. If a required check is red, run the profile's regeneration recipe whose name matches the failing check (`REGEN_YARN_LOCK` for a lockfile check, `REGEN_LICENSES` for a license check; empty means none) on the bot's branch, push, and wait for green; if it stays red, or no recipe matches, BLOCKED with the failing check. A bot PR is never queued.
+1. **Bot PRs** (only when the profile's `BOT_PRS` is `merge-when-green`; `ignore` skips this). CodeRabbit skips bot-authored PRs, so the queue never merges them. Run the bot sweep once, `mq bots -p PROFILE` (skills/merge-queue-bots; docs/adr/0004), which applies these rules: one bot PR at a time, merged only when its required checks are green and it is approved (or the Policy's `bots.merge_without_review`), never with `--admin`, a red check goes to the inbox or a guarded Fix run, and the regeneration recipes (`REGEN_YARN_LOCK`, `REGEN_LICENSES`) are used for the matching check. A bot PR is never queued.
 2. **Suggest drafts.** List the open PRs that are not drafts and not in the queue, and suggest them, in merge order, in `state.md`. **Do not start the queue for them and do not mark anything ready.** The person chooses the order with `mq start` or `mq add`.
 
 Do not restart the queue. Exit.

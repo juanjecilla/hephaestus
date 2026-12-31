@@ -692,9 +692,9 @@ mq_setup
 mkdir -p "$STATE_DIR"; printf 'status=done\nat=2026-12-12T00:00:00Z\n' >"$STATE_DIR/last-exit"
 expect_has "mq status prints the verdict" "$("$MQ" status example-test 2>&1)" "DONE"
 
-# The Policy, Preflight, supervisor, lane and pre-review suites run in their own shells (they build their own fakes and git repos);
+# The Policy, Preflight, supervisor, lane, bot-sweep, installer and pre-review suites run in their own shells (they build their own fakes and git repos);
 # their counts are added to this one's.
-for suite in "$HERE/policy-preflight-test.sh" "$HERE/supervisor-test.sh" "$HERE/lane-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
+for suite in "$HERE/policy-preflight-test.sh" "$HERE/supervisor-test.sh" "$HERE/lane-test.sh" "$HERE/bots-test.sh" "$HERE/install-test.sh" "$X/../../coderabbit-pre-review/test/prereview-test.sh"; do
   if [ ! -x "$suite" ]; then
     # The pre-review skill is a sibling; a copy of this skill alone has no such suite, and that is not a failure.
     case "$suite" in */coderabbit-pre-review/*) echo; echo "  skipped: coderabbit-pre-review is not installed beside this skill"; continue ;; esac

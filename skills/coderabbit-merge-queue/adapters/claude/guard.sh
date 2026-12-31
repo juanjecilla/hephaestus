@@ -3,7 +3,8 @@
 # Shared by fix.sh and advice.sh: the guard prelude every headless run passes before it is spawned (docs/adr/0002,
 # docs/adr/0003). Source it after bin/mqlib.sh with PROFILE, REPO and MQ_RUN set; it defines functions only.
 #   guard_pr PR LOG_FN   the kill switch, a fork, an author outside the Policy's allow_logins (plus the owner), a PR
-#                        that is not open. Sets VIEW (the PR's JSON) and POL (the Policy file). Returns 0 to go on,
+#                        that is not open. With GUARD_BOT=1 (a bot Fix run, mq bots) the author must be in bots.logins
+#                        instead (default dependabot[bot]), and the owner is not enough. Sets VIEW (the PR's JSON) and POL (the Policy file). Returns 0 to go on,
 #                        3 for the kill switch, 4 refused, 6 GitHub or the Policy could not be read. A refusal Blocks
 #                        the PR. LOG_FN is called with the outcome word.
 #   run_env NAME=VALUE...  sets ENVV: the allow-listed environment (HOME, PATH, locale, MQ_FIX_PASS_ENV) plus the
@@ -24,7 +25,13 @@ guard_pr() {
   fi
   POL="$(policy_file)" || { echo "could not read the Policy on ${BASE_BRANCH:-main}" >&2; "$lg" policy; return 6; }
   author="$(vw .author.login)"
-  if ! { "$SKILL/bin/mqpolicy" --file "$POL" list allow_logins --default ''; printf '%s\n' "$owner"; } | grep -qxF -- "$author"; then
+  if [ -n "${GUARD_BOT:-}" ]; then
+    if ! "$SKILL/bin/mqpolicy" --file "$POL" list bots.logins --default 'dependabot[bot]' | grep -qxF -- "$author"; then
+      write_inbox "$pr" blocked "#$pr is authored by $author, who is not in the Policy's bots.logins; a bot Fix run is refused." \
+        "(a) fix it by hand" "(b) close it"
+      "$lg" refused-author; return 4
+    fi
+  elif ! { "$SKILL/bin/mqpolicy" --file "$POL" list allow_logins --default ''; printf '%s\n' "$owner"; } | grep -qxF -- "$author"; then
     write_inbox "$pr" blocked "#$pr is authored by $author, who is not in the Policy's allow_logins; a Fix run is refused." \
       "(a) add the login to allow_logins on the base branch" "(b) fix it by hand"
     "$lg" refused-author; return 4

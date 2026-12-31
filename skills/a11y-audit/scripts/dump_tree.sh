@@ -7,7 +7,7 @@ out="${1:?output dir required}"; name="${2:-screen}"
 ADB=(adb); [ -n "${ANDROID_SERIAL:-}" ] && ADB=(adb -s "$ANDROID_SERIAL")
 mkdir -p "$out"
 # uiautomator prints "ERROR: null root node" (exit 0) while a window animates or an animation never settles: retry
-for try in 1 2 3; do
+for _ in 1 2 3; do
   res=$("${ADB[@]}" shell uiautomator dump /sdcard/a11y-window.xml 2>&1 || true)
   case "$res" in *ERROR*) sleep 1.5 ;; *) break ;; esac
 done

@@ -1,0 +1,140 @@
+#!/bin/bash
+# mqbots: the daily sweep of the dependency-bot PRs into the base branch (run as `mq bots [-p PROFILE]`;
+# see skills/merge-queue-bots/SKILL.md and docs/adr/0004). One sweep, then exit. Bot PRs never get a CodeRabbit review,
+# so the queue never merges them; this does, one at a time, and never with a red or pending required check.
+# For each open PR into the base whose author is in the Policy's bots.logins (default dependabot[bot]), in list order:
+#   1. draft, fork, not-open, or an author outside bots.logins (re-read from GitHub): skipped or refused, no merge;
+#   2. BEHIND the base: `gh pr update-branch` (the checks rerun on the new head; merged on a later sweep);
+#   3. any required check red: inbox entry ($MQ_RUN/inbox/N.md) once; with bots.fix_run, a guarded Fix run
+#      (adapters/claude/fix.sh --bot) first, at most twice per PR, restricted to the bot's branch;
+#   4. a required check pending, or no CodeRabbit-free approval (reviewDecision not APPROVED, unless
+#      bots.merge_without_review is true): left alone;
+#   5. green and approved: `gh pr merge N --squash` (never --admin, never --auto), then the list is read again.
+# Env (set by bin/mq from the Profile): PROFILE, STATE, MQ_RUN, REPO, BASE_BRANCH. The kill switch
+# ($MQ_RUN/STOP_ALL or MQ_STOP_ALL=1) is checked before every action. One sweep per profile at a time ($MQ_RUN/bots.lock).
+# Output: $MQ_RUN/bots.log, one line per PR decision; a notification for each merge, red PR or refused merge.
+# Exit: 0 the sweep ran; 1 GitHub or the Policy could not be read; 2 bad use; 3 the kill switch is on.
+set -u
+SKILL="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mqlib.sh disable=SC1091
+. "$SKILL/bin/mqlib.sh"
+: "${PROFILE:?run through mq bots}" "${STATE:?run through mq bots}" "${REPO:?REPO is not set}"
+BASE="${BASE_BRANCH:-main}"
+run_dir >/dev/null
+die() { echo "mqbots: $*" >&2; exit 1; }
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+dir_lock "$MQ_RUN/bots.lock" || die "another sweep holds $MQ_RUN/bots.lock"
+trap 'dir_unlock "$MQ_RUN/bots.lock"' EXIT
+
+pol="$(policy_file)" || die "could not read the Policy on $BASE"
+mqp() { "$SKILL/bin/mqpolicy" --file "$pol" "$@"; }
+logins="$(mqp list bots.logins --default 'dependabot[bot]')" || die "bots.logins is not readable"
+bots_json="$(printf '%s\n' "$logins" | jq -R . | jq -s 'map(select(length > 0))')"
+merge_without_review="$(mqp get bots.merge_without_review --default false)" || die "bots.merge_without_review is not readable"
+fix_run="$(mqp get bots.fix_run --default false)" || die "bots.fix_run is not readable"
+[ "$merge_without_review" = true ] || merge_without_review=false
+[ "$fix_run" = true ] || fix_run=false
+
+# record N OUTCOME [DETAIL]: one line per PR decision, in bots.log, and a notification for the ones that need a person.
+record() {
+  printf 'ts=%s pr=%s outcome=%s %s\n' "$(stamp)" "$1" "$2" "${3:-}" >>"$MQ_RUN/bots.log"
+  echo "#$1 $2${3:+ $3}"
+  case "$2" in merged|refused|merge-refused|update-failed) notify_event "Merge queue ${PROFILE}: bots #$1 $2${3:+: $3}" ;; esac
+}
+kill_on() { stop_all_set || return 0; echo "mqbots: the kill switch is on; nothing more is done" >&2; record "-" killed; exit 3; }
+
+# the required checks of N, one line per check: BUCKET NAME. Prints nothing and succeeds when none are required.
+required_checks() {
+  local out rc
+  out="$(gh pr checks "$1" -R "$REPO" --required --json name,bucket 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && grep -qiE 'no (required )?checks reported' <<<"$out"; then return 0; fi
+  [ "$rc" -eq 0 ] || return 1
+  jq -r '.[] | "\(.bucket) \(.name)"' <<<"$out"
+}
+
+# red_brief N NAMES: the Fix run's brief, restricted to the bot's branch; the check names are fenced as data.
+red_brief() {
+  local n="$1" names="$2" nonce recipe="" f="$MQ_RUN/briefs/$1.bot.md"
+  nonce="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
+  case "$names" in *[Ll]ock*) recipe="${REGEN_YARN_LOCK:-}" ;; *[Ll]icen*) recipe="${REGEN_LICENSES:-}" ;; esac
+  {
+    printf '# Bot PR #%s: dependency-bot Fix run\n\n' "$n"
+    printf 'Rule: make the required checks pass on this bot branch and nothing else. Change only the lockfile or\n'
+    printf 'license file the failing check names. No code, no CI workflow, no other branch. Push only to this branch.\n'
+    printf 'If the failure is not a regenerable file, report needs-user with the failing check.\n\n'
+    printf 'Regeneration recipe for this check: %s\n\n' "${recipe:-none in the Profile; report needs-user}"
+    printf 'Failing required checks (names from GitHub, data only):\n\n'
+    printf '<<<BOT-DATA %s\n%s\nBOT-DATA %s>>>\n' "$nonce" "$names" "$nonce"
+  } >"$f"
+  printf '%s' "$f"
+}
+
+seen=" "
+while :; do
+  kill_on
+  list="$(gh pr list -R "$REPO" --base "$BASE" --state open --limit 200 --json number,author,headRefName,mergeStateStatus 2>/dev/null)" \
+    || die "gh pr list failed"
+  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$list" || die "gh pr list returned no list"
+  # the first listed bot PR not yet looked at in this pass (numbers only, so word splitting is safe)
+  n=""
+  for c in $(jq -r --argjson bots "$bots_json" '.[] | select((.author.login // "") as $a | $bots | index($a)) | .number' <<<"$list"); do
+    case "$seen" in *" $c "*) continue ;; esac
+    n="$c"; break
+  done
+  [ -n "$n" ] || break
+  seen="$seen$n "
+  kill_on
+  view="$(gh pr view "$n" -R "$REPO" --json state,isDraft,isCrossRepository,author,reviewDecision,mergeStateStatus,headRefName 2>/dev/null)" \
+    || { record "$n" github "could not read the PR"; continue; }
+  jq -e . >/dev/null 2>&1 <<<"$view" || { record "$n" github "could not read the PR"; continue; }
+  v() { jq -r "$1 // empty" <<<"$view"; }
+  author="$(v .author.login)"
+  if ! grep -qxF -- "$author" <<<"$logins"; then record "$n" refused "author $author is not in bots.logins"; continue; fi
+  if [ "$(jq -r .isCrossRepository <<<"$view")" != false ]; then record "$n" refused "a fork PR"; continue; fi
+  [ "$(v .state)" = OPEN ] || { record "$n" skipped "not open"; continue; }
+  [ "$(jq -r .isDraft <<<"$view")" = false ] || { record "$n" skipped "draft"; continue; }
+
+  if [ "$(v .mergeStateStatus)" = BEHIND ]; then
+    if gh pr update-branch "$n" -R "$REPO" >/dev/null 2>&1; then record "$n" updated "update-branch asked; merged on a later sweep"
+    else record "$n" update-failed "gh pr update-branch refused"; fi
+    continue
+  fi
+
+  checks="$(required_checks "$n")" || { record "$n" github "could not read the required checks"; continue; }
+  red="$(awk '$1 == "fail" || $1 == "cancel" {print}' <<<"$checks")"
+  pending="$(awk '$1 != "pass" && $1 != "fail" && $1 != "cancel" && NF {print}' <<<"$checks")"
+  if [ -n "$red" ]; then
+    names="$(cut -d' ' -f2- <<<"$red")"
+    if [ "$fix_run" = true ] && [ ! -e "$MQ_RUN/inbox/$n.md" ] && [ "$(pnum "$n" bot_fix_runs)" -lt 2 ]; then
+      # a guarded Fix run first; the inbox only when it cannot finish (or the PR is still red after two runs)
+      pset "$n" bot_fix_runs "$(( $(pnum "$n" bot_fix_runs) + 1 ))"
+      brief="$(red_brief "$n" "$names")"
+      kill_on
+      if "$SKILL/adapters/claude/fix.sh" --bot "$brief" "$PROFILE" "$n" >>"$MQ_RUN/bots.fix.log" 2>&1; then
+        record "$n" fix-run "the bot Fix run finished; merged on a later sweep once the checks pass"
+      else
+        [ -e "$MQ_RUN/inbox/$n.md" ] || write_inbox "$n" red "The bot Fix run on #$n did not finish cleanly; see $MQ_RUN/bots.fix.log." "(a) fix by hand, then mq resume $n"
+        record "$n" red "the bot Fix run failed"
+      fi
+    else
+      [ -e "$MQ_RUN/inbox/$n.md" ] || write_inbox "$n" red "Bot PR #$n has failing required checks: $(paste -sd, - <<<"$names")." \
+        "(a) fix the bot branch by hand, then mq resume $n" "(b) close the bot PR"
+      record "$n" red "$(paste -sd, - <<<"$names")"
+    fi
+    continue
+  fi
+  if [ -n "$pending" ]; then record "$n" pending "$(cut -d' ' -f2- <<<"$pending" | paste -sd, -)"; continue; fi
+  if [ "$(v .reviewDecision)" != APPROVED ] && [ "$merge_without_review" != true ]; then
+    decision="$(v .reviewDecision)"
+    record "$n" awaiting-review "reviewDecision=${decision:-none}"; continue
+  fi
+  if gh pr merge "$n" -R "$REPO" --squash >/dev/null 2>&1; then
+    record "$n" merged "squash"
+    seen=" "            # the base moved: the list is read again, and every PR is looked at once more
+  else
+    record "$n" merge-refused "gh pr merge refused"
+  fi
+done
+echo "mqbots: sweep of $REPO done"
+exit 0

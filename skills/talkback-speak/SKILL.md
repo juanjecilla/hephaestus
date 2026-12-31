@@ -13,7 +13,7 @@ python3 skills/talkback-speak/scripts/speak.py out/home.xml
 
 ```
   1  Search movies & TV, edit box, double tap to activate
-  2  Welcome to Muviss
+  2  Welcome to the app
   6  Got it, button, double tap to activate
  16  «unlabeled», button, double tap to activate        ← a blind user hears this
 ```
