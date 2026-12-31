@@ -183,3 +183,31 @@ In December 2026 the reply became "Your included review limit is currently reach
 A queue that sleeps through review windows inside one long agent session pays for its context on every wake. The prompt cache expires after about an hour idle, so each wake after a gap rewrote most of the session, even right after a compaction. Most of the cost of a long backlog was those rewrites, not the fixes. Compacting earlier shrank each rewrite and made them more frequent. A keep-alive halved the cost but only hid the idle time.
 
 The fix is to hold no idle context: the queue's scripts keep the clock and an agent run starts only on an event (a stop, a finished queue, a death), reads the state from disk, acts and exits. See `docs/adr/0001-event-driven-queue-runs.md` at the repo root and `RUNBOOK.md`. Any design that keeps an agent alive across a sleep should be measured against this.
+
+## A rebuilt commit can carry a personal author email
+
+Cherry-picked and merge commits keep the author of the original commit. When that author is a personal email, the repository's commit-email rule rejects the push. Rewrite the author of the commits the run made, not the base's: `git rebase --exec 'git commit --amend --no-edit --reset-author' <base>` with the noreply identity set on the command line (`git -c user.name=… -c user.email=…`), then `git push --force-with-lease=<branch>:<old sha>`. `mq verify-push` checks that each commit the run made carries `MQ_COMMIT_EMAIL`, so a Fix run follows the same rule.
+
+## A required check can stay pending after its run succeeded
+
+A required check stayed pending although its workflow run had succeeded. Drafting and marking the PR ready again did not clear it, because the red or pending status stays on that commit until a new report arrives. Rerun the workflow run (`gh run rerun <id>`), then wait until the check reads green before restarting the queue.
+
+## A label that exempts a guard may need a companion label
+
+A label that exempts a PR from a guard was not enough on its own: the guard also read a second label. Before relying on an exemption, read the guard's job for every label it inspects, and add the companion label it needs.
+
+## Resolve open review threads before the merge when the repository requires it
+
+A ruleset that requires resolved conversations refuses the merge of an approved PR while any thread is open. Answer every root comment, then resolve the threads, before the merge is asked for. Preflight's `threads` check covers the unanswered ones.
+
+## Check whether the base already has the parent's fix before rebuilding a stack child
+
+A stacked child can hold commits its parent's fix already brought in: the parent may have landed by squash, or through another PR. Before rebuilding the child, run `git cherry origin/<base> <branch>` (a `-` line is a commit the base already has) or `git log --oneline origin/<base> -- <path>`. Drop the commits the base has, and rebuild only what is left.
+
+## Remove merged PRs from the restart list
+
+A restart list that still names a merged PR runs it again. Filter the list against the open PRs before every `mq start`: `gh pr list --state open`. `mq requeue` and the supervisor's order do this on their own; a list written by hand does not.
+
+## The review bot's rate limit is per developer and per repository
+
+The review bot's limit may apply per developer and per repository, not per PR, so two repositories under one developer account can share a budget. This queue's window stamp is per repository (`repo_stamp`), so it cannot see a review spent in another repository. Read the scope the reply names before assuming the limit is local to the PR, and stagger queues that run in two repositories at once.

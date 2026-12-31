@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A daily dependency-bot sweep for one repository profile (skills/merge-queue-bots).
+     Replace every __PLACEHOLDER__: __MQ_HOME__ is the coderabbit-merge-queue directory, __PROFILE__ the profile name,
+     __HOME__ your home directory. Copy to ~/Library/LaunchAgents/com.example.mq-bots.<profile>.plist, then:
+       launchctl load ~/Library/LaunchAgents/com.example.mq-bots.<profile>.plist
+     Logs go to the profile's state directory (~/.local/state/mq/<profile>/bots.out). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.mq-bots.__PROFILE__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__MQ_HOME__/bin/mq</string>
+    <string>bots</string>
+    <string>-p</string>
+    <string>__PROFILE__</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/state/mq/__PROFILE__/bots.out</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/state/mq/__PROFILE__/bots.out</string>
+</dict>
+</plist>

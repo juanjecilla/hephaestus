@@ -28,6 +28,11 @@
     "./skills/device-toggles",
     "./skills/talkback-speak",
     "./skills/contrast-check",
-    "./skills/coderabbit-merge-queue"
+    "./skills/coderabbit-merge-queue",
+    "./skills/coderabbit-pre-review",
+    "./skills/merge-queue-run",
+    "./skills/merge-queue-fix",
+    "./skills/merge-queue-preflight",
+    "./skills/merge-queue-bots"
   ]
 }

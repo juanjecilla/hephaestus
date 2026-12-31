@@ -43,9 +43,18 @@ stamp_scope: repo
 # request becomes one explicit `@coderabbitai full review` comment.
 explicit_review_after: 5
 
-# Documented. Bot PRs (Dependabot, Renovate) get no CodeRabbit review. Today the Profile's BOT_PRS decides.
+# Bot PRs (Dependabot, Renovate) get no CodeRabbit review. merge_when_green is documented only: the Profile's BOT_PRS
+# still decides the done step. The keys below are read by mq bots (bin/mqbots).
 bots:
   merge_when_green: true
+  # Read by: mq bots (bin/mqbots). Logins whose PRs the daily sweep may merge, compared by exact login.
+  logins: ["dependabot[bot]"]
+  # Read by: mq bots. true only where the review bot skips bot authors (it does not review them, so no
+  # approval will come): then a green bot PR merges without a review. Default false.
+  merge_without_review: false
+  # Read by: mq bots. true: a red bot PR gets a guarded Fix run restricted to its branch (twice at most),
+  # before the inbox. Default false: a red bot PR only goes to the inbox.
+  fix_run: false
 
 # Read by: the lane (bin/mqlane). Optional second reviewer on lane PRs, off by default. When `sourcery` is true
 # and `sourcery_request_cmd` is set, the lane runs the command once per head SHA of a lane PR, as

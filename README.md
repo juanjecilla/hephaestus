@@ -27,10 +27,14 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 
 | Skill | Does | Needs |
 |---|---|---|
-| [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks. On each stop or finish an agent run reads [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md), fixes what it can, restarts the queue or asks you. Runs headless on Claude Code through an adapter; the runbook is portable | bash, gh, jq, and for the agent runs `claude` |
+| [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | the router: which subskill to load for each step, the install line, the Rules. The scripts live in its `bin/`; the reference is [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md) | bash, gh, jq |
+| [`merge-queue-run`](skills/merge-queue-run) | start, add to, check, restart and resume a queue: one PR per CodeRabbit review window, merged only on approval + green required checks | bash, gh, jq |
+| [`merge-queue-fix`](skills/merge-queue-fix) | fix a PR a queue stopped on: the Fix-run protocol, round rules, Family and strikes, the read-only Advice run, the two fixer agents | bash, gh, jq; `claude` for headless runs |
+| [`merge-queue-preflight`](skills/merge-queue-preflight) | the gate before a review is requested, the repository's Policy, and the pre-review lane | bash, gh, jq, python3 |
+| [`merge-queue-bots`](skills/merge-queue-bots) | a daily sweep that merges dependency-bot PRs one at a time when their checks are green and they are approved; launchd template included | bash, gh, jq |
 | [`coderabbit-pre-review`](skills/coderabbit-pre-review) | deterministic checks over a branch's diff for the findings that send PRs back for another round (git paths without `-z`, unpaginated reads, swallowed failures, locale and store-listing parity, migration numbers, test names, docs and PR-text drift), plus a checklist for the judgement calls. The queue's Preflight runs it | git, python3, jq |
 
-[`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session; [`docs/adr/0002-supervisor-headless-guards.md`](docs/adr/0002-supervisor-headless-guards.md) records the supervisor, the guards on its headless Fix runs, skip-ahead and the per-repository window.
+[`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session; [`docs/adr/0002-supervisor-headless-guards.md`](docs/adr/0002-supervisor-headless-guards.md) records the supervisor, the guards on its headless Fix runs, skip-ahead and the per-repository window; [`docs/adr/0003-lane-and-advice-runs.md`](docs/adr/0003-lane-and-advice-runs.md) the pre-review lane and the Advice run; [`docs/adr/0004-subskill-split-and-bot-sweep.md`](docs/adr/0004-subskill-split-and-bot-sweep.md) the split into subskills and the bot sweep.
 
 ### Merge queue: usage
 
@@ -47,6 +51,9 @@ skills/coderabbit-merge-queue/bin/mq answer myrepo "option a"           # answer
 skills/coderabbit-merge-queue/bin/mq supervisor myrepo 620 624 593      # run as a tracked background command
 MQ_PROFILE=myrepo skills/coderabbit-merge-queue/bin/mq resume 624       # after writing the ruling in notes/624.md
 MQ_PROFILE=myrepo skills/coderabbit-merge-queue/bin/mq stop-all         # the kill switch
+
+# dependency-bot PRs: one sweep (run it daily; launchd template in coderabbit-merge-queue/launchd/)
+skills/coderabbit-merge-queue/bin/mq bots -p myrepo
 ```
 
 State is in `~/.local/state/mq/<profile>/` (`state.md`, `runs.log`, the queue's exit record); frozen copies of the scripts run from `~/.cache/merge-queue-run/`.
@@ -62,9 +69,14 @@ Claude Code:
 ```
 *Checked 2026-11-21: both lines install v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes.*
 
-Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, and the pair `coderabbit-merge-queue` / `coderabbit-pre-review`: the queue's Preflight runs `prereview`, and `prereview` reads the Policy with the queue's `bin/mqpolicy` (without it, it runs its default checks). Copy both.
+Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`. The merge-queue family is one unit: `coderabbit-merge-queue` (the router and its `bin/`), its four subskills (`merge-queue-run`, `merge-queue-fix`, `merge-queue-preflight`, `merge-queue-bots`) and `coderabbit-pre-review`. They reference each other by sibling path, so copy all six together, or run the installer, which links them into `~/.claude/skills` and the fixer agents into `~/.claude/agents`:
 
-Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight, supervisor and pre-review suites too).
+```bash
+skills/coderabbit-merge-queue/bin/mq-install            # dry run: prints what it would do
+skills/coderabbit-merge-queue/bin/mq-install --apply    # links them; --copy copies; --force moves an existing entry aside
+```
+
+Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq, git and python3; it runs the scripts against a fake `gh` and a fake `claude`, and runs the Policy, Preflight, supervisor, lane, bot-sweep, installer and pre-review suites too).
 
 ## Try it in two minutes
 

@@ -1,0 +1,49 @@
+#!/bin/bash
+# A stand-in for `gh` for bots-test.sh (bin/mqbots and the bot Fix run). State is JSON in $FAKE_DIR:
+#   prs.json           what `gh pr list --json …` sees (the open PRs into the base); a merge removes its entry,
+#                      an update-branch sets its mergeStateStatus to CLEAN
+#   pr-N.json          what `gh pr view N --json …` sees (with --jq/-q, the filter is applied); fail-list makes `pr list` fail
+#   checks-N.json      [{name, bucket}] for `gh pr checks N --required`; missing: "no required checks reported"
+#   api/<path>.json    what `gh api <path>` returns, `/` written as `_` (missing: [])
+# Every call is logged to $FAKE_DIR/log. `pr merge` with --admin is logged as such, so a test can assert it never happens.
+set -u
+echo "$*" >>"$FAKE_DIR/log"
+filter=""; args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q|--jq) filter="$2"; shift 2 ;;
+    --json|--repo|-R|--base|--state|--limit) shift 2 ;;
+    --required|--paginate|--squash|--admin|--auto|--delete-branch) [ "$1" = --admin ] && touch "$FAKE_DIR/admin-used"; shift ;;
+    --*) shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+out() { if [ -n "$filter" ]; then jq -r "$filter" "$1"; else cat "$1"; fi; }
+if [ "${args[0]:-}" = api ]; then
+  f="$FAKE_DIR/api/$(tr / _ <<<"${args[1]}").json"
+  if [ -e "$f" ]; then jq -r "${filter:-.}" "$f"; else echo '[]'; fi
+  exit 0
+fi
+cmd="${args[0]:-} ${args[1]:-}"; n="${args[2]:-}"
+case "$cmd" in
+  "pr list") if [ -e "$FAKE_DIR/fail-list" ]; then echo "error connecting to api.github.com" >&2; exit 1; fi
+    out "$FAKE_DIR/prs.json" ;;
+  "pr view")
+    [ -e "$FAKE_DIR/pr-$n.json" ] || { echo "no pull request $n" >&2; exit 1; }
+    out "$FAKE_DIR/pr-$n.json" ;;
+  "pr checks")
+    if [ ! -e "$FAKE_DIR/checks-$n.json" ]; then echo "no required checks reported on the 'x' branch" >&2; exit 1; fi
+    cat "$FAKE_DIR/checks-$n.json" ;;
+  "pr merge")
+    if [ -e "$FAKE_DIR/fail-merge" ]; then echo "merge refused" >&2; exit 1; fi
+    touch "$FAKE_DIR/merged-$n"
+    jq --argjson n "$n" '[.[] | select(.number != $n)]' "$FAKE_DIR/prs.json" >"$FAKE_DIR/.prs" && mv "$FAKE_DIR/.prs" "$FAKE_DIR/prs.json" ;;
+  "pr update-branch")
+    if [ -e "$FAKE_DIR/fail-update" ]; then echo "cannot update" >&2; exit 1; fi
+    jq --argjson n "$n" '[.[] | if .number == $n then .mergeStateStatus = "CLEAN" else . end]' "$FAKE_DIR/prs.json" >"$FAKE_DIR/.prs" \
+      && mv "$FAKE_DIR/.prs" "$FAKE_DIR/prs.json"
+    [ -e "$FAKE_DIR/pr-$n.json" ] && jq '.mergeStateStatus = "CLEAN"' "$FAKE_DIR/pr-$n.json" >"$FAKE_DIR/.pr" && mv "$FAKE_DIR/.pr" "$FAKE_DIR/pr-$n.json"
+    : ;;
+  "pr ready"|"pr edit"|"pr comment"|"pr review") : ;;
+  *) : ;;
+esac

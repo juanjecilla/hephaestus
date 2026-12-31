@@ -1,0 +1,70 @@
+#!/bin/bash
+# mq-install: put the merge-queue skills and coderabbit-pre-review into an agent's skills folder, all together.
+#   mq-install [--dry-run | --apply] [--copy] [--force] [--dest DIR] [--agents DIR]
+# The skills: coderabbit-merge-queue (the router, bin/, RUNBOOK), its four subskills (merge-queue-run, -fix,
+# -preflight, -bots) and coderabbit-pre-review. They reference each other by sibling path, so they install together.
+# The fixer agents (merge-queue-fix/agents/*.md) go to --agents (default ~/.claude/agents).
+# Default is a dry run: it prints what it would do. --apply does it. Default mode is a symlink to this checkout
+# (a `git pull` updates the install); --copy copies instead.
+# An existing entry is never overwritten: it is reported and left alone. --force moves it to
+# DEST/.mq-backup-<UTC time>/ first, then installs.
+# Env: MQ_SKILLS_DEST (default ~/.claude/skills), MQ_AGENTS_DEST (default ~/.claude/agents).
+# Exit: 0 done (or a dry run); 1 a source is missing or a step failed; 2 bad usage.
+set -u
+BIN="$(cd "$(dirname "$0")" && pwd)"
+SKILLS_SRC="$(cd "$BIN/../.." && pwd)"
+DEST="${MQ_SKILLS_DEST:-$HOME/.claude/skills}"
+AGENTS="${MQ_AGENTS_DEST:-$HOME/.claude/agents}"
+apply=0; copy=0; force=0
+SKILLS=(coderabbit-merge-queue merge-queue-run merge-queue-fix merge-queue-preflight merge-queue-bots coderabbit-pre-review)
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) apply=1; shift ;;
+    --dry-run) apply=0; shift ;;
+    --copy) copy=1; shift ;;
+    --force) force=1; shift ;;
+    --dest) [ $# -ge 2 ] || usage; DEST="$2"; shift 2 ;;
+    --agents) [ $# -ge 2 ] || usage; AGENTS="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+say() { if [ "$apply" = 1 ]; then echo "  $*"; else echo "would $*"; fi; }
+ts="$(date -u +%Y%m%dT%H%M%SZ)"
+failed=0
+
+# place SRC DST: one entry. Existing identical symlink: nothing to do. Other existing entry: skip, or move aside with --force.
+place() {
+  local src="$1" dst="$2" label="$3"
+  if [ -L "$dst" ] && [ "$(cd "$dst" 2>/dev/null && pwd -P)" = "$(cd "$src" && pwd -P)" ] && [ "$copy" = 0 ]; then
+    echo "already installed: $label"; return 0
+  fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ "$force" = 0 ]; then echo "exists, left alone: $dst (use --force to move it aside)"; return 0; fi
+    local bak="$DEST/.mq-backup-$ts"
+    if [ "$apply" = 1 ] && ! { mkdir -p "$bak" && mv "$dst" "$bak/$label"; }; then
+      echo "could not move $dst" >&2; failed=1; return 1
+    fi
+    say "move aside $dst -> $bak/$label"
+  fi
+  if [ "$apply" = 1 ]; then
+    if [ "$copy" = 1 ]; then cp -R "$src" "$dst" || { echo "copy failed: $label" >&2; failed=1; return 1; }
+    else ln -s "$src" "$dst" || { echo "link failed: $label" >&2; failed=1; return 1; }; fi
+    echo "installed: $label -> $dst"
+  else
+    say "$([ "$copy" = 1 ] && echo copy || echo link) $label -> $dst"
+  fi
+}
+
+for s in "${SKILLS[@]}"; do
+  if [ ! -f "$SKILLS_SRC/$s/SKILL.md" ]; then echo "mq-install: missing source $SKILLS_SRC/$s/SKILL.md" >&2; exit 1; fi
+done
+[ "$apply" = 1 ] && mkdir -p "$DEST" "$AGENTS"
+[ "$apply" = 0 ] && echo "dry run (pass --apply to install): skills to $DEST, agents to $AGENTS"
+for s in "${SKILLS[@]}"; do place "$SKILLS_SRC/$s" "$DEST/$s" "$s"; done
+for a in "$SKILLS_SRC"/merge-queue-fix/agents/*.md; do
+  place "$a" "$AGENTS/$(basename "$a")" "agent $(basename "$a")"
+done
+[ "$failed" = 0 ] || exit 1
+exit 0

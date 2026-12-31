@@ -18,6 +18,8 @@
 #                                        Advice runs start again from 0)
 #   mq hold|unhold [P] N                 keep N out of the window, or let it back in
 #   mq stop-all [P] [--clear]            the kill switch: no Fix run is spawned and the supervisor stops
+# Dependency bots (docs/adr/0004; skills/merge-queue-bots/SKILL.md):
+#   mq bots [-p P]                       one daily sweep of the bot PRs into the base branch (bin/mqbots)
 # Steps are the ones fullqueue.sh takes: N, base:N, close:N:M.
 # Profile: ~/.config/mq/profiles/<profile>.env (see profiles/example.env in the skill).
 # State:   ~/.local/state/mq/<profile>/   (state.md, last-exit, queue.steps, queue.log, runs.log)
@@ -72,6 +74,8 @@ launch() {
   cp -R "$SKILL/." "$run/" && rm -rf "$run/.git"
   # preflight runs prereview from the sibling skill; freeze it with the rest.
   [ -d "$SKILL/../coderabbit-pre-review" ] && cp -R "$SKILL/../coderabbit-pre-review" "$run/pre-review"
+  # the fixer agents live in the merge-queue-fix skill; freeze them as fix-agents/ for the same reason.
+  [ -d "$SKILL/../merge-queue-fix/agents" ] && { mkdir -p "$run/fix-agents" && cp "$SKILL/../merge-queue-fix/agents/"*.md "$run/fix-agents/"; }
   printf '%s\n' "$@" >"$STATE/queue.steps"
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
   # detached, so the queue's own exit is not held up by a long run.
@@ -242,6 +246,7 @@ case "${1:-}" in
   lane) shift; with_profile "$@"
     DIR_LOCK_WAIT=0 dir_lock "$STATE/supervisor.lock" || die "the supervisor holds $STATE/supervisor.lock; the lane runs in its loop"
     "$SKILL/bin/mqlane"; rc=$?; dir_unlock "$STATE/supervisor.lock"; exit "$rc" ;;
+  bots) shift; with_profile "$@"; exec "$SKILL/bin/mqbots" ;;
   requeue) shift; cmd_requeue "$@" ;;
   resume) shift; cmd_resume "$@" ;;
   hold|unhold) cmd_hold "$@" ;;
