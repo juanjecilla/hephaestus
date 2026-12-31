@@ -8,9 +8,9 @@ In the GitHub app settings for the account that owns this repository, enable Sou
 
 ## 2. Main ruleset: require CodeRabbit approval and resolved conversations
 
-Create a branch ruleset on `main` that requires an approving CodeRabbit review and resolved review conversations before merge.
+Create a branch ruleset on `main` that requires the passing `CodeRabbit` status check and resolved review conversations before merge. GitHub does not enforce a CodeRabbit approval here: a bot review does not count toward `required_approving_review_count`, which stays `0`. The merge queue checks for a CodeRabbit `APPROVED` review before it merges, so that approval is enforced by the queue, not by GitHub.
 
-Placeholders to replace: `OWNER` (the account that owns the repo), `REPO` (`hephaestus`), and `APP_ID` (the numeric id of the CodeRabbit GitHub app as installed on the repo; look it up with `gh api /repos/OWNER/REPO/installations`). Do not guess the id.
+Placeholders to replace: `OWNER` (the account that owns the repo), `REPO` (`hephaestus`), and `APP_ID` (the numeric id of the CodeRabbit GitHub app; look it up with `gh api /apps/coderabbitai --jq .id`). Do not guess the id.
 
 ```bash
 gh api --method POST repos/OWNER/REPO/rulesets --input - <<'JSON'
@@ -49,7 +49,7 @@ Notes on the body:
 
 - `required_review_thread_resolution: true` is the "resolved conversations" requirement.
 - The CodeRabbit approval is enforced as a required status check named `CodeRabbit`, bound to the app through `integration_id`. Confirm the check name the app actually posts on a test PR before relying on it.
-- `required_approving_review_count` is `0` on purpose: the gate is the CodeRabbit check, not a human approval count. Raise it if you also want a human approval.
+- `required_approving_review_count` is `0` on purpose: the gate is the CodeRabbit check, not a human approval count. Raise it if you also want a human approval. A CodeRabbit review never counts toward this count, so the CodeRabbit approval is enforced by the merge queue, not by this ruleset.
 - This file does not apply the ruleset. Run the command yourself after replacing the placeholders, and check the result under Settings > Rules.
 
 ## 3. CodeRabbit OSS limits
