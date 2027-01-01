@@ -10,9 +10,9 @@ Created because `skills/coderabbit-merge-queue/GLOSSARY.md` does not exist on `o
 
 **Family**: one file or function flagged in two Rounds of the same PR.
 
-**Fix run**: a run that changes the PR's code in response to a Stop or a finding.
+**Fix run**: a run whose purpose is resolving a Stop's findings or a finding. It may end without a change, for example when the findings are already fixed or invalid; a Fix run that ends ready-to-restart with no change counts as a Strike (see **Strike**).
 
-**Advice run**: a run that only asks for an opinion on a finding and changes nothing.
+**Advice run**: a run that only asks for an opinion on a finding and changes nothing. An Advice run is not a Fix run, because its purpose is an opinion, not resolving findings.
 
 **Lane**: the pre-review runs on the next queued drafts. A Lane never runs on the PR that is in the CodeRabbit slot.
 
