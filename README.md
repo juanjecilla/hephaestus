@@ -28,7 +28,7 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 
 | Skill | Does | Needs |
 |---|---|---|
-| [`ui-design`](skills/ui-design) | audits Web, Android, and iOS UI against a source-backed catalog of 68 rules; fixes safe issues and proposes risky removals; supports `--report-only`, `--platform web\|android\|ios`, `--scope <path\|screen>`, and `--deep` | python3; optional browser for runtime web measurements (Chrome/Playwright/DevTools) |
+| [`ui-design`](skills/ui-design) | audits Web, Android, and iOS UI against a source-backed catalog of 68 rules; fixes safe issues and proposes risky removals; supports `--report-only`, `--platform web\|android\|ios`, `--scope <path\|screen>`, and `--deep` | python3; optional browser for runtime web measurements (Chrome/Playwright/DevTools); for Android audits, the companion `a11y-audit` (and its `talkback-speak`) |
 
 The canonical knowledge lives inside the skill: [catalog](skills/ui-design/references/catalog.md), [rules](skills/ui-design/references/rules.md), [source register and maps](skills/ui-design/references/sources.md), [profile notes](skills/ui-design/references/profile-tips.md), and platform layers for [Web](skills/ui-design/references/web.md), [Android](skills/ui-design/references/android.md), and [iOS](skills/ui-design/references/ios.md). The static scanners (`scan_web.py`, `scan_compose_ui.py`, `scan_swiftui.py`) are advisory by default and support `--json`, `--only`, and `--strict`. `audit_browser.js` returns advisory browser measurements; `validate_kb.py` checks catalog traceability.
 
@@ -68,7 +68,7 @@ Claude Code:
 ```
 *Checked 2026-11-21: both lines installed v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes. This tree declares v0.2.0 with the UI design module added.*
 
-Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
+Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, and `ui-design`, whose Android reference points to `a11y-audit`. Copy `a11y-audit` and `talkback-speak` too if you want `ui-design` to cover Android.
 
 Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` (uses headless Chrome when available for `audit_browser.js`; skips that test if Chrome is missing).
 

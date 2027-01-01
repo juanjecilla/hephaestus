@@ -105,6 +105,8 @@ def parse_source_maps(errors: list[str], rules: dict[str, dict[str, str]]) -> tu
             errors.append(f"sources.md: malformed video map row for {code}")
             continue
         rule_ids = [r.strip() for r in cells[2].split(",") if r.strip()]
+        if not rule_ids:
+            errors.append(f"sources.md: {code} has no canonical-rule target")
         if code in video_map:
             errors.append(f"sources.md: duplicate video code {code}")
         video_map[code] = rule_ids
@@ -134,6 +136,8 @@ def parse_source_maps(errors: list[str], rules: dict[str, dict[str, str]]) -> tu
             errors.append(f"sources.md: malformed gwevans map row for {code}")
             continue
         rule_ids = [r.strip() for r in cells[2].split(",") if r.strip()]
+        if not rule_ids:
+            errors.append(f"sources.md: {code} has no canonical-rule target")
         if code in gwevans_map:
             errors.append(f"sources.md: duplicate gwevans code {code}")
         gwevans_map[code] = rule_ids

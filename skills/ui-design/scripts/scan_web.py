@@ -261,7 +261,9 @@ def scan_file(path: Path) -> list[dict]:
             selector = clean_text(match.group(1))
             if selector.startswith("@"):
                 continue
-            line_no = content.count("\n", 0, match.start()) + 1
+            # The match begins at the preceding newlines; count lines from the selector.
+            selector_start = match.start(1) + len(match.group(1)) - len(match.group(1).lstrip())
+            line_no = content.count("\n", 0, selector_start) + 1
             record(
                 findings,
                 seen,
@@ -273,7 +275,8 @@ def scan_file(path: Path) -> list[dict]:
 
     # behavior-09: CSS rule hiding webkit scrollbars.
     for match in re.finditer(
-        r"::-webkit-scrollbar[^{}]*\{[^{}]*(?:display\s*:\s*none|width\s*:\s*0|height\s*:\s*0)[^{}]*\}",
+        # A zero dimension is `0` or `0px` exactly: `0.5em` and `0.75rem` keep the bar visible.
+        r"::-webkit-scrollbar[^{}]*\{[^{}]*(?:display\s*:\s*none|width\s*:\s*0(?:px)?(?![\w.%])|height\s*:\s*0(?:px)?(?![\w.%]))[^{}]*\}",
         content,
         re.I,
     ):

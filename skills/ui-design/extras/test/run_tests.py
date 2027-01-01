@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -278,7 +279,13 @@ def test_browser_audit() -> None:
         f"browser positive missed {sorted(BROWSER_RULES - found)}, "
         f"extra {sorted(found - BROWSER_RULES)}"
     )
-    assert len(positive["findings"]) == positive["summary"]["total"] or positive["summary"]["rulesWithMoreCandidates"]
+    summary = positive["summary"]
+    assert summary["total"] == sum(summary["byRule"].values()), "total must count every candidate, capped or not"
+    assert summary["displayed"] == len(positive["findings"])
+    if summary["rulesWithMoreCandidates"]:
+        assert summary["total"] > summary["displayed"]
+    else:
+        assert summary["total"] == summary["displayed"]
     for item in positive["findings"]:
         assert set(item) == {"rule", "selector", "evidence"}, f"bad browser finding shape: {item}"
         assert item["rule"] in BROWSER_RULES
@@ -286,6 +293,39 @@ def test_browser_audit() -> None:
     assert positive["facts"]["uniqueFontSizes"] and len(positive["facts"]["uniqueFontSizes"]) > 5
     assert positive["viewport"]["width"] > 0
     assert positive["viewport"]["height"] > 0
+
+    # Capped case: 35 gradient boxes exceed MAX_PER_RULE (30). The total still counts 35,
+    # and only 30 entries are listed.
+    with tempfile.TemporaryDirectory() as tmp:
+        capped_html = Path(tmp) / "capped.html"
+        # The first box has a digit-leading id: its selector must be a valid escaped CSS selector.
+        boxes = '<div id="123" style="width:40px;height:20px;background-image:linear-gradient(red,blue)"></div>' + "".join(
+            '<div style="width:40px;height:20px;background-image:linear-gradient(red,blue)"></div>'
+            for _ in range(34)
+        )
+        capped_html.write_text(f"<!doctype html><html><body>{boxes}</body></html>", encoding="utf-8")
+        capped = run_browser_audit(chrome, str(capped_html))
+    capped_summary = capped["summary"]
+    assert capped_summary["byRule"]["visual-02"] == 35, capped_summary
+    assert "visual-02" in capped_summary["rulesWithMoreCandidates"]
+    assert sum(1 for f in capped["findings"] if f["rule"] == "visual-02") == 30
+    assert capped_summary["total"] == sum(capped_summary["byRule"].values()) == 35
+    assert capped_summary["displayed"] == len(capped["findings"])
+    assert any(f["selector"] == r"#\31 23" for f in capped["findings"]), [f["selector"] for f in capped["findings"][:3]]
+
+    # A row-header <th> must not hide the numeric data cells after it from layout-12.
+    with tempfile.TemporaryDirectory() as tmp:
+        table_html = Path(tmp) / "rowheader.html"
+        rows = "".join(
+            f'<tr><th scope="row">Row {i}</th><td>1,200.50</td><td>3.00</td></tr>' for i in range(4)
+        )
+        table_html.write_text(
+            "<!doctype html><html><body><table><thead><tr><th>Name</th><th>Amount</th><th>Rate</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></body></html>",
+            encoding="utf-8",
+        )
+        table = run_browser_audit(chrome, str(table_html))
+    assert table["summary"]["byRule"].get("layout-12", 0) >= 1, table["summary"]
 
     negative = run_browser_audit(chrome, "browser-negative.html")
     assert negative["summary"]["total"] == 0, (
@@ -322,6 +362,74 @@ def test_validate_kb() -> None:
         assert bad.returncode == 1, f"broken KB should exit 1, got {bad.returncode}"
         assert "unknown rule visual-99" in bad.stderr
         assert "S1-P1-01" in bad.stderr
+
+    # Negative test: a source-map row with an empty target cell must fail, not count as mapped.
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "ui-design"
+        shutil.copytree(SKILL_ROOT, dest, ignore=shutil.ignore_patterns("__pycache__", "extras"))
+        sources = dest / "references" / "sources.md"
+        text = sources.read_text(encoding="utf-8")
+        original = "| S1-P1-01 | No colored left borders | visual-01 |"
+        assert original in text
+        sources.write_text(text.replace(original, "| S1-P1-01 | No colored left borders |  |"), encoding="utf-8")
+        bad = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+        assert bad.returncode == 1, f"empty target should exit 1, got {bad.returncode}"
+        assert "S1-P1-01 has no canonical-rule target" in bad.stderr
+
+
+def load_common():
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        import _common  # noqa: PLC0415 - scripts dir is not a package
+    finally:
+        sys.path.pop(0)
+    return _common
+
+
+def test_scanner_edge_cases() -> None:
+    common = load_common()
+
+    # A long run of backslashes with no closing quote must not backtrack exponentially.
+    started = time.monotonic()
+    assert common.segments_in_quotes('"' + "\\" * 40) == []
+    assert time.monotonic() - started < 1.0, "quote extraction backtracks"
+    assert common.segments_in_quotes('say "a\\"b" ok') == ['a\\"b']
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A selector's line is the line of its first non-space character, not the blank lines before it.
+        css = Path(tmp) / "eyebrow.css"
+        css.write_text(
+            ".a { color: red; }\n\n\n.eyebrow {\n  text-transform: uppercase;\n  letter-spacing: 0.1em;\n}\n",
+            encoding="utf-8",
+        )
+        payload = json_scan("scan_web.py", str(css))[1]
+        copy07 = [f for f in payload["findings"] if f["rule"] == "copy-07"]
+        assert [f["line"] for f in copy07] == [4], copy07
+
+        # Zero means exactly 0 or 0px; 0.5em and 0.75rem leave the bar visible.
+        scrollbar = Path(tmp) / "scrollbar.css"
+        scrollbar.write_text(
+            "::-webkit-scrollbar { width: 0.5em; }\n"
+            "::-webkit-scrollbar { height: 0.75rem; }\n"
+            "::-webkit-scrollbar { width: 0px; }\n"
+            "::-webkit-scrollbar { height: 0; }\n",
+            encoding="utf-8",
+        )
+        payload = json_scan("scan_web.py", str(scrollbar))[1]
+        hidden = sorted(f["line"] for f in payload["findings"] if f["rule"] == "behavior-09")
+        assert hidden == [3, 4], hidden
+
+        # An unreadable file is an I/O error (exit 2) that names the path, never an empty clean scan.
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked = Path(tmp) / "locked.css"
+            locked.write_text("p { color: red; }\n", encoding="utf-8")
+            locked.chmod(0)
+            try:
+                proc = run_cmd([sys.executable, str(SCRIPTS / "scan_web.py"), str(locked)])
+            finally:
+                locked.chmod(0o600)
+            assert proc.returncode == 2, f"unreadable file should exit 2, got {proc.returncode}"
+            assert "cannot read" in proc.stderr and "locked.css" in proc.stderr
 
 
 class SkipTest(Exception):
@@ -361,6 +469,7 @@ TESTS = [
     ("swift scanner fixtures/flags", test_swift_scanner),
     ("browser audit (headless Chrome)", test_browser_audit),
     ("KB validator positive/negative", test_validate_kb),
+    ("scanner edge cases", test_scanner_edge_cases),
 ]
 
 

@@ -110,11 +110,15 @@ def iter_files(paths: list[str], suffixes: set[str]):
             yield path
 
 
+class UnreadableFileError(OSError):
+    """A scan target exists but cannot be read; it must not count as scanned."""
+
+
 def read_lines(path: Path) -> list[str]:
     try:
         return path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
+    except OSError as exc:
+        raise UnreadableFileError(f"{path}: {exc.strerror or exc}") from exc
 
 
 def record(
@@ -138,7 +142,10 @@ def segments_in_quotes(line: str, quotes: str = "\"'`") -> list[str]:
     if not quotes:
         return []
     quote_class = re.escape(quotes)
-    pattern = re.compile(rf"([{quote_class}])((?:\\.|(?!\1).)*)\1")
+    # Escaped pairs and ordinary characters are disjoint (an ordinary character
+    # excludes the backslash), so each backslash has exactly one way to match.
+    # With `.` in both branches, a long run of backslashes backtracks exponentially.
+    pattern = re.compile(rf"([{quote_class}])((?:\\.|(?!\1)[^\\])*)\1")
     return [m.group(2) for m in pattern.finditer(line)]
 
 
@@ -254,7 +261,11 @@ def run_scan(
 
     findings: list[dict] = []
     for path in files:
-        found = scan_file(path)
+        try:
+            found = scan_file(path)
+        except UnreadableFileError as exc:
+            print(f"{tool}: cannot read {exc}", file=sys.stderr)
+            return 2
         if only:
             found = [f for f in found if f["rule"] in only]
         findings.extend(found)

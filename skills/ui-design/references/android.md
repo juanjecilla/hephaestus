@@ -7,7 +7,7 @@ Applies to Jetpack Compose and Material 3 UI (XML Views can use the same princip
 - **System font and icons are valid.** Roboto/system typography and Material Symbols/`Icons` are normal on Android. `visual-13` ("change default generator font and icons") does not mean forcing a custom brand font or icon pack. It means replacing an unconsidered template choice.
 - **Material 3 components are the design system.** Use `MaterialTheme` color roles, typography, shapes, and state layers rather than hardcoded hex colors and ad-hoc radii. Follow the project's own theme when it is more specific.
 - **Do not import web-only mechanics.** No hamburger menu copied from a website, no URL filters on native-only screens, no hover-only affordances, no custom fake cursor. Use Android navigation, saved state/deep links, and touch/ripple semantics.
-- **Accessibility is part of the platform.** Use the repository's dedicated accessibility skill at [`skills/a11y-audit/SKILL.md`](../../a11y-audit/SKILL.md) for detailed Compose semantics, touch target, and screen-reader checks. Do not duplicate or trim that coverage here.
+- **Accessibility is part of the platform.** Use the repository's dedicated accessibility skill at [`skills/a11y-audit/SKILL.md`](../../a11y-audit/SKILL.md) for detailed Compose semantics, touch target, and screen-reader checks. Do not duplicate or trim that coverage here. This reference needs that skill installed next to `ui-design`; when it is not, say that the detailed semantics checks were not run instead of guessing at them.
 
 ## Compose translation of the rules
 
@@ -70,4 +70,4 @@ python3 scripts/scan_compose_ui.py --only copy-05,visual-05 app/src
 python3 scripts/scan_compose_ui.py --strict app/src
 ```
 
-The scanner understands common Kotlin/Compose text patterns (`Text`, `Button`, `stringResource` literals, brushes, symbols, `rememberInfiniteTransition`, `Toast`). It cannot see runtime layout, semantics, or design-system overrides — verify findings in context and render the screen.
+The scanner understands common Kotlin/Compose text patterns (`Text`, `Button`, `stringResource` literals, brushes, symbols, `rememberInfiniteTransition`, `Toast`). It cannot see runtime layout, semantics, or design-system overrides — verify findings in context and render the screen. It also does not resolve string resources: a label such as `Text(stringResource(R.string.submit))` gets no `copy-05` candidate even when the resource says "Submit", so review resource-backed labels separately.

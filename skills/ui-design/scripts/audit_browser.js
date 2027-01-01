@@ -57,8 +57,36 @@
     return text.length <= max ? text : text.slice(0, max - 1) + "…";
   }
 
+  /* CSS identifier escaping (CSSOM serialize-an-identifier). A leading digit
+     or a digit after a leading "-" must be escaped as a code point, or the
+     selector is invalid and querySelector cannot find the element. */
   function escapeIdent(value) {
-    return String(value).replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+    var str = String(value);
+    if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(str);
+    var out = "";
+    for (var i = 0; i < str.length; i += 1) {
+      var ch = str.charAt(i);
+      var code = str.charCodeAt(i);
+      if (code === 0) {
+        out += "\uFFFD";
+      } else if (
+        (code >= 1 && code <= 31) || code === 127 ||
+        (i === 0 && code >= 48 && code <= 57) ||
+        (i === 1 && code >= 48 && code <= 57 && str.charCodeAt(0) === 45)
+      ) {
+        out += "\\" + code.toString(16) + " ";
+      } else if (i === 0 && code === 45 && str.length === 1) {
+        out += "\\-";
+      } else if (
+        code >= 128 || code === 45 || code === 95 ||
+        (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      ) {
+        out += ch;
+      } else {
+        out += "\\" + ch;
+      }
+    }
+    return out;
   }
 
   function selectorFor(el) {
@@ -822,7 +850,9 @@
         if (a.kind === b.kind) {
           var altA = groupA.find(function (it) { return it.kind !== b.kind; });
           var altB = groupB.find(function (it) { return it.kind !== a.kind; });
-          if (altA && altB) { a = altA; b = altB; }
+          // One alternate is enough when it makes the kinds differ.
+          if (altA) { a = altA; }
+          else if (altB) { b = altB; }
           else continue;
         }
         push(
@@ -844,13 +874,14 @@
       var columns = {};
       rows.forEach(function (row) {
         var cells = Array.prototype.filter.call(row.children, isVisible);
-        var isHeader =
+        var rowIsHeader =
           row.parentElement &&
           row.parentElement.tagName &&
           row.parentElement.tagName.toLowerCase() === "thead";
         cells.forEach(function (cell, index) {
           var idx = cell.cellIndex != null ? cell.cellIndex : index;
-          if (cell.tagName.toLowerCase() === "th") isHeader = true;
+          /* A row-header <th> is skipped on its own; the data cells after it still count. */
+          var isHeader = rowIsHeader || cell.tagName.toLowerCase() === "th";
           if (!columns[idx]) columns[idx] = { data: [], numeric: [] };
           if (!isHeader) {
             var cellText = clean(cell.innerText || cell.textContent || "");
@@ -1038,7 +1069,12 @@
         devicePixelRatio: window.devicePixelRatio || 1
       },
       summary: {
-        total: findings.length,
+        /* total and byRule count every candidate, including those past the
+           per-rule display cap; displayed is the length of findings[]. */
+        total: Object.keys(findingCounts).reduce(function (sum, rule) {
+          return sum + findingCounts[rule];
+        }, 0),
+        displayed: findings.length,
         byRule: findingCounts,
         rulesWithMoreCandidates: Object.keys(findingCounts).filter(function (rule) {
           return findingCounts[rule] > MAX_PER_RULE;
@@ -1063,6 +1099,14 @@
   function watchLayoutShift(ms) {
     return new Promise(function (resolve) {
       if (typeof PerformanceObserver === "undefined") {
+        resolve({ supported: false, cls: 0, entries: [] });
+        return;
+      }
+      /* observe() does not throw for an unknown entry type; it silently does
+         nothing. Check the type first so "no shifts" is never reported for a
+         measurement that did not happen. */
+      var supportedTypes = PerformanceObserver.supportedEntryTypes || [];
+      if (supportedTypes.indexOf("layout-shift") === -1) {
         resolve({ supported: false, cls: 0, entries: [] });
         return;
       }
