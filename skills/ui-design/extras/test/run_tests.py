@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import html
+import importlib
 import json
 import os
 import re
@@ -128,6 +129,46 @@ def json_scan(scanner: str, fixture: str, extra: list[str] | None = None) -> tup
     return proc.returncode, payload
 
 
+def assert_findings_match_summary(payload: dict, label: str) -> None:
+    """The listed findings must be exactly what the summary counts.
+
+    An empty findings array with a non-zero summary is a silent pass: every per-finding
+    check below it runs zero times. The summary alone is not enough evidence.
+    """
+    summary = payload["summary"]
+    listed = len(payload["findings"])
+    assert listed == summary["total"], (
+        f"{label}: {listed} finding(s) listed but summary.total is {summary['total']}"
+    )
+    per_rule: dict[str, int] = {}
+    for item in payload["findings"]:
+        per_rule[item["rule"]] = per_rule.get(item["rule"], 0) + 1
+    assert per_rule == summary["byRule"], (
+        f"{label}: findings per rule {per_rule} differ from summary.byRule {summary['byRule']}"
+    )
+
+
+def scan_target(scanner: str, target: Path | str, extra: list[str] | None = None, cwd: Path | None = None):
+    """Run a scanner on any path (not only fixtures), returning (exit code, JSON payload)."""
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / scanner), "--json", *(extra or []), str(target)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        cwd=cwd,
+    )
+    payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return proc.returncode, payload
+
+
+def load_script(name: str):
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.path.pop(0)
+
+
 def find_chrome() -> str | None:
     env = os.environ.get("CHROME_BIN")
     if env and Path(env).exists():
@@ -218,6 +259,7 @@ def assert_static_scanner(scanner: str, positive: str, negative: str, expected_r
         assert item["rule"] in expected_rules
         assert item["evidence"].strip()
     assert payload["filesScanned"] >= 1
+    assert_findings_match_summary(payload, f"{scanner} positive")
 
     code, payload = json_scan(scanner, negative)
     assert code == 0, f"{scanner} negative advisory should exit 0"
@@ -239,6 +281,8 @@ def assert_static_scanner(scanner: str, positive: str, negative: str, expected_r
         f"{scanner} --only filter leaked rules: {payload['summary']['byRule']}"
     )
     assert payload["only"] == ["copy-05", "visual-02"]
+    assert payload["findings"], f"{scanner} --only run listed no findings"
+    assert_findings_match_summary(payload, f"{scanner} --only")
 
     proc = run_scanner(scanner, positive, ["--strict", "--only", "copy-05"])
     assert proc.returncode == 1, f"{scanner} strict --only should exit 1"
@@ -326,6 +370,57 @@ def test_browser_audit() -> None:
         )
         table = run_browser_audit(chrome, str(table_html))
     assert table["summary"]["byRule"].get("layout-12", 0) >= 1, table["summary"]
+
+    # A saturated oklch() glow is a coloured shadow like an rgb() one. The browser hands the
+    # value back in oklch syntax, so only a colour conversion can see its chroma.
+    oklch_glow = [
+        f for f in positive["findings"] if f["rule"] == "visual-02" and "glow-oklch" in f["selector"]
+    ]
+    assert oklch_glow, [f["selector"] for f in positive["findings"] if f["rule"] == "visual-02"]
+
+    # Every candidate is counted, past the 30-per-rule display cap and past 10 (the old stop).
+    with tempfile.TemporaryDirectory() as tmp:
+        claims_html = Path(tmp) / "claims.html"
+        claims = "".join(f"<p>Trusted by {n} teams</p>" for n in range(1, 36))
+        claims_html.write_text(f"<!doctype html><html><body>{claims}</body></html>", encoding="utf-8")
+        claims = run_browser_audit(chrome, str(claims_html))["summary"]
+    assert claims["byRule"]["copy-11"] == 35, claims
+    assert claims["displayed"] == 30 and claims["total"] == sum(claims["byRule"].values()), claims
+    assert "copy-11" in claims["rulesWithMoreCandidates"], claims
+
+    # layout-07 pairs: 16 headings and 16 buttons staggered 1px apart give far more than 10 pairs.
+    with tempfile.TemporaryDirectory() as tmp:
+        pairs_html = Path(tmp) / "pairs.html"
+        parts = []
+        for i in range(16):
+            parts.append(f'<h2 style="position:absolute;left:{100 + 2 * i}px;top:{i * 40}px">Heading {i}</h2>')
+            parts.append(
+                f'<button style="position:absolute;left:{101 + 2 * i}px;top:{i * 40 + 500}px">Open {i}</button>'
+            )
+        pairs_html.write_text(
+            "<!doctype html><html><body style=\"margin:0\">" + "".join(parts) + "</body></html>",
+            encoding="utf-8",
+        )
+        pairs = run_browser_audit(chrome, str(pairs_html))["summary"]
+    assert pairs["byRule"].get("layout-07", 0) > 30, pairs
+    assert "layout-07" in pairs["rulesWithMoreCandidates"], pairs
+
+    # layout-09 counts rendered lines. "Ready" shares a row with a cell that wraps, so its box is
+    # tall, but its own text is one line: it must not be reported. The wrapping cell must be.
+    with tempfile.TemporaryDirectory() as tmp:
+        rows_html = Path(tmp) / "rows.html"
+        rows_html.write_text(
+            "<!doctype html><html><head><style>td{font:16px/24px Arial;padding:0}</style></head><body>"
+            '<table style="width:260px"><tbody>'
+            '<tr><td>Ready</td><td style="width:60px">Several words that wrap across many narrow lines here</td></tr>'
+            '<tr><td style="width:60px">Wraps across lines</td><td>Short</td></tr>'
+            "</tbody></table></body></html>",
+            encoding="utf-8",
+        )
+        rows = run_browser_audit(chrome, str(rows_html))
+    wrapped = [f["evidence"] for f in rows["findings"] if f["rule"] == "layout-09"]
+    assert not any('"Ready"' in text or '"Short"' in text for text in wrapped), wrapped
+    assert any('"Wraps across lines"' in text for text in wrapped), wrapped
 
     negative = run_browser_audit(chrome, "browser-negative.html")
     assert negative["summary"]["total"] == 0, (
@@ -432,6 +527,121 @@ def test_scanner_edge_cases() -> None:
             assert "cannot read" in proc.stderr and "locked.css" in proc.stderr
 
 
+def test_findings_match_summary() -> None:
+    _, payload = json_scan("scan_compose_ui.py", "compose-positive")
+    assert payload["summary"]["total"] > 0
+    assert_findings_match_summary(payload, "compose positive")
+    emptied = dict(payload, findings=[])
+    try:
+        assert_findings_match_summary(emptied, "emptied")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("an empty findings array with a non-zero summary passed the check")
+
+
+def test_explicit_file_ignores_parent_directory_names() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        page = base / "build" / ".hidden" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_text("<!doctype html><body><button>Submit</button></body>\n", encoding="utf-8")
+        work = base / "work"
+        work.mkdir()
+        # Named explicitly from a sibling folder: the ../build and .hidden parents must not hide it.
+        code, payload = scan_target("scan_web.py", "../build/.hidden/page.html", cwd=work)
+        assert code == 0, code
+        assert payload["summary"]["byRule"].get("copy-05") == 1, payload["summary"]
+        # A directory scan keeps its exclusions, measured below the scanned root.
+        code, payload = scan_target("scan_web.py", base / "build")
+        assert code == 0 and payload["summary"]["total"] == 0, payload["summary"]
+
+
+def test_web_button_labels() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "buttons.jsx"
+        page.write_text(
+            '<button aria-label="Confirm"><svg /></button>\n'
+            '<button onClick={() => save()}>Submit</button>\n',
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_web.py", page)
+    hits = {(f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05"}
+    assert (1, 'aria-label "Confirm"') in hits, hits
+    assert (2, 'button label "Submit"') in hits, hits
+
+
+def test_web_multiline_button_tags() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Toolbar.tsx"
+        page.write_text(
+            "<button\n"
+            "  onClick={() => save()}\n"
+            ">\n"
+            "  Submit\n"
+            "</button>\n"
+            "<button\n"
+            '  aria-label="Confirm"\n'
+            "  className=\"icon\"\n"
+            "><svg /></button>\n",
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_web.py", page)
+    hits = {(f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05"}
+    assert (1, 'button label "Submit"') in hits, hits
+    assert (6, 'aria-label "Confirm"') in hits, hits
+
+
+def test_button_tag_pattern_is_linear() -> None:
+    scan_web = load_script("scan_web")
+    started = time.monotonic()
+    assert scan_web.BUTTON_TEXT_RE.search("<button " + "{" * 10000) is None
+    assert scan_web.BUTTON_TEXT_RE.search("<button x=\"" + "a" * 10000) is None
+    assert time.monotonic() - started < 1.0, "button tag pattern backtracks"
+
+
+def test_compose_named_text_argument() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        screen = Path(tmp) / "Screen.kt"
+        screen.write_text('Button(onClick = {}) {\n    Text(text = "Submit")\n}\n', encoding="utf-8")
+        _, payload = scan_target("scan_compose_ui.py", screen)
+    hits = [(f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05"]
+    assert hits == [(2, 'Text("Submit")')], hits
+
+
+def test_swift_button_label_across_lines() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        screen = Path(tmp) / "Screen.swift"
+        screen.write_text(
+            "Button {\n    save()\n} label: {\n    Text(\"Submit\")\n}\n"
+            "VStack {\n    Text(\"Submit\")\n}\n",
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_swiftui.py", screen)
+    hits = [(f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05"]
+    # The label's Text is reported on its own line; the Text outside the Button block is not a label.
+    assert hits == [(4, 'Text("Submit")')], hits
+
+
+def test_validate_kb_checks_skill_links() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        skills = Path(tmp) / "skills"
+        dest = skills / "ui-design"
+        shutil.copytree(SKILL_ROOT, dest, ignore=shutil.ignore_patterns("__pycache__", "extras"))
+        # The Android reference links to the companion skill, so the copy needs it to validate.
+        shutil.copytree(SKILL_ROOT.parent / "a11y-audit", skills / "a11y-audit")
+        control = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+        assert control.returncode == 0, control.stderr
+        skill_md = dest / "SKILL.md"
+        skill_md.write_text(
+            skill_md.read_text(encoding="utf-8").replace("(references/rules.md)", "(references/missing-rules.md)"),
+            encoding="utf-8",
+        )
+        bad = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+        assert bad.returncode == 1, f"broken SKILL.md link should exit 1, got {bad.returncode}"
+        assert "SKILL.md" in bad.stderr and "missing-rules.md" in bad.stderr, bad.stderr
+
+
 class SkipTest(Exception):
     pass
 
@@ -470,6 +680,14 @@ TESTS = [
     ("browser audit (headless Chrome)", test_browser_audit),
     ("KB validator positive/negative", test_validate_kb),
     ("scanner edge cases", test_scanner_edge_cases),
+    ("findings match summary", test_findings_match_summary),
+    ("explicit file path is scanned", test_explicit_file_ignores_parent_directory_names),
+    ("web button labels (tags, arrows, aria-label)", test_web_button_labels),
+    ("web multi-line button tags", test_web_multiline_button_tags),
+    ("web button tag pattern is linear", test_button_tag_pattern_is_linear),
+    ("compose named text argument", test_compose_named_text_argument),
+    ("swift button label across lines", test_swift_button_label_across_lines),
+    ("KB validator checks SKILL.md links", test_validate_kb_checks_skill_links),
 ]
 
 

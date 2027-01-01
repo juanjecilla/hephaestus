@@ -124,8 +124,13 @@ TAILWIND_TINY_CAPS_RE = re.compile(
 SSR_OBJECT_CAPS_RE = re.compile(
     r"textTransform\s*:\s*['\"]uppercase['\"].*letterSpacing|letterSpacing.*textTransform\s*:\s*['\"]uppercase['\"]"
 )
-BUTTON_TAG_RE = re.compile(r"<(?:button|Button)\b[^>]*>\s*([^<{]+?)\s*<")
-BUTTON_TEXT_RE = re.compile(r"<(?:button|Button)\b[^>]*>\s*([^<{]+?)\s*<")
+# An opening <button>/<Button> tag, up to its real closing `>`. Attribute values may hold
+# `>` (`onClick={() => save()}`), so the tag is read as quoted strings, `{...}` expressions
+# (one level of nested braces) and plain characters. The three alternatives start with
+# different characters, so the match is linear and cannot backtrack exponentially.
+BUTTON_OPEN_TAG = r"<(?:button|Button)\b(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^>\"'{}])*>"
+BUTTON_TAG_RE = re.compile(BUTTON_OPEN_TAG)
+BUTTON_TEXT_RE = re.compile(BUTTON_OPEN_TAG + r"\s*([^<{]+?)\s*<")
 ARIA_LABEL_RE = re.compile(r"\baria-label\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 ATTR_RE = re.compile(r"\b([a-zA-Z:-]+)\s*=\s*[\"']([^\"']*)[\"']")
@@ -215,8 +220,9 @@ def scan_file(path: Path) -> list[dict]:
                 label = clean_text(match.group(1))
                 if v_button_match(label):
                     record(findings, seen, "copy-05", path, number, f'button label "{label}"')
+            # Icon-only buttons have no text child, so the aria-label is read from the tag itself.
             for tag_match in BUTTON_TAG_RE.finditer(line):
-                tag = tag_match.group(0).split(">", 1)[0]
+                tag = tag_match.group(0)
                 for attr_match in ARIA_LABEL_RE.finditer(tag):
                     label = clean_text(attr_match.group(1))
                     if v_button_match(label):
@@ -272,6 +278,26 @@ def scan_file(path: Path) -> list[dict]:
                 line_no,
                 f"{selector} {{ {truncate(declarations, 120)} }}",
             )
+
+    # copy-05 for button tags that span lines (attributes on their own lines). The line loop
+    # only sees one line at a time. Single-line matches were reported above, so only matches
+    # that cross a newline are added here.
+    if file_suffix in MARKUP_OR_SCRIPT:
+        for match in BUTTON_TEXT_RE.finditer(content):
+            if "\n" not in match.group(0):
+                continue
+            label = clean_text(match.group(1))
+            if v_button_match(label):
+                line_no = content.count("\n", 0, match.start()) + 1
+                record(findings, seen, "copy-05", path, line_no, f'button label "{label}"')
+        for tag_match in BUTTON_TAG_RE.finditer(content):
+            if "\n" not in tag_match.group(0):
+                continue
+            for attr_match in ARIA_LABEL_RE.finditer(tag_match.group(0)):
+                label = clean_text(attr_match.group(1))
+                if v_button_match(label):
+                    line_no = content.count("\n", 0, tag_match.start()) + 1
+                    record(findings, seen, "copy-05", path, line_no, f'aria-label "{label}"')
 
     # behavior-09: CSS rule hiding webkit scrollbars.
     for match in re.finditer(

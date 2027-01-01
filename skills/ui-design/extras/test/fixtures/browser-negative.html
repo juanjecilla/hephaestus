@@ -45,6 +45,8 @@
     th, td { padding: 4px 8px; white-space: nowrap; }
     th { font-size: 14px; text-align: left; }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
+    /* Zero chroma: a neutral grey shadow in oklch must not read as a coloured glow. */
+    .neutral-shadow { box-shadow: 0 2px 6px oklch(60% 0 0); padding: 8px; margin-top: 16px; }
   </style>
 </head>
 <body>
@@ -66,6 +68,7 @@
         <tr><td>Beta</td><td class="num">99.00</td></tr>
       </tbody>
     </table>
+    <div class="neutral-shadow">Neutral card</div>
   </main>
 </body>
 </html>

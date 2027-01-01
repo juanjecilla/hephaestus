@@ -59,23 +59,23 @@ Do not remove labels, accessible names, roles, keyboard handlers, focus indicato
 
 ## Web tooling
 
-From the skill root:
+`<skill-dir>` is the folder this skill is installed in. `<project>` is the user's project. The script path is skill-relative; the target path is in the project:
 
 ```bash
 # Static candidate scan (advisory)
-python3 scripts/scan_web.py --json --only visual-02,copy-05 src/
+python3 <skill-dir>/scripts/scan_web.py --json --only visual-02,copy-05 <project>/src/
 
 # Strict mode: non-zero if any candidate remains (use in CI after triage)
-python3 scripts/scan_web.py --strict src/
+python3 <skill-dir>/scripts/scan_web.py --strict <project>/src/
 ```
 
 Browser measurement: load the page, run the script in the page, then call `window.__uiAudit()`. It reports computed candidates and facts (viewport, fonts, overflow, alignment, nested radii, CTAs, hit coverage), not a pass/fail verdict.
 
 ```js
-// DevTools console: paste scripts/audit_browser.js, then:
+// DevTools console: paste <skill-dir>/scripts/audit_browser.js, then:
 window.__uiAudit();
 ```
 
-A Node/Playwright harness can inject it with `page.addScriptTag({ path: 'scripts/audit_browser.js' })`, navigate states/tabs/viewports, and call `page.evaluate(() => window.__uiAudit())`. The repository's test uses headless Chrome without adding a browser dependency to the skill.
+A Node/Playwright harness can inject it with `page.addScriptTag({ path: '<skill-dir>/scripts/audit_browser.js' })`, navigate states/tabs/viewports, and call `page.evaluate(() => window.__uiAudit())`. The skill's own test suite (`extras/test/run_tests.py`) uses headless Chrome without adding a browser dependency to the skill.
 
 **False-positive reminders:** gradients that visualize data, shadows that are neutral elevation, hidden scrollbars that still support keyboard scrolling, hover-only states inside touch-first layouts, and deliberate brand palettes. Confirm visually and in code before changing.

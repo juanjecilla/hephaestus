@@ -55,7 +55,8 @@ GRADIENT_RE = re.compile(
 )
 PULSE_RE = re.compile(r"\brememberInfiniteTransition\s*\(|\binfiniteRepeatable\s*\(")
 TOAST_RE = re.compile(r"\bToast\.makeText\s*\(")
-TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*\"([^\"]+)\"")
+# The literal may follow `Text(` or a named `text =` argument; resources stay out of this check.
+TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*(?:text\s*=\s*)?\"([^\"]+)\"")
 CONTENT_DESC_RE = re.compile(r"\bcontentDescription\s*=\s*\"([^\"]+)\"")
 
 

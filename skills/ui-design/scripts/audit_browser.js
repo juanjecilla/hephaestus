@@ -132,8 +132,32 @@
     return parts.join(" > ");
   }
 
+  var MODERN_COLOR_RE = /^\s*(?:oklch|oklab|lab|lch|color)\(/i;
+  var colorCanvas = null;
+
+  /* Modern colour functions (oklch, oklab, lab, lch, color()) come back from
+     getComputedStyle in their own syntax. The browser converts them to sRGB when a
+     1x1 canvas paints them, so chroma and alpha are read from real channel values. */
+  function srgbOf(value) {
+    if (typeof document === "undefined" || !document.createElement) return null;
+    if (!colorCanvas) {
+      colorCanvas = document.createElement("canvas");
+      colorCanvas.width = 1;
+      colorCanvas.height = 1;
+    }
+    var ctx = colorCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = "#000000";
+    ctx.fillStyle = value;
+    ctx.fillRect(0, 0, 1, 1);
+    var data = ctx.getImageData(0, 0, 1, 1).data;
+    return { r: data[0], g: data[1], b: data[2], a: data[3] / 255 };
+  }
+
   function colorInfo(value) {
     if (!value) return null;
+    if (MODERN_COLOR_RE.test(String(value))) return srgbOf(String(value));
     var match = String(value).match(/rgba?\(([^)]+)\)/i);
     if (!match) return null;
     var parts = match[1]
@@ -272,7 +296,7 @@
 
   function hasColoredShadow(shadowValue) {
     if (!shadowValue || shadowValue === "none") return false;
-    var colors = shadowValue.match(/rgba?\([^)]*\)/gi) || [];
+    var colors = String(shadowValue).match(/(?:rgba?|oklch|oklab|lab|lch|color)\([^)]*\)/gi) || [];
     return colors.some(function (c) {
       var info = colorInfo(c);
       return info && info.a > 0 && !isNeutralColor(info);
@@ -330,6 +354,26 @@
       return parsePx(style.fontSize) * 1.2;
     }
     return parsePx(lineHeight);
+  }
+
+  /* Lines of text an element's own text occupies: the client rects of a Range over its
+     contents, grouped by top edge. Rects within half a line of each other share a line. */
+  function renderedLineCount(el, lineH) {
+    if (typeof document === "undefined" || typeof document.createRange !== "function") return 0;
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    var tops = Array.prototype.filter
+      .call(range.getClientRects(), function (r) { return r.width > 0 && r.height > 0; })
+      .map(function (r) { return r.top; })
+      .sort(function (a, b) { return a - b; });
+    var tolerance = Math.max(1, lineH / 2);
+    var lines = 0;
+    var lastTop = null;
+    tops.forEach(function (top) {
+      if (lastTop === null || top - lastTop > tolerance) lines += 1;
+      lastTop = top;
+    });
+    return lines;
   }
 
   function visibleChildrenMatching(rootEl, selector) {
@@ -837,8 +881,8 @@
     var sortedEdges = Array.from(edgeGroups.keys())
       .map(parseFloat)
       .sort(function (a, b) { return a - b; });
-    var alignmentFindings = 0;
-    outer: for (var e1 = 0; e1 < sortedEdges.length; e1 += 1) {
+    /* Every pair is counted. push() caps what is listed (MAX_PER_RULE), not the total. */
+    for (var e1 = 0; e1 < sortedEdges.length; e1 += 1) {
       for (var e2 = e1 + 1; e2 < sortedEdges.length; e2 += 1) {
         var delta = sortedEdges[e2] - sortedEdges[e1];
         if (delta > 8) break;
@@ -861,8 +905,6 @@
           "edges " + sortedEdges[e1] + "px (" + a.kind + ") and " + sortedEdges[e2] +
             "px (" + b.kind + "; " + selectorFor(b.el) + ") are " + delta + "px apart"
         );
-        alignmentFindings += 1;
-        if (alignmentFindings >= 10) break outer;
       }
     }
 
@@ -932,18 +974,13 @@
           var cellStyle = cs(dataCell);
           if (cellStyle.whiteSpace === "nowrap") continue;
           var lineH = getLineHeight(cellStyle);
-          var contentHeight =
-            dataCell.getBoundingClientRect().height -
-            parsePx(cellStyle.paddingTop) -
-            parsePx(cellStyle.paddingBottom) -
-            parsePx(cellStyle.borderTopWidth) -
-            parsePx(cellStyle.borderBottomWidth);
-          if (lineH > 0 && contentHeight > lineH * 1.45) {
+          /* Count the text's lines, not the cell box: a neighbour can set the row height. */
+          var textLines = renderedLineCount(dataCell, lineH);
+          if (lineH > 0 && textLines > 1) {
             push(
               "layout-09",
               dataCell,
-              'wrapped table value "' + dataText + '" (' + Math.round(contentHeight) + "px > " +
-                Math.round(lineH) + "px line)"
+              'wrapped table value "' + dataText + '" (' + textLines + " rendered lines)"
             );
           }
         }
@@ -1013,13 +1050,12 @@
       var seen = new Set();
       var matcher = new RegExp(pattern.source, pattern.flags.indexOf("g") === -1 ? pattern.flags + "g" : pattern.flags);
       var match;
-      var count = 0;
-      while ((match = matcher.exec(pageText)) !== null && count < 10) {
+      /* Every distinct phrase is counted, however many there are; push() caps the listing. */
+      while ((match = matcher.exec(pageText)) !== null) {
         var value = clean(match[0]);
         if (!seen.has(value)) {
           seen.add(value);
           push(rule, "body", 'visible text: "' + value + '"');
-          count += 1;
         }
         if (match.index === matcher.lastIndex) matcher.lastIndex += 1;
       }

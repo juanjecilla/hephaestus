@@ -11,7 +11,7 @@ This is the map of what the `ui-design` skill knows: the canonical sources, the 
 | [sources.md](sources.md) | Source register, pinned commits, coverage limits, and full source→rule maps for the 50 video tips and 53 gwevans bullets. |
 | [profile-tips.md](profile-tips.md) | Extra principles, CSS technique series, and tools found while scouting the profile. |
 | [web.md](web.md) | Web platform translation: semantic HTML, CSS, accessibility, URL state, browser checks. |
-| [android.md](android.md) | Compose/Material 3 translation and native exceptions, with a link to the repo's accessibility skill. |
+| [android.md](android.md) | Compose/Material 3 translation and native exceptions, with a link to the companion `a11y-audit` skill. |
 | [ios.md](ios.md) | SwiftUI / Human Interface Guidelines translation and native exceptions. |
 
 ## Source snapshot (checked 2026-12-29)

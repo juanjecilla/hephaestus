@@ -59,7 +59,7 @@ Only standards needed to clarify platform guidance and deterministic checks are 
 | Web state | [MDN: URLSearchParams](https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams), [History API](https://developer.mozilla.org/en-US/docs/Web/API/History_API) | Keeping filters and tabs in the URL (`behavior-08`). |
 | Web scrolling | [MDN: overscroll-behavior](https://developer.mozilla.org/en-US/docs/Web/CSS/overscroll-behavior) | Containing inner-list scroll chaining (`behavior-09`). |
 | Android design | [Material 3](https://m3.material.io/), [Compose Material 3](https://developer.android.com/develop/ui/compose/designsystems/material3) | Native component roles, color roles, typography, state layers. |
-| Android accessibility | [Compose accessibility](https://developer.android.com/develop/ui/compose/accessibility) and the repo's `a11y-audit` skill | Native labels, semantics, touch targets, state descriptions. |
+| Android accessibility | [Compose accessibility](https://developer.android.com/develop/ui/compose/accessibility) and the companion `a11y-audit` skill | Native labels, semantics, touch targets, state descriptions. |
 | iOS design | [Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/) | Native navigation, controls, typography, touch targets, platform expectations. |
 | iOS implementation | [SwiftUI documentation](https://developer.apple.com/documentation/swiftui), [SF Symbols](https://developer.apple.com/sf-symbols/) | Native state, animation, and symbol usage. |
 

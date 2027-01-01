@@ -57,11 +57,19 @@ PULSE_RE = re.compile(
     r"|\brepeatForever\s*\(",
 )
 BUTTON_TEXT_RE = re.compile(r"\bButton\s*\(\s*\"([^\"]+)\"")
+BUTTON_START_RE = re.compile(r"\b(?:Button|Label)\s*(?:\(|\{)")
+TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*\"([^\"]+)\"")
+STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
+    # SwiftUI closure buttons span lines: Button {\n save()\n} label: {\n Text("Submit")\n}.
+    # A Button/Label opens a label block at the brace depth it starts on; the block ends
+    # when the depth falls back to that level. Braces inside string literals do not count.
+    depth = 0
+    label_base: int | None = None
 
     for number, line in enumerate(read_lines(path), 1):
         if not line.strip() or COMMENT_RE.match(line):
@@ -79,9 +87,19 @@ def scan_file(path: Path) -> list[dict]:
             if v_button_match(label):
                 record(findings, seen, "copy-05", path, number, f'Button("{label}")')
 
-        # SwiftUI closure buttons: Button { } label: { Text("Submit") }
-        if re.search(r"\b(?:Button|Label)\s*(?:\(|\{)", line):
-            for match in re.finditer(r"\bText\s*\(\s*\"([^\"]+)\"", line):
+        code = STRING_LITERAL_RE.sub('""', line)
+        starts_label = BUTTON_START_RE.search(code) is not None
+        in_label = starts_label or label_base is not None
+        depth_before = depth
+        depth += code.count("{") - code.count("}")
+        if starts_label and label_base is None:
+            label_base = depth_before
+        if label_base is not None and depth <= label_base:
+            label_base = None
+
+        # The label of a Button/Label: the Text source line is the finding's line.
+        if in_label:
+            for match in TEXT_CALL_RE.finditer(line):
                 label = clean_text(match.group(1))
                 if v_button_match(label):
                     record(findings, seen, "copy-05", path, number, f'Text("{label}")')

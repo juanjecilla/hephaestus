@@ -7,7 +7,7 @@ Applies to SwiftUI (and the same principles for UIKit). Read the relevant generi
 - **SF Pro and SF Symbols are native, not "default slop."** `visual-13` does not require replacing the system font or SF Symbols. Use Dynamic Type styles and the SF Symbols set; choose symbols that carry meaning.
 - **Android/web patterns do not transplant cleanly.** Do not add a custom back button, hamburger menu, custom modal toast, hover-only cue, or web-style query-string filters to a native iOS screen. Use `NavigationStack`, sheets, and platform state.
 - **System materials and controls are allowed.** Standard navigation bars, lists, segmented controls, sheets, and `.regularMaterial` convey platform affordances. Use them consistently instead of rebuilding everything from scratch. Background beige/serif templates still apply to custom themes, not to system defaults.
-- **Accessibility is part of the platform.** Use Apple's HIG accessibility guidance and Xcode's Accessibility Inspector/VoiceOver for VoiceOver, Dynamic Type, and contrast checks. The repository's `a11y-audit` skill is Android/Compose-specific, so do not apply its TalkBack/Compose mechanics to iOS. Preserve these behaviors when removing visual noise.
+- **Accessibility is part of the platform.** Use Apple's HIG accessibility guidance and Xcode's Accessibility Inspector/VoiceOver for VoiceOver, Dynamic Type, and contrast checks. The companion `a11y-audit` skill is Android/Compose-specific, so do not apply its TalkBack/Compose mechanics to iOS. Preserve these behaviors when removing visual noise.
 
 ## SwiftUI translation of the rules
 
@@ -59,14 +59,14 @@ Preserve VoiceOver labels/traits/hints, reading order, Dynamic Type (support at 
 ## iOS tooling
 
 ```bash
-# Advisory static scan on Swift sources
-python3 scripts/scan_swiftui.py --json App/
+# Advisory static scan on Swift sources (<skill-dir> is this skill's folder, <project> the app)
+python3 <skill-dir>/scripts/scan_swiftui.py --json <project>/App/
 
 # Only sparkle and gradient candidates
-python3 scripts/scan_swiftui.py --only visual-05,visual-02 App/
+python3 <skill-dir>/scripts/scan_swiftui.py --only visual-05,visual-02 <project>/App/
 
 # Fail CI once candidates are triaged/zero
-python3 scripts/scan_swiftui.py --strict App/
+python3 <skill-dir>/scripts/scan_swiftui.py --strict <project>/App/
 ```
 
 The scanner recognizes common SwiftUI text, symbol, gradient, shadow, and animation patterns. It does not compile SwiftUI or render screens; verify every candidate against the HIG, project design system, and actual states. Build/simulator checks remain with the project's existing tooling.

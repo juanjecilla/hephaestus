@@ -255,7 +255,9 @@ def check_skill_and_links(errors: list[str]) -> None:
             if ref not in text:
                 errors.append(f"SKILL.md: does not mention reference {ref}")
 
-    for md in REFS.glob("*.md"):
+    # SKILL.md links into references/ too, so a broken workflow link must fail as well.
+    linked_docs = ([skill] if skill.exists() else []) + sorted(REFS.glob("*.md"))
+    for md in linked_docs:
         text = md.read_text(encoding="utf-8")
         for target in re.findall(r"!?\[[^\]]*\]\(([^)]+)\)", text):
             if target.startswith(("http://", "https://", "mailto:", "#")):

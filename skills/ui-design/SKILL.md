@@ -32,26 +32,26 @@ Rules can also be narrowed in conversation (e.g. "only copy and layout"). Never 
    - [references/android.md](references/android.md)
    - [references/ios.md](references/ios.md)
    For `--deep`, also read [references/catalog.md](references/catalog.md), [references/profile-tips.md](references/profile-tips.md), and the relevant parts of [references/sources.md](references/sources.md).
-4. Note explicit exceptions before flagging: native system fonts/icons (Android/iOS), a real color key, brand-mandated styling, data visualizations, and anything the user asked to keep. On Android, consult the repository's `a11y-audit` skill for accessibility specifics rather than duplicating or weakening them. On iOS, use HIG/Xcode accessibility inspection (the repository's `a11y-audit` skill is Android/Compose-focused).
+4. Note explicit exceptions before flagging: native system fonts/icons (Android/iOS), a real color key, brand-mandated styling, data visualizations, and anything the user asked to keep. On Android, consult the companion `a11y-audit` skill (installed next to this one; see the README) for accessibility specifics rather than duplicating or weakening them. On iOS, use HIG/Xcode accessibility inspection (`a11y-audit` is Android/Compose-focused).
 
 ### 2. Run deterministic candidates first
 
 Scripts are **advisory by default** and are meant to be called by this skill before judgment. They find candidates, not verdicts. Use `--json` for structured output and `--only <rule[,rule]>` to focus. `--strict` makes a scanner exit 1 when candidates remain after filtering; use it in CI only after triage, never as a claim that the UI is good. Scripts exit 0 normally.
 
-Run from the repository root (or use `<skill-dir>/scripts/...` when the skill is installed elsewhere):
+`<skill-dir>` is the folder this skill is installed in. `<web-path>`, `<android-path>` and `<ios-path>` are paths in the project being audited:
 
 ```bash
 # Web static candidates
-python3 skills/ui-design/scripts/scan_web.py --json <web-path>
+python3 <skill-dir>/scripts/scan_web.py --json <web-path>
 
 # Android Compose static candidates
-python3 skills/ui-design/scripts/scan_compose_ui.py --json <android-path>
+python3 <skill-dir>/scripts/scan_compose_ui.py --json <android-path>
 
 # iOS SwiftUI static candidates
-python3 skills/ui-design/scripts/scan_swiftui.py --json <ios-path>
+python3 <skill-dir>/scripts/scan_swiftui.py --json <ios-path>
 
 # Optional web runtime measurements on a rendered page
-# (paste scripts/audit_browser.js in DevTools or inject it with the browser tool, then:)
+# (paste <skill-dir>/scripts/audit_browser.js in DevTools or inject it with the browser tool, then:)
 #   window.__uiAudit()
 #   await window.__uiAudit.watchLayoutShift(1500)
 ```
@@ -80,7 +80,7 @@ Catalog, rules, and profile notes are read-only context. Do not add generated re
 **Safe fixes** are local and preserve facts, features, accessible names, keyboard behavior, and requested styling:
 
 - remove decorative copy/wrappers/labels that do not carry facts or actions; de-duplicate a repeated label/helper line;
-- rename a vague button ("Submit"/"OK") to the exact action only when its text is not its accessible name (an `aria-label` or other name already covers it); a rename that changes the accessible name is a proposal, not a safe fix, unless the user approves it;
+- rename a vague button ("Submit"/"OK") to the exact action only when its accessible name already contains the new visible label (WCAG 2.5.3 Label in Name: a speech-input user can say what they see). `<button aria-label="Submit invoice">Submit</button>` renamed to "Send invoice" is a proposal, not a safe fix, because "Send invoice" is not in the name. Any rename that changes the accessible name is a proposal unless the user approves it;
 - replace a sparkle/emoji decorative icon with a semantic icon or text, preserving accessible labels;
 - remove purely decorative glows/gradients/grid backgrounds when they are not brand-requested/data-bearing;
 - fix spacing, alignment, shared container width, parent padding, table column sizing/nowrap, numeric alignment + tabular numerals, nested radii, and media dimensions/aspect-ratio;

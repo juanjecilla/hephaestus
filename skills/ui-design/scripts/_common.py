@@ -91,18 +91,20 @@ def iter_files(paths: list[str], suffixes: set[str]):
         root = Path(raw)
         if not root.exists():
             raise FileNotFoundError(raw)
-        candidates = [root] if root.is_file() else sorted(root.rglob("*"))
+        explicit_file = root.is_file()
+        candidates = [root] if explicit_file else sorted(root.rglob("*"))
         for path in candidates:
             if not path.is_file():
                 continue
             if path.suffix.lower() not in suffixes:
                 continue
-            try:
-                rel_parts = path.relative_to(root).parts if root.is_dir() else path.parts
-            except ValueError:
-                rel_parts = path.parts
-            if any(part in EXCLUDE_DIRS or part.startswith(".") for part in rel_parts[:-1]):
-                continue
+            # Exclusions apply to directory scans only, and only to the parts below the
+            # scanned root. A file the caller named is scanned whatever its parents are
+            # called (`../build/.hidden/x.html` is still what they asked for).
+            if not explicit_file:
+                rel_parts = path.relative_to(root).parts
+                if any(part in EXCLUDE_DIRS or part.startswith(".") for part in rel_parts[:-1]):
+                    continue
             resolved = path.resolve()
             if resolved in seen:
                 continue
