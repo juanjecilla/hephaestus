@@ -6,7 +6,10 @@ scripts: most odd-looking lines exist for one of these.
 
 ## CodeRabbit's review states
 
-- **Filter by author.** Only reviews by `coderabbitai` count. A COMMENTED
+- **Filter by author, exactly.** Only reviews by CodeRabbit count: the login
+  `coderabbitai[bot]` in the REST API, `coderabbitai` in `gh pr view --json`.
+  Never `test("coderabbit")`: any account whose login contains it would match,
+  and its later, empty review would replace the real one's body. A COMMENTED
   "review" can be a thread reply (yours or its own), not a full review.
 - **A re-review with nothing new posts no review.** It says "Full review
   finished", "Already reviewed the last commit", or only sets its commit
@@ -145,3 +148,9 @@ Background commands may run in zsh, where an unquoted `$list` does not split int
 
 A finding that asks for "strict by default" can be wrong for reasons only a run shows. #497's reviewer asked to rethrow on any resolution failure; a run showed 663 configurations fail that call on every host, so strict would have broken every job. Measure first, then either fix or reply with the number and what does guarantee the property. If the same point comes back, stop and ask the owner rather than loop.
 
+
+## Idle context costs more than the work
+
+A queue that sleeps through review windows inside one long agent session pays for its context on every wake. The prompt cache expires after about an hour idle, so each wake after a gap rewrote most of the session, even right after a compaction. Most of the cost of a long backlog was those rewrites, not the fixes. Compacting earlier shrank each rewrite and made them more frequent. A keep-alive halved the cost but only hid the idle time.
+
+The fix is to hold no idle context: the queue's scripts keep the clock and an agent run starts only on an event (a stop, a finished queue, a death), reads the state from disk, acts and exits. See `docs/adr/0001-event-driven-queue-runs.md` at the repo root and `RUNBOOK.md`. Any design that keeps an agent alive across a sleep should be measured against this.
