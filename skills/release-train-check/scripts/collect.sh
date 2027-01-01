@@ -18,6 +18,30 @@ FETCH=200
 ERR=$(mktemp)
 trap 'rm -f "$ERR"' EXIT
 
+# The audited repository is origin, read once. Git and gh both use it: every gh call names it with
+# --repo, so a fork checkout cannot mix its git refs with the runs, PRs and issues of another repo.
+ORIGIN_URL=$(git config --get remote.origin.url 2>/dev/null)
+REPO=""
+if [[ "$ORIGIN_URL" =~ github\.com[:/]+([^/]+)/([^/]+)$ ]]; then
+  REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
+fi
+if [ -n "$REPO" ]; then
+  echo "# repository: $REPO (origin)"
+else
+  echo "# repository: (UNAVAILABLE: origin is not a GitHub repository${ORIGIN_URL:+: $ORIGIN_URL})"
+fi
+
+# gh against the audited repository; every call site below goes through this function
+gh() {
+  if [ -z "$REPO" ]; then
+    echo "origin is not a GitHub repository" >&2
+    return 1
+  fi
+  local verb="$1" noun="$2"
+  shift 2
+  command gh "$verb" "$noun" --repo "$REPO" "$@"
+}
+
 # unavailable LABEL: report a failed query with the first line of its stderr
 unavailable() {
   local msg
@@ -98,15 +122,19 @@ show "back-merge PR query" gh pr list --state all --search 'back-merge in:title'
   --json number,state,headRefName,mergedAt --jq '.[]|"#\(.number) \(.state) \(.headRefName) \(.mergedAt)"'
 
 echo "## main commits not in develop (want 0)"
-# the count runs only after a successful fetch; on stale refs a failed fetch would print a false 0
-if git fetch -q origin main develop 2>"$ERR"; then
-  if count=$(git rev-list --count origin/develop..origin/main 2>"$ERR"); then
-    echo "$count"
-  else
-    unavailable "containment count (main/develop refs missing)"
-  fi
-else
+# The fetch writes both branches to the remote-tracking refs the count reads. A remote that tracks
+# only develop would otherwise leave origin/main stale, and the count would print a false 0.
+# The count runs only after a successful fetch, and never on a shallow clone: a shallow boundary
+# makes commits look missing from develop when develop already has them.
+if ! git fetch -q origin "+refs/heads/main:refs/remotes/origin/main" \
+    "+refs/heads/develop:refs/remotes/origin/develop" 2>"$ERR"; then
   unavailable "fetch of main and develop, containment not checked"
+elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
+  echo "(UNAVAILABLE: shallow clone, containment not checked: the history is incomplete)"
+elif ! count=$(git rev-list --count origin/develop..origin/main 2>"$ERR"); then
+  unavailable "containment count (main/develop refs missing)"
+else
+  echo "$count"
 fi
 
 echo "## GitHub releases"

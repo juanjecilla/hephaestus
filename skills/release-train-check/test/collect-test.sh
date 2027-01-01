@@ -27,6 +27,13 @@ setup() {
   done
   git clone -q "$T/origin.git" "$T/work" 2>/dev/null
   W="$T/work"
+  github_origin "$W" "$T/origin.git"
+}
+# github_origin DIR BARE: the clone's origin reads as a GitHub repository, and git is rewritten to the
+# local bare repo, so the collector resolves one repository for git (via the rewrite) and for gh
+github_origin() {
+  git -C "$1" config "url.$2.insteadOf" "git@github.com:test/fixture.git"
+  git -C "$1" config remote.origin.url "git@github.com:test/fixture.git"
 }
 # collect [N]: run collect.sh inside the clone; stdout only
 collect() { (cd "$W" && bash "$COLLECT" "${1:-5}" 2>/dev/null); }
@@ -51,6 +58,59 @@ sec="$(section release-rc.yml "$out")"
 expect_has "the release run behind six feature runs is found (filter before cap)" "$sec" "107 "
 expect_not "the feature-branch runs are not listed" "$sec" "feat/"
 expect "and exactly one row is printed" "$(grep -c . <<<"$sec")" "1"
+
+echo "collect.sh: the N cap keeps the newest five matching runs and drops the rest"
+setup
+runs=()
+for i in 1 2 3 4 5 6 7; do runs+=("$(run $((200 + i)) release/1.7.0)" "$(run $((300 + i)) feat/x)"); done
+put run-release-rc.yml "${runs[@]}"
+out="$(collect 5)"
+sec="$(section release-rc.yml "$out")"
+expect "exactly five matching runs are listed" "$(grep -c . <<<"$sec")" "5"
+expect_has "the newest run is listed" "$sec" "201 "
+expect_has "the fifth matching run is listed" "$sec" "205 "
+expect_not "the sixth matching run is dropped" "$sec" "206 "
+expect_not "and so is the seventh" "$sec" "207 "
+
+echo "collect.sh: every gh query names the repository origin names"
+setup
+out="$(collect 5)"
+expect_has "the repository is named on the first line" "$out" "# repository: test/fixture (origin)"
+total="$(grep -c . "$FAKE_DIR/log")"
+named="$(grep -c -- "--repo test/fixture" "$FAKE_DIR/log")"
+expect "every gh call carries --repo test/fixture" "$named" "$total"
+expect_has "the run query names it too" "$(cat "$FAKE_DIR/log")" "run list --repo test/fixture"
+
+echo "collect.sh: an origin that is not a GitHub repository makes the gh queries UNAVAILABLE"
+setup
+git -C "$W" config remote.origin.url "$T/origin.git"
+out="$(collect 5)"
+expect_has "the repository line says so" "$out" "# repository: (UNAVAILABLE: origin is not a GitHub repository"
+sec="$(section release-rc.yml "$out")"
+expect "the gh query fails with that reason" "$sec" \
+  "(UNAVAILABLE: run query for release-rc.yml: origin is not a GitHub repository)"
+
+echo "collect.sh: the containment count reads main as origin has it, not a stale tracking ref"
+setup
+git -C "$W" config --replace-all remote.origin.fetch "+refs/heads/develop:refs/remotes/origin/develop"
+git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "main moves"
+git -C "$T/seed" push -q "$T/origin.git" "HEAD:refs/heads/main"
+out="$(collect 5)"
+sec="$(section "main commits not in develop (want 0)" "$out")"
+expect "the one commit main has and develop lacks is counted" "$sec" "1"
+
+echo "collect.sh: a shallow clone reports the containment count as UNAVAILABLE"
+setup
+git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "main moves"
+git -C "$T/seed" push -q "$T/origin.git" "HEAD:refs/heads/main"
+git clone -q --depth 1 --branch develop "file://$T/origin.git" "$T/shallow"
+W="$T/shallow"
+github_origin "$W" "$T/origin.git"
+out="$(collect 5)"
+sec="$(section "main commits not in develop (want 0)" "$out")"
+expect_has "the count is reported as unavailable, with the reason" "$sec" \
+  "(UNAVAILABLE: shallow clone, containment not checked"
+expect "and no number is printed" "$(grep -cE '^[0-9]+$' <<<"$sec")" "0"
 
 echo "collect.sh: a failed run query prints UNAVAILABLE with the first stderr line"
 setup
@@ -96,8 +156,8 @@ setup
 put base-release_1.7.0 "$(pr 41 release/1.7.0 'Fix in release')"
 put base-hotfix_1.7.1 "$(pr 42 hotfix/1.7.1 'Hotfix in flight')"
 out="$(collect 5)"
-expect_has "the release branch is queried as its own base" "$(cat "$FAKE_DIR/log")" "pr list --base release/1.7.0"
-expect_has "and so is the hotfix branch" "$(cat "$FAKE_DIR/log")" "pr list --base hotfix/1.7.1"
+expect_has "the release branch is queried as its own base" "$(cat "$FAKE_DIR/log")" "pr list --repo test/fixture --base release/1.7.0"
+expect_has "and so is the hotfix branch" "$(cat "$FAKE_DIR/log")" "pr list --repo test/fixture --base hotfix/1.7.1"
 sec="$(section "open PRs into release/* or hotfix/*" "$out")"
 expect_has "a PR into each live base is listed" "$sec" "#41 release/1.7.0 Fix in release"
 expect_has "the hotfix PR too" "$sec" "#42 hotfix/1.7.1 Hotfix in flight"

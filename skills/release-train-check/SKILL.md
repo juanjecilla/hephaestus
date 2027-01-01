@@ -22,7 +22,10 @@ cycle do what the docs say, and is anything silently stuck?*
    release issues, `release-blocker` items, PRs into `release/*`, back-merges,
    whether `main` is fully in `develop`, GitHub releases, and each live release
    branch's head against its CI. Override workflow file names with
-   `TRAIN_WF PROMOTE_WF RC_WF RELEASE_WF RAMP_WF` if the repo differs.
+   `TRAIN_WF PROMOTE_WF RC_WF RELEASE_WF RAMP_WF` if the repo differs. The first
+   line names the repository (from `origin`), and every `gh` query and the fetch
+   go to that same repository. A `(UNAVAILABLE: …)` line means that query failed;
+   it does not mean the query returned nothing.
 3. **Read the decisions, not just the colours.** A green run can still have held
    everything. Save logs to a scratchpad (`gh run view <id> --log > file`) and
    grep them; do not paste raw logs, they are huge and noisy. Look for:
@@ -51,7 +54,9 @@ cycle do what the docs say, and is anything silently stuck?*
 
 ## Report
 
-Terse table, one row per step with ✓/✗ and a number or run id. Then a short
+Terse table, one row per step with ✓/✗/`?` and a number or run id. `?` means
+unknown: the collector printed `(UNAVAILABLE: …)` for that step, so the row
+carries that failure text. An unavailable query is never ✓ or ✗. Then a short
 "not failures" list (noise that looks like failure) and a "to decide" list.
 Separate the three clearly:
 
