@@ -2,7 +2,8 @@
 # Claude Code adapter: one event-driven run of RUNBOOK.md, headless (see ../README.md).
 #   run.sh <profile> <message>      message: a STOP or done line from the queue, `answer`, or `manual`
 # Chooses the model from strikes, runs `claude -p` in a worktree under a wall-clock timeout,
-# logs one line to runs.log, and writes BLOCKED to state.md when a person has to decide.
+# logs one line to runs.log, writes BLOCKED to state.md when a person has to decide, and starts
+# the queue again only after a run that succeeded proposed it ($STATE/restart.steps).
 # Never bypasses permissions: the allowlist is settings.json plus the profile's BUILD_ALLOW, and
 # no other settings file is read (--setting-sources "", Claude Code 2.1.314 or later).
 set -u
@@ -128,7 +129,7 @@ fi
 # Worktree: a checkout of the base branch the runs work in. Repo-local files come from REPO_DIR.
 # Anything short of a git checkout there is BLOCKED: a run in a bare directory would act blind.
 # The adapter owns only its default worktree; one named by MQ_WORKTREE or WORKTREE may be a
-# person's own checkout. Compared by path: a run exports WORKTREE, and a queue it restarts
+# person's own checkout. Compared by path: the adapter exports WORKTREE, and a queue it restarts
 # passes that on to the next adapter.
 DEFAULT_WT="$HOME/.cache/mq/worktrees/$PROFILE"
 WT="${MQ_WORKTREE:-${WORKTREE:-$DEFAULT_WT}}"
@@ -146,7 +147,7 @@ setup_worktree() { # prints what failed
       recover_worktree || return 1
       # --no-overwrite-ignore: git otherwise writes over an ignored file at a path $base tracks,
       # with no copy anywhere. Refused, the event is BLOCKED and the file stays.
-      err="$(git -C "$WT" checkout -q --no-overwrite-ignore --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
+      err="$(git -C "$WT" -c submodule.recurse=false checkout -q --no-overwrite-ignore --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
     fi
     # A nested path (cfg/local.properties) needs its directory, which the checkout may lack. A
     # copy that fails is a setup error: a run without the file would build against nothing.
@@ -177,29 +178,33 @@ own_checkout() {
 # for the staged changes (a staged change whose working file was put back to HEAD is in no diff
 # against HEAD), the untracked list and a copy of each untracked file under untracked-files/, and
 # under head-paths/ whatever obstructs a path a restore target tracks that the index or the working
-# tree lacks or holds as another type (the list in head-paths.list): a directory or a file at that
+# tree lacks or holds as another type (listed in head-paths.list, and NUL-separated in
+# head-paths.z for a name with a newline): a directory or a file at that
 # path, or a file at one of its parents. The targets are HEAD and what an abort goes back to: the
 # branch tip a rebase started from (rebase-*/orig-head) and the tip a cherry-pick or revert
 # sequence started from (sequencer/head). An obstruction inside another one is not copied twice:
 # the outer one is copied whole, descendants included. Other ignored files (build output) are never
 # written and stay. Nothing uses git stash, which the worktree shares with the main checkout.
-# COPY_FILES are the adapter's own copies: never dirt.
+# COPY_FILES are the adapter's own copies: never dirt. Every git call that writes runs with
+# submodule.recurse=false, so a configured recursion cannot reset a submodule the save never read;
+# the planner blocks on a submodule with changes instead. A detached HEAD whose commits no branch,
+# remote or tag holds (a rebuild committed but not pushed) is kept under refs/mq/kept/ first, on
+# every path that goes on, a clean worktree included: the checkout of the base would orphan it.
 recover_worktree() {
-  local op dir err f ex=(.)
+  local op dir err f ex=(.) S=(-c submodule.recurse=false)
   for f in ${COPY_FILES:-}; do ex+=(":(exclude)$f"); done
   recovery_plan "${ex[@]}"
-  case "$PLAN" in
-    proceed) return 0 ;;
-    block) echo "$REASON"; return 1 ;;
-  esac
+  [ "$PLAN" = block ] && { echo "$REASON"; return 1; }
+  keep_tip || return 1
+  [ "$PLAN" = proceed ] && return 0
   dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   save_worktree "$dir" "${ex[@]}" || { echo "$WT has $WHAT that could not be saved to $dir; nothing was aborted or reset"; return 1; }
   for op in $OPS; do
     case "$op" in
-      MERGE_HEAD) err="$(git -C "$WT" merge --abort 2>&1)" ;;
-      CHERRY_PICK_HEAD) err="$(git -C "$WT" cherry-pick --abort 2>&1)" ;;
-      REVERT_HEAD) err="$(git -C "$WT" revert --abort 2>&1)" ;;
-      rebase-*) err="$(git -C "$WT" rebase --abort 2>&1)" ;;
+      MERGE_HEAD) err="$(git -C "$WT" "${S[@]}" merge --abort 2>&1)" ;;
+      CHERRY_PICK_HEAD) err="$(git -C "$WT" "${S[@]}" cherry-pick --abort 2>&1)" ;;
+      REVERT_HEAD) err="$(git -C "$WT" "${S[@]}" revert --abort 2>&1)" ;;
+      rebase-*) err="$(git -C "$WT" "${S[@]}" rebase --abort 2>&1)" ;;
       *) continue ;;
     esac || {
       printf '%s\n' "$err" >"$dir/abort.err"
@@ -207,9 +212,9 @@ recover_worktree() {
       return 1
     }
   done
-  err="$(git -C "$WT" reset -q --hard HEAD 2>&1)" || { echo "git reset in $WT failed after saving to $dir: $err"; return 1; }
+  err="$(git -C "$WT" "${S[@]}" reset -q --hard HEAD 2>&1)" || { echo "git reset in $WT failed after saving to $dir: $err"; return 1; }
   if own_worktree; then
-    err="$(git -C "$WT" clean -fdq -- "${ex[@]}" 2>&1)" || { echo "git clean in $WT failed after saving to $dir: $err"; return 1; }
+    err="$(git -C "$WT" "${S[@]}" clean -fdq -- "${ex[@]}" 2>&1)" || { echo "git clean in $WT failed after saving to $dir: $err"; return 1; }
   fi
   printf '\n## %s worktree recovered\n\nRECOVERED: %s held %s from an earlier run; saved to %s (branch, status, diff.patch, index.patch, untracked list and untracked-files/, head-paths/), then %s.\n' \
     "$(stamp)" "$WT" "$WHAT" "$dir" "$([ -n "$OPS" ] && echo "aborted and the tracked files reset" || echo "reset and cleaned")" >>"$STATE_MD"
@@ -217,13 +222,26 @@ recover_worktree() {
   # A safety net: the plan already refused untracked files in a worktree that is not ours.
   wt_clean "${ex[@]}" || { not_ours "${ex[@]}"; return 1; }
 }
+# keep_tip: when the planner found an unpublished detached tip (KEEP_TIP), a ref for it and a KEPT
+# line in state.md; a ref that cannot be written blocks, before anything else is written.
+keep_tip() {
+  local ref err
+  [ -n "$KEEP_TIP" ] || return 0
+  ref="refs/mq/kept/$PROFILE/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  err="$(git -C "$WT" update-ref "$ref" "$KEEP_TIP" 2>&1)" \
+    || { echo "$WT has a detached HEAD ($KEEP_TIP) with commits no branch or remote holds, and keeping it as $ref failed ($err); nothing was changed"; return 1; }
+  printf '\n## %s detached tip kept\n\nKEPT: %s held the unpublished detached commit %s from an earlier run; kept as %s before the checkout of the base.\n' \
+    "$(stamp)" "$WT" "$KEEP_TIP" "$ref" >>"$STATE_MD"
+  notify_user "Merge queue $PROFILE: an unpublished detached commit ($KEEP_TIP) in the worktree was kept as $ref"
+}
 # recovery_plan PATHSPEC…: reads the worktree and sets PLAN (proceed, block, save-reset-clean,
 # save-abort-reset), OPS (the operations to abort), WHAT (for the messages), REASON (for a block),
-# RESTORE_TARGETS and OBSTRUCTIONS (what the save copies under head-paths/). Writes nothing. The
-# order of the checks is the order of the rows in docs/adr/0002 "Worktree recovery".
+# KEEP_TIP (an unpublished detached HEAD to keep), RESTORE_TARGETS and OBSTRUCTIONS (what the save
+# copies under head-paths/). Writes nothing. The order of the checks is the order of the rows in
+# docs/adr/0002 "Worktree recovery".
 recovery_plan() {
-  local op p a sha
-  PLAN=block; OPS=""; WHAT=""; REASON=""; OBSTRUCTIONS=()
+  local op p a sha subs
+  PLAN=block; OPS=""; WHAT=""; REASON=""; KEEP_TIP=""; OBSTRUCTIONS=()
   # An autostash: an abort re-applies it (or, on a conflict, pushes it onto the stash list the
   # worktree shares with the main checkout) and the reset right after discards what it re-applied.
   for a in MERGE_AUTOSTASH rebase-merge/autostash rebase-apply/autostash; do
@@ -234,6 +252,23 @@ recovery_plan() {
     REASON="$WT holds an autostash ($a ${sha:-unreadable}) from an unfinished operation: an abort would re-apply it and the reset would discard it, so nothing was aborted or reset; finish or abort the operation by hand (its abort re-applies the stash), then retry"
     return
   done
+  # A populated submodule with changes (another commit, edits, untracked files): the save reads
+  # the parent repository only, so recovery would keep none of them. --ignore-submodules=none
+  # overrides an ignore setting that would hide them; an S field other than S... is a change.
+  subs="$(git -C "$WT" -c submodule.recurse=false status --porcelain=v2 --ignore-submodules=none -- "$@" 2>/dev/null)" \
+    || { REASON="$WT: git status failed; nothing was aborted or reset"; return; }
+  subs="$(awk '($1 == "1" || $1 == "2") && $3 ~ /^S/ && $3 != "S..." { print $NF } $1 == "u" && $3 ~ /^S/ { print $NF }' <<<"$subs")"
+  if [ -n "$subs" ]; then
+    REASON="$WT has a submodule with changes ($(head -5 <<<"$subs" | tr '\n' ' ')) that recovery cannot save, so nothing was aborted or reset; commit, push or discard them inside the submodule, then retry"
+    return
+  fi
+  # A detached HEAD with commits that no branch, remote, tag or earlier keep holds: the checkout
+  # of the base would leave them in the reflog only. Kept (keep_tip) on every path that goes on.
+  if ! git -C "$WT" symbolic-ref -q HEAD >/dev/null 2>&1 && sha="$(git -C "$WT" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
+    p="$(git -C "$WT" rev-list -n1 "$sha" --not --branches --remotes --tags --glob='refs/mq/kept/*' 2>/dev/null)" \
+      || { REASON="$WT: git rev-list failed on its detached HEAD $sha; nothing was changed"; return; }
+    [ -n "$p" ] && KEEP_TIP="$sha"
+  fi
   for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     p="$(git -C "$WT" rev-parse --path-format=absolute --git-path "$op" 2>/dev/null)" || continue
     [ -e "$p" ] && OPS="$OPS $op"
@@ -282,8 +317,9 @@ obstructions() {
   for t in "${RESTORE_TARGETS[@]}"; do
     git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT "$t" -- "$@" >>"$tmp" || { rm -f "$tmp"; return 1; }
   done
+  # obstruction sets OBS, never prints it: $(…) would strip a trailing newline from a path.
   while IFS= read -r -d '' f; do
-    f="$(obstruction "$f")" && all+=("$f")
+    obstruction "$f" && all+=("$OBS")
   done <"$tmp"
   rm -f "$tmp"
   for p in "${all[@]+"${all[@]}"}"; do
@@ -312,30 +348,34 @@ save_worktree() {
     && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
-    && : >"$dir/head-paths.list" \
+    && : >"$dir/head-paths.list" && : >"$dir/head-paths.z" \
     || return 1
   while IFS= read -r -d '' f; do
-    mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
+    mkdir -p "$dir/untracked-files/$(parent "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
   done <"$dir/untracked.z"
   rm -f "$dir/untracked.z"
   for f in "${OBSTRUCTIONS[@]+"${OBSTRUCTIONS[@]}"}"; do
-    printf '%s\n' "$f" >>"$dir/head-paths.list" \
-      && mkdir -p "$dir/head-paths/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/head-paths/$f" || return 1
+    printf '%s\0' "$f" >>"$dir/head-paths.z" && printf '%s\n' "$f" >>"$dir/head-paths.list" \
+      && mkdir -p "$dir/head-paths/$(parent "$f")" && cp -pPR "$WT/$f" "$dir/head-paths/$f" || return 1
   done
 }
+# parent PATH: PATH's directory, . for none. Not dirname in $(…), which would strip a trailing
+# newline from a directory name and make the copy land beside the path it saves.
+parent() { case "$1" in */*) printf '%s/' "${1%/*}" ;; *) printf './' ;; esac; }
 # obstruction PATH: for a path HEAD tracks that is deleted or of another type in the working tree,
-# prints what the reset would remove to write it back: a non-directory at one of its parents, or
-# whatever sits at PATH itself (a directory, a symlink, a file the index no longer tracks). Fails
-# when nothing is in the way.
+# sets OBS to what the reset would remove to write it back: a non-directory at one of its parents,
+# or whatever sits at PATH itself (a directory, a symlink, a file the index no longer tracks). Fails
+# when nothing is in the way. A variable, not output: any byte of a path, a newline included, stays.
 obstruction() {
   local p="$1" at="" rest="$1" c
+  OBS=""
   while :; do
     c="${rest%%/*}"; at="${at:+$at/}$c"
     if [ "$at" = "$p" ]; then
       [ -e "$WT/$at" ] || [ -L "$WT/$at" ] || return 1
-      printf '%s\n' "$at"; return 0
+      OBS="$at"; return 0
     fi
-    if [ -L "$WT/$at" ] || { [ -e "$WT/$at" ] && [ ! -d "$WT/$at" ]; }; then printf '%s\n' "$at"; return 0; fi
+    if [ -L "$WT/$at" ] || { [ -e "$WT/$at" ] && [ ! -d "$WT/$at" ]; }; then OBS="$at"; return 0; fi
     [ -d "$WT/$at" ] || return 1
     rest="${rest#*/}"
   done
@@ -351,8 +391,62 @@ jq --arg extra "${BUILD_ALLOW:-}" \
   '.permissions.allow += ($extra | split(" ") | map(select(length > 0)) | map("Bash(" + . + ")"))' \
   "$ADIR/settings.json" >"$SETTINGS"
 
+# The restart: a run never starts the queue (its allowlist has `mq status` only). It writes the
+# steps to restart with to $STATE/restart.steps, one per line, and the adapter starts them only
+# after the run exited 0 with a report that says ready-to-restart: yes, and only while the record
+# is the one the run began on and no queue runs. A run that times out, fails or blocks starts
+# nothing: its proposal is moved to restart.steps.rejected for the person. docs/adr/0002.
+RESTART="$STATE/restart.steps"
+record_sum() { cksum <"$STATE/last-exit" 2>/dev/null || echo none; }
+# reject_restart WHY: moves a proposal out of the way and prints the note for a BLOCKED line
+reject_restart() {
+  [ -e "$RESTART" ] || return 0
+  mv -f "$RESTART" "$RESTART.rejected" 2>/dev/null || rm -f "$RESTART"
+  printf '; its proposed restart (%s) was not started: %s, kept in %s' \
+    "$(tr '\n' ' ' <"$RESTART.rejected" 2>/dev/null | sed 's/ $//')" "$1" "$RESTART.rejected"
+}
+# restart_queue: validates the proposal and starts it. 0 with nothing to do or once started;
+# 1, RESTART_ERR set, when the proposal is refused or mq start fails.
+restart_queue() {
+  local line steps=() left out
+  RESTART_ERR=""
+  [ -e "$RESTART" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    [[ $line =~ ^([0-9]+|base:[0-9]+|close:[0-9]+:[0-9]+)$ ]] || { RESTART_ERR="'$line' is not a step (N, base:N, close:N:M)"; return 1; }
+    steps+=("$line")
+  done <"$RESTART"
+  [ "${#steps[@]}" -gt 0 ] || { RESTART_ERR="it names no step"; return 1; }
+  [ "$(field ready-to-restart)" = yes ] || { RESTART_ERR="the report says ready-to-restart: $(field ready-to-restart)"; return 1; }
+  [ "$(record_sum)" = "$REC_SUM" ] || { RESTART_ERR="the queue's record changed during the run"; return 1; }
+  case "$("$RUN/extras/status.sh" "$STATE/last-exit" 2>/dev/null | head -1)" in
+    RUNNING*) RESTART_ERR="a queue is already running"; return 1 ;;
+  esac
+  # A stop or a death restarts steps the record still holds; an answer or a manual run follows a person.
+  case "$EVENT" in
+    done) RESTART_ERR="a done event never restarts the queue"; return 1 ;;
+    stop) left=" $(sed -n 's/^remaining=//p' "$STATE/last-exit" 2>/dev/null | head -1) " ;;
+    died) left=" $(tr '\n' ' ' <"$STATE/queue.steps" 2>/dev/null) " ;;
+    *) left="" ;;
+  esac
+  if [ -n "$left" ]; then
+    for line in "${steps[@]}"; do
+      [[ $left == *" $line "* ]] || { RESTART_ERR="step $line is not one the queue had left (${left# })"; return 1; }
+    done
+  fi
+  # The adapter's own mq, under the lock it holds (MQ_LOCK_OWNER): no other start can slip in.
+  out="$("$RUN/bin/mq" start "$PROFILE" "${steps[@]}" 2>&1)" \
+    || { RESTART_ERR="mq start failed: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"; return 1; }
+  mv -f "$RESTART" "$RESTART.started" 2>/dev/null || rm -f "$RESTART"
+  printf '\n## %s restarted\n\nRESTARTED: %s (%s)\n' "$(stamp)" "${steps[*]}" "$(head -1 <<<"$out")" >>"$STATE_MD"
+}
+
 attempt=1
 while :; do
+  # A proposal left by an earlier run, or by the first attempt of this one, is never this run's.
+  rm -f "$RESTART" 2>/dev/null
+  [ -e "$RESTART" ] && { block "$RESTART is left from an earlier run and cannot be removed, so no run can propose a restart; remove it, then mq answer $PROFILE \"retry\""; log_run "$attempt" - error; exit 1; }
+  REC_SUM="$(record_sum)"
   model=$(choose_model "$attempt")
   if [ "$model" = BLOCKED ]; then
     block "PR ${PR:-?} stopped the queue ${strikes} times (last model: ${last_model:-none}, last outcome: ${last_outcome:-none}). Options: (a) fix it by hand and run mq start $PROFILE <steps>; (b) skip it with mq add/start without it; (c) answer with the decision to take."
@@ -372,7 +466,8 @@ MESSAGE=$MSG
 STATE=$STATE
 RUN=$RUN
 WORKTREE=$WT
-Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_MD."
+Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_MD.
+To restart the queue, write its steps to $RESTART (RUNBOOK step 6); never run mq start."
   export PROFILE STATE RUN WORKTREE="$WT" MQ_PROFILE="$PROFILE" MQ_STATE="$STATE" \
     EVENT MESSAGE="$MSG" MODEL="$model"
   [ -n "${REPO:-}" ] && export GH_REPO="$REPO"
@@ -390,7 +485,7 @@ Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_
   # running it: then the group may live on, and _drop_agent_record keeps its record (and with it
   # the lock, past this adapter's exit) until it is gone. Nothing else may start meanwhile.
   if ! _drop_agent_record "$LOCK_TOKEN"; then
-    block "the $EVENT run ($model) was interrupted (exit $rc) while its agent kept running; the lock stays held until that agent's process group ($(cut -d' ' -f2 "$AGENT_REC" 2>/dev/null)) exits, and nothing was restarted"
+    block "the $EVENT run ($model) was interrupted (exit $rc) while its agent kept running; the lock stays held until that agent's process group ($(cut -d' ' -f2 "$AGENT_REC" 2>/dev/null)) exits, and nothing was restarted$(reject_restart "the run was interrupted")"
     outcome=error; log_run "$attempt" "$model" "$outcome"
     break
   fi
@@ -409,18 +504,26 @@ Use \`mq status $PROFILE\` for the queue's verdict. Write your report to $STATE_
     if [ -n "$usr" ] && [ "$usr" != none ]; then outcome=blocked
     elif [ -n "$adv" ] && [ "$adv" != none ]; then outcome=needs-advice; fi
   fi
+  # Only a run that succeeded restarts the queue, and only with a proposal that checks out.
+  if [ "$outcome" = ok ] && ! restart_queue; then outcome=restart-refused; fi
   log_run "$attempt" "$model" "$outcome"
 
   if [ "$outcome" = needs-advice ] && [ "$model" = "$CHEAP" ] && [ "$attempt" -lt 2 ]; then
-    attempt=2; continue   # the stronger model takes the same event
+    attempt=2; continue   # the stronger model takes the same event; this proposal is dropped
   fi
   case "$outcome" in
-    ok|stale) ;;
-    blocked) grep -q '^BLOCKED:' <<<"$section" || block "$(field needs-user)" ;;
-    needs-advice) block "$model returned needs-advice on $EVENT: $(field needs-advice)" ;;
-    timeout) block "the $EVENT run ran past ${MQ_RUN_TIMEOUT:-1800}s and was stopped; nothing was restarted" ;;
-    error) block "the $EVENT run failed (exit $rc); see $STATE/runs.out" ;;
-    no-report) block "the $EVENT run ($model) exited without a report in state.md; nothing is known to be done. See $STATE/runs.out" ;;
+    ok) ;;
+    stale) rejected="$(reject_restart "the run found the event stale")"
+           [ -n "$rejected" ] && block "the $EVENT run found the event stale and still proposed a restart${rejected}" ;;
+    blocked) rejected="$(reject_restart "the run blocked")"
+             if grep -q '^BLOCKED:' <<<"$section"; then
+               [ -n "$rejected" ] && printf 'NOTE: %s\n' "${rejected#; }" >>"$STATE_MD"
+             else block "$(field needs-user)${rejected}"; fi ;;
+    needs-advice) block "$model returned needs-advice on $EVENT: $(field needs-advice)$(reject_restart "the run returned needs-advice")" ;;
+    timeout) block "the $EVENT run ran past ${MQ_RUN_TIMEOUT:-1800}s and was stopped; nothing was restarted$(reject_restart "the run timed out")" ;;
+    error) block "the $EVENT run failed (exit $rc), so nothing was restarted$(reject_restart "the run failed"); see $STATE/runs.out" ;;
+    no-report) block "the $EVENT run ($model) exited without a report in state.md; nothing is known to be done and nothing was restarted$(reject_restart "the run left no report"). See $STATE/runs.out" ;;
+    restart-refused) block "the $EVENT run ($model) proposed a restart that was refused ($RESTART_ERR); nothing was restarted$(reject_restart "refused"). Options: (a) check the queue, then mq start $PROFILE <steps>; (b) answer with the steps to take." ;;
   esac
   break
 done

@@ -38,7 +38,8 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
 4. **Not bypass permissions.** Use the harness's own allowlist and a mode in which anything not
    allowed is denied rather than asked. No "skip all permissions" flag, ever. Allow the build
    commands the profile names (`BUILD_ALLOW`, which must also cover `BUILD_CMD` and every
-   `REGEN_*` recipe), `gh`, `git`, `jq`, `mq` and the read tools, and nothing else. Give it no
+   `REGEN_*` recipe), `gh`, `git`, `jq`, `mq status` (never `mq start` or `mq add`) and the read
+   tools, and nothing else. Give it no
    MCP servers and no ambient configuration: no user, project or local settings file, hook or
    allow rule may apply. Set `GH_REPO` to the profile's `REPO`.
 5. **Choose the model from strikes** the way the Claude adapter does. A strike is an earlier
@@ -84,10 +85,18 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    report (none of the report, `BLOCKED:` or `STALE:` in its part of `state.md`), its worktree
    cannot be prepared, or it runs out of escalation, and tell them (`notify_user`: a line in
    `notify.log`, plus a desktop notification where one exists). Leave the queue stopped.
-9. **Return quickly to the queue** if it was started from a notify hook: launch the run detached,
+9. **Restart only after a run that succeeded.** Remove `$STATE/restart.steps` before each
+   attempt and read the record's checksum. After the run, run `mq start <profile> <steps>` with
+   the steps it wrote there only when it exited 0 with a report saying `ready-to-restart: yes`,
+   every line is a step (`N`, `base:N`, `close:N:M`), the record is unchanged, no queue runs, and
+   on a `stop` or `died` event each step is one the queue had left; a `done` event never restarts.
+   Anything else starts nothing:
+   move the file to `restart.steps.rejected` and say so in the BLOCKED line. A run that starts
+   the queue itself and then times out would leave a queue merging behind a BLOCKED event.
+10. **Return quickly to the queue** if it was started from a notify hook: launch the run detached,
    so the queue's own exit is not held up. The queue never waits for an agent.
 
-The adapter must not restart the queue itself except through `mq start`, and must not change
+The adapter must not restart the queue itself except through `mq start` (9), and must not change
 the queue scripts, which are frozen per start in `~/.cache/merge-queue-run/`.
 
 ## Checklist for a new adapter
@@ -97,6 +106,7 @@ the queue scripts, which are frozen per start in `~/.cache/merge-queue-run/`.
 - [ ] the harness's allowlist, with no bypass mode
 - [ ] model from strikes, with the escalation rules
 - [ ] wall-clock timeout, one `runs.log` line, BLOCKED on failure
+- [ ] the queue restarted by the adapter, from `restart.steps`, only after a run that succeeded
 - [ ] tests in `extras/test/queue-test.sh` with a fake of the harness's CLI, like `fake-claude`:
       the right profile, event and model; the lock; a timeout; a run log line
 

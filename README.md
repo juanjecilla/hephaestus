@@ -27,7 +27,7 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 
 | Skill | Does | Needs |
 |---|---|---|
-| [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks. On each stop or finish an agent run reads [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md), fixes what it can, restarts the queue or asks you. Runs headless on Claude Code through an adapter; the runbook is portable | bash, gh, jq, and for the agent runs `claude` |
+| [`coderabbit-merge-queue`](skills/coderabbit-merge-queue) | background queue: one PR per CodeRabbit review window, merges only on approval + green required checks. On each stop or finish an agent run reads [`RUNBOOK.md`](skills/coderabbit-merge-queue/RUNBOOK.md), fixes what it can, proposes a restart (which the adapter starts once the run succeeded) or asks you. Runs headless on Claude Code through an adapter; the runbook is portable | bash, gh, jq, and for the agent runs `claude` |
 
 [`references/lessons.md`](skills/coderabbit-merge-queue/references/lessons.md) lists the incidents behind each script rule. [`docs/adr/0001-event-driven-queue-runs.md`](docs/adr/0001-event-driven-queue-runs.md) records why the agent runs per event instead of living in one session.
 

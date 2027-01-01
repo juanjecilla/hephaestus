@@ -20,8 +20,9 @@ What starts an agent run: a Stop, a finished queue (`done`), a queue that vanish
 exit (`died`), or a person's answer (`answer`). One Event is one Run.
 
 **Run**
-One headless agent session on one Event. It reads the state, acts, writes its report and restarts the
-queue or blocks, then exits. A Run holds no context between Events; the state on disk is the only memory.
+One headless agent session on one Event. It reads the state, acts, writes its report and proposes a
+restart (`restart.steps`, which the adapter starts once the Run exited successfully) or blocks, then
+exits. A Run holds no context between Events; the state on disk is the only memory.
 
 **Strike**
 An earlier Stop on the same PR that started a Run (a Stop Blocked without a Run is no strike). The

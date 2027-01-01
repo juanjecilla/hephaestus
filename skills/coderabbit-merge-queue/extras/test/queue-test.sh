@@ -446,6 +446,25 @@ out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 28 2>/dev/null)"
 expect "queue.sh stops when it cannot read the inline comments, instead of reading 0" "$out" "STOP 28: could not read the review comments"
 expect_none "and does not merge" "$FAKE_DIR/merged-28"
 
+echo "CodeRabbit is its exact login, never any login containing it"
+setup; comments 54 "1"
+jq '. + [{"id":9,"in_reply_to_id":null,"user":{"login":"coderabbit-fan"}}]' "$FAKE_DIR/api/repos_o_r_pulls_54_comments.json" >"$FAKE_DIR/t" \
+  && mv "$FAKE_DIR/t" "$FAKE_DIR/api/repos_o_r_pulls_54_comments.json"
+expect "unanswered.sh does not count another account's root comment as CodeRabbit's" "$(REPO=o/r "$X/unanswered.sh" 54)" "1"
+setup; qpr 29 APPROVED; checks 29 "$REQ_PASS"
+jq '. + [{"user":{"login":"coderabbit-fan"},"submitted_at":"2099-01-02T00:00:00Z","state":"CHANGES_REQUESTED","body":""}]' \
+  "$FAKE_DIR/api/repos_o_r_pulls_29_reviews.json" >"$FAKE_DIR/t" && mv "$FAKE_DIR/t" "$FAKE_DIR/api/repos_o_r_pulls_29_reviews.json"
+out="$(SLEEP_SCALE=0 REPO=o/r "$Q" 29)"
+expect "queue.sh reads CodeRabbit's review, not a later one from a look-alike login" "$out" "merged 29
+queue done"
+newest="$(sed -n "s/.*The newest CodeRabbit review's body: \`jq -rs '\([^']*\)'.*/\1/p" "$X/../RUNBOOK.md")"
+expect "the runbook's newest-review filter is found" "$([ -n "$newest" ] && echo yes)" "yes"
+expect "and picks CodeRabbit's body over a later look-alike's" \
+  "$(printf '%s\n' '{"user":{"login":"coderabbitai[bot]"},"submitted_at":"2099-01-01T00:00:00Z","body":"findings"}' \
+     '{"user":{"login":"coderabbit-fan"},"submitted_at":"2099-01-02T00:00:00Z","body":""}' | jq -rs "$newest")" "findings"
+expect "no loose login match is left in the runbook or the scripts" \
+  "$(cd "$X/.." && grep -c 'login|test(' RUNBOOK.md queue.sh extras/*.sh | awk -F: '{s+=$2} END{print s}')" "0"
+
 echo "every review and comment read fetches every page"
 # Each `gh api` on a reviews or comments list, in the runbook and the scripts (a reply is a POST).
 unpaged="$(cd "$X/.." && grep -ohE 'gh api [^`]*' RUNBOOK.md queue.sh extras/*.sh adapters/claude/run.sh bin/mq bin/mqlib.sh \
@@ -470,7 +489,7 @@ mq_setup() {
   export MQ_PROFILE_DIR="$FAKE_DIR/profiles" MQ_STATE_HOME="$FAKE_DIR/state" MQ_CACHE_HOME="$FAKE_DIR/cache" \
     MQ_WORKTREE="$FAKE_DIR/wt" MQ_WATCH_INTERVAL=1 LOCK_WAIT=20 WINDOW=0 MQ_RUN_TIMEOUT=20 MQ_KILL_GRACE=2 \
     FAKE_CLAUDE_OUTCOME=ok
-  unset FAKE_CLAUDE_SLEEP FAKE_CLAUDE_VERSION MQ_LOCK_BREAK_BARRIER REPO_DIR
+  unset FAKE_CLAUDE_SLEEP FAKE_CLAUDE_VERSION MQ_LOCK_BREAK_BARRIER REPO_DIR FAKE_CLAUDE_PROPOSE FAKE_CLAUDE_PROPOSE_CALL FAKE_CLAUDE_REPORT_FIRST FAKE_CLAUDE_OUTCOME_1 FAKE_CLAUDE_OUTCOME_2
   STATE_DIR="$FAKE_DIR/state/mq-test"; mkdir -p "$STATE_DIR"
 }
 claude_calls() { cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0; }
@@ -505,7 +524,10 @@ prompt="$(cat "$FAKE_DIR/claude-prompt-1")"
 expect_has "the prompt is RUNBOOK.md" "$prompt" "# Merge-queue runbook"
 expect_has "and names the profile, the event and the model" "$prompt" "EVENT=stop PROFILE=mq-test MODEL=haiku"
 expect_has "and the stop line" "$prompt" "STOP 12: CI failing"
+expect_has "and where to propose a restart, instead of starting one" "$prompt" "write its steps to $STATE_DIR/restart.steps"
 expect_has "the allowlist adds the profile's build command" "$(cat "$STATE_DIR/run-settings.json")" "Bash(./gradlew:*)"
+expect "and lets a run use mq status only, never mq start or mq add" \
+  "$(jq -r '.permissions.allow[]|select(startswith("Bash(mq"))' "$STATE_DIR/run-settings.json")" "Bash(mq status:*)"
 expect_has "the adapter writes one line to runs.log" "$(cat "$STATE_DIR/runs.log")" "event=stop pr=12 model=haiku attempt=1 outcome=ok"
 expect_has "the report from the run lands in state.md" "$(cat "$STATE_DIR/state.md")" "ready-to-restart: yes"
 expect_has "the run is told where mq is" "$(cat "$FAKE_DIR/claude-env-1")" "PATH_HAS_MQ=yes"
@@ -956,14 +978,68 @@ check_save_fails() {
   rm -f "$STATE_DIR/interrupted"
 }
 
+# branch_from_develop NAME CMD…: in the main clone, a branch NAME off origin/develop where CMD ran
+# (in that clone) and was committed, pushed; the clone goes back to develop. Then W fetches it.
+branch_from_develop() {
+  local name="$1"; shift
+  ( cd "$FAKE_DIR/main" && "${G[@]}" checkout -qb "$name" origin/develop && "$@" && "${G[@]}" commit -qm "$name" \
+    && "${G[@]}" push -q origin "$name" && "${G[@]}" checkout -q develop ) >/dev/null 2>&1
+  "${G[@]}" -C "$W" fetch -q origin
+}
+
+# A populated submodule with an edit, and submodule.recurse=true: a reset would discard the edit.
+add_submodule() { "${G[@]}" -c protocol.file.allow=always submodule add -q "$FAKE_DIR/subrepo" sm; }
+setup_submodule_own() {
+  "${G[@]}" init -q "$FAKE_DIR/subrepo"; ( cd "$FAKE_DIR/subrepo" && echo s >s && "${G[@]}" add s && "${G[@]}" commit -qm s )
+  branch_from_develop withsub add_submodule
+  "${G[@]}" -C "$W" checkout -q --detach origin/withsub
+  "${G[@]}" -C "$W" -c protocol.file.allow=always submodule update -q --init 2>/dev/null
+  echo edited >"$W/sm/s"; "${G[@]}" -C "$W" config submodule.recurse true
+}
+check_submodule_own() {
+  expect "submodule_own: the edit inside the submodule is untouched" "$(cat "$W/sm/s")" "edited"
+  expect_none "submodule_own: nothing saved, nothing reset" "$STATE_DIR/interrupted"
+  "${G[@]}" -C "$W" config --unset submodule.recurse
+}
+
+# A rebuild committed on a detached HEAD and not pushed, in an otherwise clean worktree.
+setup_detached_tip_own() {
+  echo t >"$W/t"; "${G[@]}" -C "$W" add t; "${G[@]}" -C "$W" commit -qm unpushed
+  KEPT_SHA="$("${G[@]}" -C "$W" rev-parse HEAD)"
+}
+check_detached_tip_own() {
+  expect "detached_tip_own: the unpublished commit is kept under refs/mq/kept/" \
+    "$("${G[@]}" -C "$W" for-each-ref --format='%(objectname)' refs/mq/kept/)" "$KEPT_SHA"
+  expect_has "detached_tip_own: and state.md names it" "$(grep '^KEPT:' "$STATE_DIR/state.md")" "$KEPT_SHA"
+  expect "detached_tip_own: the run then goes on, on the base" "$(cat "$W/f")" "other"
+}
+
+# A tracked file whose name ends in a newline, replaced by an ignored directory, beside an
+# unrelated untracked file with the name minus the newline.
+NL=$'n\n'
+add_nl() { printf x >"$NL" && "${G[@]}" add -- "$NL"; }
+setup_newline_path_own() {
+  branch_from_develop nl add_nl
+  "${G[@]}" -C "$W" checkout -q --detach origin/nl
+  rm "$W/$NL"; mkdir "$W/$NL"; echo precious >"$W/$NL/keep"; exclude 'n?'; echo unrelated >"$W/n"
+}
+check_newline_path_own() {
+  expect "newline_path_own: the ignored directory at the newline-named path is saved" "$(cat "$SAVED/head-paths/$NL/keep" 2>/dev/null)" "precious"
+  expect "newline_path_own: and the unrelated file is saved as itself, not in its place" \
+    "$(cat "$SAVED/untracked-files/n" 2>/dev/null) $([ -e "$SAVED/head-paths/n" ] && echo wrong || echo right)" "unrelated right"
+}
+
 # name | worktree | runs | BLOCKED says (- for no BLOCKED); in the ADR's order
 RECOVERY_ROWS=(
   "autostash_merge|person|0|MERGE_AUTOSTASH"
   "autostash_rebase|person|0|rebase-merge/autostash"
+  "submodule_own|own|0|submodule with changes"
+  "detached_tip_own|own|1|-"
   "clean|person|1|-"
   "edits_person|person|0|not the adapter's own worktree"
   "edits_own|own|1|-"
   "ignored_own|own|1|-"
+  "newline_path_own|own|1|-"
   "merge_untracked_person|person|0|and untracked files"
   "unreadable_target|person|0|rebase-merge/orig-head names no commit"
   "merge|person|1|-"
@@ -1239,25 +1315,107 @@ expect_has "and says the copy failed" "$out" "the copy failed"
 expect "with no run copy left" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name 'mq-test-*' 2>/dev/null | wc -l | tr -d ' ')" "0"
 expect_none "and no steps published" "$STATE_DIR/queue.steps"
 
+echo "mq start: state that cannot be saved starts nothing"
+mq_setup; pr 10 APPROVED develop
+echo old >"$STATE_DIR/queue.steps"; chmod 444 "$STATE_DIR/queue.steps"
+out="$("$MQ" start mq-test 10 2>&1)"; rc=$?
+chmod 644 "$STATE_DIR/queue.steps"
+expect "a queue.steps that cannot be written fails the start" "$rc" "1"
+expect_has "and says the state could not be saved" "$out" "could not be saved"
+expect "no queue was started" "$(grep -c '^status=running' "$STATE_DIR/last-exit" 2>/dev/null)" "0"
+expect "and no run copy is left" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name 'mq-test-*' 2>/dev/null | wc -l | tr -d ' ')" "0"
+expect_none "and the lock is released" "$STATE_DIR/run.lock"
+
+echo "mqlib: the state directory is owner-only"
+mq_setup; chmod 755 "$STATE_DIR"
+"$MQ" status mq-test >/dev/null 2>&1
+expect "an existing state directory is made 0700" "$(find "$STATE_DIR" -maxdepth 0 -type d -perm 700 | wc -l | tr -d ' ')" "1"
+mq_setup; rm -rf "$STATE_DIR"
+"$MQ" status mq-test >/dev/null 2>&1
+expect "and a new one is created 0700" "$(find "$STATE_DIR" -maxdepth 0 -type d -perm 700 | wc -l | tr -d ' ')" "1"
+mq_setup; : >"$FAKE_DIR/not-a-dir"
+out="$(MQ_STATE_HOME="$FAKE_DIR/not-a-dir" "$MQ" status mq-test 2>&1)"; rc=$?
+expect "a state directory that cannot be secured stops mq" "$rc" "2"
+expect_has "and says why" "$out" "cannot secure the state directory"
+
 echo "adapter: the queue's fallback STOP is a stop on its PR"
 mq_setup
 stop_event "STOP 91: worker died without a stop line" "91 92"
 expect_has "runs as a stop event on that PR, not as manual" "$(cat "$STATE_DIR/runs.log")" "event=stop pr=91 model=haiku attempt=1 outcome=ok"
 
-echo "mq start from a run: the queue and its watchdog outlive the run's process group"
-mq_setup; skill_copy; c="$SKILL_COPY"
-expect_has "skill_copy registers its copy for the EXIT trap" "${TMPS[*]}" "$c"
-printf '#!/bin/bash\nprintf "status=running\\npid=%%s\\nat=x\\n" "$$" >"$QUEUE_EXIT_FILE"\nsleep 30\n' >"$c/extras/fullqueue.sh"
-export FAKE_CLAUDE_OUTCOME=mq-start FAKE_MQ_STEPS=5 MQ_KILL_GRACE=1
-"$c/adapters/claude/run.sh" mq-test manual </dev/null
-qpid="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
-expect_has "the run's mq start started the queue" "$(cat "$FAKE_DIR/mq-start.out" 2>/dev/null)" "started mq-test"
-sleep 1
-expect "the queue still runs after the adapter ended the run's group" "$("$MQ" status mq-test | head -1 | cut -c1-7)" "RUNNING"
-wpid="$(pgrep -f "$c/bin/mq _watch mq-test $qpid" | head -1)"
+echo "adapter: the queue restarts only after a run that succeeded (docs/adr/0002)"
+# restart_setup: a skill copy whose queue registers and sleeps, and a record stopped on 5 with 5 6
+# left. restart_event runs that copy's adapter on the matching stop; queue_verdict reads status.
+restart_setup() {
+  mq_setup; skill_copy; RC="$SKILL_COPY"
+  printf '#!/bin/bash\nprintf "status=running\\npid=%%s\\nat=x\\n" "$$" >"$QUEUE_EXIT_FILE"\nsleep 30\n' >"$RC/extras/fullqueue.sh"
+  export MQ_KILL_GRACE=1; unset FAKE_CLAUDE_PROPOSE FAKE_CLAUDE_PROPOSE_CALL FAKE_CLAUDE_OUTCOME_1 FAKE_CLAUDE_OUTCOME_2 FAKE_CLAUDE_REPORT_FIRST
+  rec_stop "STOP 5: CI failing" "5 6"
+}
+restart_event() { "$RC/adapters/claude/run.sh" mq-test "STOP 5: CI failing (left: 5 6)" </dev/null 2>/dev/null; }
+queue_verdict() { "$MQ" status mq-test 2>/dev/null | head -1 | cut -c1-7; }
+# end_queue: stops a queue a test started, and its watchdog
+end_queue() {
+  local q w; q="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+  w="$(pgrep -f "bin/mq _watch mq-test $q" | head -1)"
+  [ -n "$w" ] && kill "$w" 2>/dev/null; [ -n "$q" ] && kill -- "-$q" "$q" 2>/dev/null; return 0
+}
+
+restart_setup; expect_has "skill_copy registers its copy for the EXIT trap" "${TMPS[*]}" "$RC"
+export FAKE_CLAUDE_PROPOSE="5 6"; restart_event
+expect "a run that succeeded and proposed 5 6: the adapter starts the queue" "$(queue_verdict)" "RUNNING"
+expect "with exactly those steps" "$(tr '\n' ' ' <"$STATE_DIR/queue.steps")" "5 6 "
+expect_has "and says so in state.md" "$(grep '^RESTARTED:' "$STATE_DIR/state.md")" "5 6"
+expect "the proposal is used up" "$([ -e "$STATE_DIR/restart.steps" ] && echo left || echo gone)" "gone"
+expect_has "the run's outcome is ok" "$(cat "$STATE_DIR/runs.log")" "pr=5 model=haiku attempt=1 outcome=ok"
+qpid="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"; sleep 1
+expect "the queue still runs after the adapter exited" "$(queue_verdict)" "RUNNING"
+wpid="$(pgrep -f "$RC/bin/mq _watch mq-test $qpid" | head -1)"
+[ -z "$wpid" ] && wpid="$(pgrep -f "bin/mq _watch mq-test $qpid" | head -1)"
 expect "and so does its watchdog" "$([ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && echo alive || echo gone)" "alive"
-[ -n "$wpid" ] && kill "$wpid" 2>/dev/null; kill -- "-$qpid" "$qpid" 2>/dev/null
-export FAKE_CLAUDE_OUTCOME=ok; unset FAKE_MQ_STEPS
+end_queue
+
+# The report says ready-to-restart: yes before the run goes wrong: only the exit status stops it.
+restart_setup; export FAKE_CLAUDE_PROPOSE="5 6" FAKE_CLAUDE_REPORT_FIRST=1 FAKE_CLAUDE_OUTCOME=sleep MQ_RUN_TIMEOUT=1; restart_event
+expect "a run that proposed a restart and then timed out starts no queue" "$(queue_verdict)" "STOPPED"
+expect_has "the BLOCKED line says nothing was restarted, and where the proposal went" \
+  "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "nothing was restarted; its proposed restart (5 6) was not started: the run timed out"
+expect "the proposal is kept for the person" "$(tr '\n' ' ' <"$STATE_DIR/restart.steps.rejected" 2>/dev/null)" "5 6 "
+end_queue; export FAKE_CLAUDE_OUTCOME=ok MQ_RUN_TIMEOUT=20
+
+restart_setup; export FAKE_CLAUDE_PROPOSE="5 6" FAKE_CLAUDE_REPORT_FIRST=1 FAKE_CLAUDE_OUTCOME=fail; restart_event
+expect "a run that proposed a restart and then failed starts no queue" "$(queue_verdict)" "STOPPED"
+expect_has "and blocks saying so" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "failed (exit 3), so nothing was restarted"
+end_queue; export FAKE_CLAUDE_OUTCOME=ok; unset FAKE_CLAUDE_REPORT_FIRST
+
+restart_setup; export FAKE_CLAUDE_PROPOSE="5 6" FAKE_CLAUDE_PROPOSE_CALL=1 FAKE_CLAUDE_OUTCOME_1=needs-advice FAKE_CLAUDE_OUTCOME_2=ok
+restart_event
+expect "a first attempt's proposal (needs-advice) is dropped: the second attempt proposed none" "$(queue_verdict)" "STOPPED"
+expect_has "and the second attempt decided, with no restart" "$(cat "$STATE_DIR/runs.log")" "model=opus attempt=2 outcome=ok"
+end_queue
+
+restart_setup; export FAKE_CLAUDE_PROPOSE="5 bogus"; restart_event
+expect "a proposal with a line that is not a step starts nothing" "$(queue_verdict)" "STOPPED"
+expect_has "and blocks naming the line" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "'bogus' is not a step"
+expect_has "logged as a refused restart" "$(cat "$STATE_DIR/runs.log")" "outcome=restart-refused"
+end_queue
+
+restart_setup; export FAKE_CLAUDE_PROPOSE="7"; restart_event
+expect "a stop run's proposal of a step the queue did not have left starts nothing" "$(queue_verdict)" "STOPPED"
+expect_has "and blocks naming it" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "step 7 is not one the queue had left"
+end_queue
+
+restart_setup; rec_done; export FAKE_CLAUDE_PROPOSE="5"
+"$RC/adapters/claude/run.sh" mq-test "Merge queue: all done" </dev/null 2>/dev/null
+expect "a done run's proposal starts nothing: Done never restarts" "$(queue_verdict | cut -c1-4)" "DONE"
+expect_has "and blocks saying so" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "a done event never restarts the queue"
+end_queue; unset FAKE_CLAUDE_PROPOSE
+
+restart_setup; printf '5\n6\n' >"$STATE_DIR/restart.steps"; restart_event
+expect "a proposal left over from an earlier run is never started" "$(queue_verdict)" "STOPPED"
+expect "and is removed before the run" "$([ -e "$STATE_DIR/restart.steps" ] && echo left || echo gone)" "gone"
+end_queue
+unset FAKE_CLAUDE_PROPOSE FAKE_CLAUDE_PROPOSE_CALL FAKE_CLAUDE_OUTCOME_1 FAKE_CLAUDE_OUTCOME_2 FAKE_CLAUDE_REPORT_FIRST
 
 # A queue that registers, leaves a worker in its group and sleeps, so a test can KILL its root.
 worker_queue() {
@@ -1456,6 +1614,15 @@ printf '%s\n' "$c" >"$STATE_DIR/run.path"
 "$MQ" answer mq-test "use option b" >/dev/null 2>&1
 expect "an answer runs the adapter of the queue's frozen copy, as its notifications do" \
   "$(wait_for "$FAKE_DIR/frozen-adapter" "frozen mq-test answer" && echo yes)" "yes"
+
+mq_setup
+printf '# state\n\nBLOCKED: which branch?\n' >"$STATE_DIR/state.md"; chmod 444 "$STATE_DIR/state.md"
+out="$("$MQ" answer mq-test "use option c" 2>&1)"; rc=$?
+chmod 644 "$STATE_DIR/state.md"; sleep 1
+expect "an answer that cannot be saved fails" "$rc" "1"
+expect_has "and says so" "$out" "could not be saved"
+expect "and launches no run" "$(grep -qs 'event=answer' "$STATE_DIR/runs.log" && echo ran || echo none)" "none"
+expect_none "and releases the lock" "$STATE_DIR/run.lock"
 
 mq_setup
 rec_done

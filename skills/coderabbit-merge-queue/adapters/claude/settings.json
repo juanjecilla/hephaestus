@@ -9,7 +9,7 @@
       "Bash(gh:*)",
       "Bash(git:*)",
       "Bash(jq:*)",
-      "Bash(mq:*)",
+      "Bash(mq status:*)",
       "Bash(cat:*)",
       "Bash(grep:*)",
       "Bash(sed:*)",

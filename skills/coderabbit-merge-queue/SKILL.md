@@ -58,8 +58,9 @@ recover from that line yourself:
 
 To run it with notifications and an agent on every stop, use `mq start <profile>
 <steps>` instead (see "Merge queue: usage" in the repo README). The adapter then
-gives each run the profile, the state directory and `mq` on its `PATH`, and the
-run follows [RUNBOOK.md](RUNBOOK.md) from the top.
+gives each run the profile, the state directory and `mq` on its `PATH` (`mq status`
+only: a run proposes a restart in `restart.steps`, and the adapter starts it once
+the run has succeeded), and the run follows [RUNBOOK.md](RUNBOOK.md) from the top.
 
 ## Tests
 

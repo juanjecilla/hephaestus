@@ -18,8 +18,10 @@ The agent does not need to be alive between those points.
 ## Decision
 
 Each Stop or finished queue starts a fresh, headless agent Run. The Run reads the state from disk
-(state.md, the queue's exit record, the queue log), acts, appends a report, restarts the queue through
-`mq start` or writes a BLOCKED question, and exits. There is no session between Events, so there is no
+(state.md, the queue's exit record, the queue log), acts, appends a report, proposes a restart (the steps,
+in `restart.steps`) or writes a BLOCKED question, and exits. The adapter starts the proposed restart
+through `mq start` only after the Run exited successfully (ADR 0002), so a Run that times out or
+fails never leaves a queue merging behind it. There is no session between Events, so there is no
 idle context to keep warm and nothing for autocompact to tune.
 
 The runbook is portable markdown. A thin adapter per harness starts the run. The Claude Code adapter

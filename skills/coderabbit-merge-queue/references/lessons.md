@@ -6,7 +6,10 @@ scripts: most odd-looking lines exist for one of these.
 
 ## CodeRabbit's review states
 
-- **Filter by author.** Only reviews by `coderabbitai` count. A COMMENTED
+- **Filter by author, exactly.** Only reviews by CodeRabbit count: the login
+  `coderabbitai[bot]` in the REST API, `coderabbitai` in `gh pr view --json`.
+  Never `test("coderabbit")`: any account whose login contains it would match,
+  and its later, empty review would replace the real one's body. A COMMENTED
   "review" can be a thread reply (yours or its own), not a full review.
 - **A re-review with nothing new posts no review.** It says "Full review
   finished", "Already reviewed the last commit", or only sets its commit

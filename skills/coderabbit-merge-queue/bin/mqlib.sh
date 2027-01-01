@@ -2,7 +2,8 @@
 # shellcheck disable=SC2034  # PROFILE, STATE, CACHE, LOCK are read by the scripts that source this file
 # Shared by bin/mq and adapters/*/run.sh. Source it; it defines functions only.
 #   load_profile NAME    sources ~/.config/mq/profiles/NAME.env (or $MQ_PROFILE_DIR) with every
-#                        variable exported, and sets PROFILE, STATE, CACHE, LOCK
+#                        variable exported, and sets PROFILE, STATE, CACHE, LOCK; makes STATE
+#                        owner-only (0700), or fails
 #   take_lock            the profile lock (docs/adr/0002). Returns 1 after LOCK_WAIT seconds.
 #                        Skips when MQ_LOCK_OWNER already holds it (a run calling mq).
 #   release_lock         releases the lock (and its agent record), only if this shell still owns it
@@ -28,7 +29,10 @@ load_profile() {
   CACHE="${MQ_CACHE_HOME:-$HOME/.cache/merge-queue-run}"
   LOCK="$STATE/run.lock"
   AGENT_REC="$STATE/run.agent"
-  mkdir -p "$STATE"
+  # Owner-only: the state holds answers, notes and the worktree edits recovery saves. A directory
+  # that cannot be made 0700 and this user's, an existing one included, stops here.
+  mkdir -p "$STATE" 2>/dev/null && chmod 700 "$STATE" 2>/dev/null && [ -O "$STATE" ] \
+    || { echo "mq: cannot secure the state directory $STATE (owner-only, 0700)" >&2; return 2; }
 }
 
 proc_start() { LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }

@@ -11,8 +11,12 @@
 #   stale         writes the runbook's STALE: note instead of a report
 #   fail          exits 3
 #   killed        exits 137 at once, as a process KILLed from outside would
-#   mq-start      runs `mq start $MQ_PROFILE $FAKE_MQ_STEPS` (the mq on PATH, as a run would) and
-#                 reports; its output goes to $FAKE_DIR/mq-start.out
+# FAKE_CLAUDE_REPORT_FIRST=1: the ok report is written before the outcome acts (a run that reported
+# ready-to-restart and then timed out or failed).
+# FAKE_CLAUDE_OUTCOME_<n> overrides the outcome for the n-th call only (an escalation's second run).
+# FAKE_CLAUDE_PROPOSE="5 6": the run proposes a restart, as RUNBOOK step 6 says, by writing those
+# steps to $MQ_STATE/restart.steps (one per line) first, whatever its outcome; with
+# FAKE_CLAUDE_PROPOSE_CALL=<n>, on the n-th call only.
 # `claude --version` prints FAKE_CLAUDE_VERSION (2.1.358) and counts as no run.
 # FAKE_CLAUDE_SLEEP seconds pass before it returns (for overlap checks). "start"/"end" go to overlap.log.
 set -u
@@ -25,7 +29,14 @@ printf '%s\n' "$prompt" >"$FAKE_DIR/claude-prompt-$n"
 echo "start" >>"$FAKE_DIR/overlap.log"
 echo "PROFILE=${MQ_PROFILE:-} STATE=${MQ_STATE:-} GH_REPO=${GH_REPO:-} PATH_HAS_MQ=$(command -v mq >/dev/null && echo yes || echo no)" >"$FAKE_DIR/claude-env-$n"
 echo "EVENT=${EVENT:-} MESSAGE=${MESSAGE:-} MODEL=${MODEL:-}" >>"$FAKE_DIR/claude-env-$n"
-case "${FAKE_CLAUDE_OUTCOME:-ok}" in
+outcome="${FAKE_CLAUDE_OUTCOME:-ok}"; over="FAKE_CLAUDE_OUTCOME_$n"; [ -n "${!over:-}" ] && outcome="${!over}"
+if [ -n "${FAKE_CLAUDE_PROPOSE:-}" ] && { [ -z "${FAKE_CLAUDE_PROPOSE_CALL:-}" ] || [ "$FAKE_CLAUDE_PROPOSE_CALL" = "$n" ]; }; then
+  # shellcheck disable=SC2086  # one step per word
+  printf '%s\n' $FAKE_CLAUDE_PROPOSE >"$MQ_STATE/restart.steps"
+fi
+report_ok() { printf '\npr: 12\npushed: none\nreplies: 0\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none\n' >>"$MQ_STATE/state.md"; }
+[ -n "${FAKE_CLAUDE_REPORT_FIRST:-}" ] && report_ok
+case "$outcome" in
   sleep) sleep 30 ;;
   ignore-term) trap '' TERM; sleep 30 ;;
   spawn-child) sleep 30 & echo "$!" >"$FAKE_DIR/child-pid"; sleep 30 ;;
@@ -33,13 +44,11 @@ case "${FAKE_CLAUDE_OUTCOME:-ok}" in
   stale) printf '\nSTALE: the record says RUNNING; nothing done\n' >>"$MQ_STATE/state.md"; exit 0 ;;
   fail) exit 3 ;;
   killed) exit 137 ;;
-  mq-start) # shellcheck disable=SC2086
-    mq start "$MQ_PROFILE" ${FAKE_MQ_STEPS:-5} >"$FAKE_DIR/mq-start.out" 2>&1 ;;
 esac
 [ -n "${FAKE_CLAUDE_SLEEP:-}" ] && sleep "$FAKE_CLAUDE_SLEEP"
-case "${FAKE_CLAUDE_OUTCOME:-ok}" in
+case "$outcome" in
   needs-advice) printf '\npr: 20\npushed: none\nreplies: 0\nissues: none\nready-to-restart: no\nneeds-advice: is the rename safe?\nneeds-user: none\n' >>"$MQ_STATE/state.md" ;;
   needs-user) printf '\npr: 21\npushed: none\nreplies: 0\nissues: none\nready-to-restart: no\nneeds-advice: none\nneeds-user: which branch should win?\n' >>"$MQ_STATE/state.md" ;;
-  *) printf '\npr: 12\npushed: none\nreplies: 0\nissues: none\nready-to-restart: yes\nneeds-advice: none\nneeds-user: none\n' >>"$MQ_STATE/state.md" ;;
+  *) [ -n "${FAKE_CLAUDE_REPORT_FIRST:-}" ] || report_ok ;;
 esac
 echo "end" >>"$FAKE_DIR/overlap.log"

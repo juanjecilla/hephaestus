@@ -186,15 +186,23 @@ launch() {
     printf '\n## %s start failed: the run copy was incomplete (%s)\n' "$(stamp)" "$missing" >>"$STATE/state.md"
     die "the run copy $run was incomplete ($missing); nothing was started"
   fi
-  printf '%s\n' "$@" >"$STATE/queue.steps"
-  printf '%s\n' "$run" >"$STATE/run.path"   # mq answer runs this copy's adapter
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs
   # detached, so the queue's own exit is not held up by a long run, and in a group of its own,
   # so a reap of the queue's group never reaches it.
   notify="set -m; nohup $(printf %q "$run/adapters/claude/run.sh") $(printf %q "$PROFILE") \"\$1\" </dev/null >>$(printf %q "$STATE/runs.out") 2>&1 &"
-  printf '%s' "$notify" >"$STATE/notify.cmd"
-  printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md"
-  printf '%s%s %s: %s\n' "$MARKER" "$(stamp)" "$run" "$*" >>"$STATE/queue.log"
+  # Every write the queue's later readers depend on, checked before anything is spawned:
+  # queue.steps and the queue.log marker (pending_steps, mq add), run.path (mq answer),
+  # notify.cmd (the watchdog's DIED). One that fails starts nothing.
+  if ! { printf '%s\n' "$@" >"$STATE/queue.steps" \
+      && printf '%s\n' "$run" >"$STATE/run.path" \
+      && printf '%s' "$notify" >"$STATE/notify.cmd" \
+      && printf '\n## %s start: %s\n' "$(stamp)" "$*" >>"$STATE/state.md" \
+      && printf '%s%s %s: %s\n' "$MARKER" "$(stamp)" "$run" "$*" >>"$STATE/queue.log"; } 2>/dev/null; then
+    rm -rf "$run"
+    printf 'status=stopped\nat=%s\nstop=queue did not start: its state could not be saved in %s\nremaining=%s\n' \
+      "$(stamp)" "$STATE" "$*" >"$STATE/last-exit" 2>/dev/null
+    die "the $PROFILE queue's state (queue.steps, run.path, notify.cmd, state.md, queue.log) could not be saved in $STATE; nothing was started"
+  fi
   # GH_REPO: the profile's repo for every gh call, whatever the caller's directory or GH_REPO.
   # shellcheck disable=SC2086
   spawn "$STATE/queue.log" env QUEUE_TRACKED=1 QUEUE_EXIT_FILE="$STATE/last-exit" QUEUE_NOTIFY_CMD="$notify" \
@@ -261,7 +269,11 @@ cmd_answer() {
   [ $# -ge 2 ] || usage
   load_profile "$1" || exit $?; shift
   take_lock || die "the $PROFILE lock is held by another run; try again"
-  printf '\n## %s answer\n\n%s\n' "$(stamp)" "$*" >>"$STATE/state.md"
+  # The run reads the answer from state.md: one that was not saved launches nothing.
+  if ! printf '\n## %s answer\n\n%s\n' "$(stamp)" "$*" 2>/dev/null >>"$STATE/state.md"; then
+    release_lock
+    die "the answer could not be saved to $STATE/state.md; no run was launched"
+  fi
   release_lock
   # The adapter of the queue's own frozen copy, as its notifications use; the live one only when
   # no queue was ever started from mq.
