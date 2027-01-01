@@ -30,7 +30,7 @@ BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBran
 # Every gh call below, and the ones chain.sh/nextpr.sh/fullreview.sh make, goes to R.
 export REPO="$R" GH_REPO="$R"
 steps=("$@")
-LOG="$(mktemp)"; trap 'rm -f "$LOG"' EXIT
+LOG="$(mktemp)"; trap 'rm -f "$LOG" "$LOG.pids"' EXIT
 set -o pipefail
 say() { echo "$*" | tee -a "$LOG"; }
 # A final record that cannot be written sends no notification: the hook's run would read a record
@@ -64,9 +64,48 @@ notify() { # status remaining
   return 0
 }
 # A sleeping Mac stalls every wait and can swallow the stop banner; hold it awake while this process lives.
+CAFF=""
 if [ "${QUEUE_NO_CAFFEINATE:-}" != 1 ] && command -v caffeinate >/dev/null 2>&1; then
   caffeinate -i -w "$$" >/dev/null 2>&1 &
+  CAFF=$!
 fi
+# A failed step can leave a process behind: fullreview.sh killed while its `gh pr merge` runs. The
+# orphan is reparented, so no child walk finds it, but it stays in the queue's process group (mq
+# starts every queue as a group leader). No stop is published while one lives (docs/adr/0002
+# "Stopping a failed step"): it may be the merge a restart would replay. step_left fills LEFT with
+# the group's pids other than this process and caffeinate (pgrep writes to a file: a $(…) subshell
+# would list itself, and macOS bash 3.2 has no BASHPID). A queue that does not lead its group (run
+# by hand) can only see its own descendants: the accepted residual in the ADR.
+LEADER=0; [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" = "$$" ] && LEADER=1
+step_left() {
+  local p rc
+  if [ "$LEADER" = 1 ]; then pgrep -g "$$" >"$LOG.pids" 2>/dev/null; else pgrep -P "$$" >"$LOG.pids" 2>/dev/null; fi
+  rc=$?; [ "$rc" -le 1 ] || return 1
+  LEFT=""
+  while read -r p; do
+    [ "$p" = "$$" ] || [ "$p" = "$CAFF" ] || LEFT="$LEFT $p"
+  done <"$LOG.pids"
+  LEFT="${LEFT# }"
+}
+# step_gone: waits QUEUE_STEP_EXIT_WAIT seconds (30) for the step's leftovers to finish (a merge
+# GitHub is running), then freezes, TERMs and after QUEUE_STEP_STOP_WAIT (10) KILLs them; fails
+# while any is still there, or when the group cannot be listed.
+step_gone() {
+  local i p
+  for i in $(seq 1 $(( ${QUEUE_STEP_EXIT_WAIT:-30} * 10 ))); do
+    step_left || return 1; [ -z "$LEFT" ] && return 0; sleep 0.1
+  done
+  step_left || return 1; [ -z "$LEFT" ] && return 0
+  for p in $LEFT; do kill -STOP "$p" 2>/dev/null; done
+  for p in $LEFT; do kill -TERM "$p" 2>/dev/null; done
+  for p in $LEFT; do kill -CONT "$p" 2>/dev/null; done
+  for i in $(seq 1 $(( ${QUEUE_STEP_STOP_WAIT:-10} * 10 ))); do
+    step_left || return 1; [ -z "$LEFT" ] && return 0; sleep 0.1
+  done
+  for p in $LEFT; do kill -KILL "$p" 2>/dev/null; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do step_left || return 1; [ -z "$LEFT" ] && return 0; sleep 0.2; done
+  : "$i"; return 1
+}
 for i in "${!steps[@]}"; do
   s=${steps[$i]}
   case "$s" in
@@ -96,6 +135,13 @@ for i in "${!steps[@]}"; do
       fi ;;
     *) "$D/chain.sh" "$s" | tee -a "$LOG" ;;
   esac || {
+    # Nothing of the failed step may outlive the stop. One that will not go gets no exit record
+    # and no notification: the running record stays, and under mq the watchdog reaps the group
+    # and reports DIED, or tells the person it would not stop (and starts no run).
+    if ! step_gone; then
+      echo "step $s failed and its processes did not stop (pids: ${LEFT:-unlisted}); no stop was recorded or notified, the record stays running" | tee -a "$LOG" >&2
+      exit 1
+    fi
     # A worker KILLed or crashed before its STOP line (chain.sh, nextpr.sh, fullreview.sh) would
     # leave a record with no stop, which the adapter reads as a manual event with no PR. Name the
     # step's PR instead. Any STOP in the log is this step's: the queue stops at the first failure.

@@ -235,6 +235,40 @@ printf '#!/bin/bash\necho "STOP $1: review state=CHANGES_REQUESTED"; kill -KILL 
 expect_has "a worker that printed its STOP before dying keeps that STOP" "$(cat "$FAKE_DIR/last-exit" 2>/dev/null)" "stop=STOP 93: review state=CHANGES_REQUESTED"
 expect "and gets no fallback line" "$(grep -c 'worker died' "$FAKE_DIR/out")" "0"
 
+# A step that dies while its `gh pr merge` runs: the orphaned merge stays in the queue's group
+# (mq starts the queue as a group leader, as here), and no stop is recorded or notified before it
+# is gone (docs/adr/0002 "Stopping a failed step"). A restart must not replay a merge still running.
+fq_leader() { # QUEUE_NOTIFY_CMD-style hook appends to order; runs fullqueue.sh STEP as a group leader
+  set -m; QUEUE_NOTIFY_CMD='echo notified >>"$FAKE_DIR/order"' REPO=o/r "$fq/fullqueue.sh" "$1" >"$FAKE_DIR/out" 2>&1 & q=$!; set +m
+  wait "$q"
+}
+setup; fq="$(mktemp -d)"; TMPS+=("$fq"); cp "$X"/*.sh "$fq/"
+printf '#!/bin/bash
+gh pr merge "$1" --squash >/dev/null 2>&1 &
+sleep 0.5; echo "working on $1"; kill -KILL $$
+' >"$fq/chain.sh"
+echo 2 >"$FAKE_DIR/merge-delay"
+fq_leader 94; rc=$?
+expect "a step that dies mid-merge stops the queue" "$rc" "1"
+expect "the stop is notified only after the orphaned merge finished" "$(tr '\n' ' ' <"$FAKE_DIR/order" 2>/dev/null)" "merged notified "
+expect_has "and the record is the usual stop" "$(cat "$FAKE_DIR/last-exit")" "stop=STOP 94: worker died without a stop line"
+setup; echo 30 >"$FAKE_DIR/merge-delay"
+QUEUE_STEP_EXIT_WAIT=1 QUEUE_STEP_STOP_WAIT=1 fq_leader 95
+expect "a merge that outlives the wait is stopped first: no merge, then the notification" "$(tr '\n' ' ' <"$FAKE_DIR/order" 2>/dev/null)" "notified "
+expect "and it is gone by then" "$(kill -0 "$(cat "$FAKE_DIR/merge-pid")" 2>/dev/null && echo alive || echo gone)" "gone"
+# One that will not stop (faked: kill is a no-op for the fullqueue.sh copy): no record, no notify.
+setup; echo 20 >"$FAKE_DIR/merge-delay"; sed -i.bak -e 's/do kill -TERM /do : /' -e 's/do kill -KILL /do : /' "$fq/fullqueue.sh"
+printf '#!/bin/bash
+gh pr merge "$1" --squash >/dev/null 2>&1 &
+sleep 0.5; kill -KILL $$
+' >"$fq/chain.sh"
+QUEUE_STEP_EXIT_WAIT=0 QUEUE_STEP_STOP_WAIT=0 fq_leader 96; rc=$?
+expect "a step whose processes will not stop fails the queue" "$rc" "1"
+expect_has "and the record stays running, for the watchdog's DIED" "$(cat "$FAKE_DIR/last-exit")" "status=running"
+expect_has "and it says why" "$(cat "$FAKE_DIR/out")" "did not stop"
+expect "with no stop notified" "$(cat "$FAKE_DIR/order" 2>/dev/null | grep -c notified)" "0"
+kill "$(cat "$FAKE_DIR/merge-pid")" 2>/dev/null; cp "$X/fullqueue.sh" "$fq/fullqueue.sh"
+
 # The record is what mq start, status.sh and the adapter read: one that cannot be written stops the
 # queue before any gh call, and a final one that fails sends no normal notification.
 setup; pr 66 APPROVED develop
@@ -1029,6 +1063,30 @@ check_newline_path_own() {
     "$(cat "$SAVED/untracked-files/n" 2>/dev/null) $([ -e "$SAVED/head-paths/n" ] && echo wrong || echo right)" "unrelated right"
 }
 
+# A diff driver that prints a summary and exits 0, over a worktree-only edit of f and a staged
+# edit of g whose working file is back at HEAD: the patches must hold the edits, not the summary.
+driver_edits() {
+  printf '#!/bin/bash\necho "driver summary only"\n' >"$FAKE_DIR/summary-driver"; chmod +x "$FAKE_DIR/summary-driver"
+  echo dirty >"$W/f"; echo staged-g >"$W/g"; "${G[@]}" -C "$W" add g; "${G[@]}" -C "$W" show HEAD:g >"$W/g"
+}
+check_driver_edits() {
+  expect_has "$1: the worktree edit is in diff.patch" "$(saved diff.patch)" "+dirty"
+  expect_has "$1: the staged edit is in index.patch" "$(saved index.patch)" "+staged-g"
+  expect "$1: no driver output in either" "$(cat "$SAVED/diff.patch" "$SAVED/index.patch" 2>/dev/null | grep -c 'driver summary')" "0"
+  expect "$1: the worktree is clean" "$(git -C "$W" status --porcelain --untracked-files=all)" ""
+}
+setup_diff_external_own() { driver_edits; "${G[@]}" -C "$W" config diff.external "$FAKE_DIR/summary-driver"; }
+check_diff_external_own() { check_driver_edits diff_external_own; "${G[@]}" -C "$W" config --unset diff.external; }
+# The textconv is set through info/attributes, which is no untracked file for the save to pick up.
+setup_diff_textconv_own() {
+  driver_edits; "${G[@]}" -C "$W" config diff.summary.textconv "$FAKE_DIR/summary-driver"
+  local a; a="$(git_path info/attributes)"; mkdir -p "$(dirname "$a")"; printf 'f diff=summary\ng diff=summary\n' >"$a"
+}
+check_diff_textconv_own() {
+  check_driver_edits diff_textconv_own
+  "${G[@]}" -C "$W" config --unset diff.summary.textconv; rm -f "$(git_path info/attributes)"
+}
+
 # name | worktree | runs | BLOCKED says (- for no BLOCKED); in the ADR's order
 RECOVERY_ROWS=(
   "autostash_merge|person|0|MERGE_AUTOSTASH"
@@ -1038,6 +1096,8 @@ RECOVERY_ROWS=(
   "clean|person|1|-"
   "edits_person|person|0|not the adapter's own worktree"
   "edits_own|own|1|-"
+  "diff_external_own|own|1|-"
+  "diff_textconv_own|own|1|-"
   "ignored_own|own|1|-"
   "newline_path_own|own|1|-"
   "merge_untracked_person|person|0|and untracked files"

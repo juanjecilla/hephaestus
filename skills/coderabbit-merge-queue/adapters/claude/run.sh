@@ -339,13 +339,15 @@ not_ours() {
   echo "$WT has uncommitted changes and is not the adapter's own worktree (MQ_WORKTREE/WORKTREE), so they were left as they are: $(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null | cut -c4- | head -5 | tr '\n' ' '); commit, move or remove them"
 }
 # save_worktree DIR PATHSPEC…: one guarded chain; any failure returns 1 before the caller aborts.
+# The two patches run with every diff driver off: an external diff (diff.external, a diff driver's
+# command) or a textconv prints what it likes and exits 0, and the reset then drops the edit.
 save_worktree() {
   local dir="$1" f; shift
   mkdir -p "$dir/untracked-files" "$dir/head-paths" \
     && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
     && git -C "$WT" status --porcelain -b --untracked-files=all >"$dir/status" \
-    && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
-    && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
+    && git -C "$WT" diff --binary --no-ext-diff --no-textconv --no-color HEAD >"$dir/diff.patch" \
+    && git -C "$WT" diff --cached --binary --no-ext-diff --no-textconv --no-color >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
     && : >"$dir/head-paths.list" && : >"$dir/head-paths.z" \

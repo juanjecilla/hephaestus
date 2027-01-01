@@ -131,6 +131,7 @@ would be signalled; a start time cannot be checked for a leader that is gone.
 | Verified before a launch | The frozen run copy is whole (the copy exited 0 and the queue scripts, the adapter and `mq` are there and executable) before anything is published: no `queue.steps`, `run.path` or `notify.cmd`, and no queue, for an incomplete copy; the copy is removed and the record says stopped. | `mq` `launch` |
 | The record is written | A queue writes its `running` record before any network call or exits 1. An exit record is written to a temporary file and renamed over the record; one that cannot be written exits 1 with no notification and leaves the `running` record whole, so the watchdog reports `DIED` (unless the state directory itself is gone). The watchdog reads the dead queue's `notify.cmd` under the lock, so its `DIED` goes to that queue's adapter, not a later start's. | `fullqueue.sh` `record_exit`, `mq` `cmd_watch` |
 | A stop names its PR | A queue step that fails always leaves a STOP line naming its PR: a worker that died without one gets `STOP <pr>: worker died without a stop line`, so the adapter handles it as a stop on that PR, never as a manual event. | `fullqueue.sh` |
+| A stop is final | No `stopped` record and no notification while a process the failed step started still lives (a `gh pr merge` whose `fullreview.sh` died): the queue waits for them, then stops them, and confirms its group empty first (**Stopping a failed step**). One that will not go leaves the `running` record, so the watchdog reaps the group and reports `DIED`, or starts nothing when it will not empty. | `fullqueue.sh` `step_gone`, `mq` `cmd_watch` |
 | Verified before a kill | A recorded queue pid is signalled only while it is alive with the recorded start time, or, dead, through its own group. A reused pid is never signalled. | `status.sh`, `mq` `queue_alive`, `reap_dead_queue` |
 | Verified before a resolve | CodeRabbit is its exact login (`coderabbitai[bot]` in REST, `coderabbitai` in GraphQL), never a substring match. No `@coderabbitai resolve` while a CodeRabbit root comment has no reply; a count that could not be read is an error, never 0. The runbook adds: each reply really answers its finding, and the review body has none open. Every review and comment list is read over all its pages (GitHub answers 30 a page, oldest first); a read that failed is unknown, never clean: `queue.sh` stops instead of merging on it, and the runbook blocks instead of resolving. | `extras/unanswered.sh`, `queue.sh` `api_all`, `fullreview.sh`, `RUNBOOK.md` Reading the findings, Before a resolve |
 
@@ -157,7 +158,7 @@ a mark, not a decision: the rows after it still decide.
 | 3 | (any row below that goes on) a detached HEAD with commits no branch, remote, tag or earlier keep holds: a rebuild committed and not pushed | the tip, as `refs/mq/kept/<profile>/<time>`, with a `KEPT:` line in `state.md` | - | - | - | the rows below decide; a ref that cannot be written: BLOCKED, untouched. The checkout of the base would leave the commit in the reflog only | `detached_tip_own` |
 | 4 | nothing (no operation, no change, no untracked file; ignored files do not count) | nothing | no | no | no | the Run goes on | `clean` |
 | 5 | plain edits or untracked files, a person's worktree | nothing | no | no | no | BLOCKED, naming the files; untouched | `edits_person` |
-| 6 | plain edits or untracked files, own worktree | all (below) | no | yes | yes | RECOVERED, the Run goes on | `edits_own`, `ignored_own`, `newline_path_own` |
+| 6 | plain edits or untracked files, own worktree | all (below) | no | yes | yes | RECOVERED, the Run goes on | `edits_own`, `diff_external_own`, `diff_textconv_own`, `ignored_own`, `newline_path_own` |
 | 7 | an unfinished merge, cherry-pick, revert or rebase, or unmerged paths, plus untracked files, a person's worktree | nothing | no | no | no | BLOCKED, naming the files; untouched. Nothing would clean them, so the Run would block after the abort anyway | `merge_untracked_person` |
 | 8 | (row 6 or 9) a restore target that cannot be read, or obstructions that cannot be listed | nothing | no | no | no | BLOCKED, naming the target; untouched | `unreadable_target` |
 | 9 | an unfinished operation, any worktree | all (below) | yes | yes | own only | RECOVERED, the Run goes on | `merge`, `cherry_pick`, `rebase_ignored`, `overlap` |
@@ -173,6 +174,11 @@ comes before all of them, and before the checkout on row 4):
    restore targets are HEAD and every tip an abort goes back to (`rebase-*/orig-head`,
    `sequencer/head`). The obstructions of all targets are listed first, and one inside another
    (`a/b` for HEAD, `a` for the rebase's original tip) is dropped: the outer one is copied whole.
+   Both diffs run with `--no-ext-diff --no-textconv --no-color`: an external diff
+   (`diff.external`, a driver's `command`) or a textconv prints what it likes and exits 0, and
+   the reset would then drop the edit it left out (`diff_external_own`, `diff_textconv_own`).
+   Accepted residual: a clean filter or an fsmonitor that hides a change from git hides it from
+   the save too.
    A failed save: BLOCKED, nothing aborted or reset (`save_fails`). The obstructions are listed
    in `head-paths.list` and, NUL-separated for a name with a newline, in `head-paths.z`.
 2. **Abort** each operation. A failed abort: BLOCKED with its stderr in `abort.err`; the save is
@@ -185,6 +191,22 @@ comes before all of them, and before the checkout on row 4):
 The checkout after it runs with `--no-overwrite-ignore`, so it never writes over an ignored file;
 a refusal is BLOCKED with the file in place. The rows are exercised by the table-driven test in
 `extras/test/queue-test.sh` ("adapter: worktree recovery, row by row").
+
+### Stopping a failed step
+
+A step that fails can leave a process behind: `fullreview.sh` killed while its `gh pr merge`
+runs. The orphan is reparented, so no walk of the queue's children finds it, but it stays in the
+queue's process group, which mq makes the queue lead (Registration, step 1). Before `fullqueue.sh`
+writes its STOP line, record and notification, `step_gone` waits `QUEUE_STEP_EXIT_WAIT` seconds
+(30) for every other process in that group (caffeinate aside) to finish, then freezes and TERMs
+them, KILLs what is left after `QUEUE_STEP_STOP_WAIT` (10), and lists the group again. Only an
+empty group publishes the stop; otherwise the queue exits 1 with the pids on stderr and the
+`running` record whole, and the watchdog's reap and `DIED` take over. A merge GitHub already
+accepted is not undone by stopping its client: the restart reconciles it, since `nextpr.sh` reads
+the PR's state first and reports a merged PR as `merged N` (**Stopping a queue**, step 5). No step
+runs in a group of its own, so `mq add`, the reap and the watchdog still reach everything.
+Accepted residual: a queue started by hand that does not lead its group sees only its own
+children, so an orphan there is not waited for.
 
 ### Stopping a queue (`mq add`)
 
