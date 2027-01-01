@@ -41,3 +41,15 @@ queue stays stopped, and the person is notified. `mq answer` ends it.
 **Stack**
 PRs where one's base is another's head branch. A stack merges in order, and each PR is retargeted onto the
 base branch once the PR under it has merged.
+
+**Round**
+One CodeRabbit review that left at least one inline finding. `extras/rounds.sh` counts them. A review can be
+COMMENTED while the decision stays CHANGES_REQUESTED, so the rounds count, not the review state, decides the cap.
+
+**Round cap**
+`MAX_ROUNDS` (default 10). Rounds 1 to 9 fix every valid finding. From round 10 on, only Major or Critical findings
+are fixed, and the rest become issues. See RUNBOOK.md, "Round cap".
+
+**Extra check**
+A check the queue waits for although no ruleset requires it, listed per repo in `extras/checks.sh`. A missing one is
+pending, and a failed one stops the queue.

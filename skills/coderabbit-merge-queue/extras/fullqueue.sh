@@ -29,6 +29,8 @@ R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBranchRef.name)}"
 # Every gh call below, and the ones chain.sh/nextpr.sh/fullreview.sh make, goes to R.
 export REPO="$R" GH_REPO="$R"
+# listprs.py reads the same base: without it, it would assume `develop` and list nothing on a `main` repo.
+export BASE_BRANCH="$BASE"
 steps=("$@")
 LOG="$(mktemp)"; trap 'rm -f "$LOG" "$LOG.pids"' EXIT
 set -o pipefail
@@ -106,14 +108,30 @@ step_gone() {
   for i in 1 2 3 4 5 6 7 8 9 10; do step_left || return 1; [ -z "$LEFT" ] && return 0; sleep 0.2; done
   : "$i"; return 1
 }
+# AUTO_REFILL=1: when the list runs out, ask listprs.py for the PRs opened meanwhile (minus holds in
+# $HOLDS and everything this process already ran) and carry on; the queue is done only when none is left.
+# Giving no steps with AUTO_REFILL=1 starts from the open PRs.
+# A list that could not be read is no empty list: finishing on it would report DONE with PRs still open.
+PROCESSED=","
+list_prs() { # [--skip N,…]: sets LISTED to the steps, or prints a STOP, records it and exits 1
+  if ! LISTED="$("$D/listprs.py" "$@" 2>/dev/null)"; then
+    say "STOP list: could not list the open PRs (AUTO_REFILL; nothing is lost)"; say "REMAINING: "
+    record_exit stopped ""; exit 1
+  fi
+}
+if [ "${AUTO_REFILL:-}" = 1 ] && [ ${#steps[@]} = 0 ]; then
+  list_prs; read -r -a steps <<<"$LISTED"
+fi
+while :; do
 for i in "${!steps[@]}"; do
   s=${steps[$i]}
+  case "$s" in *[!0-9]*) ;; *) PROCESSED="$PROCESSED$s,";; esac
   case "$s" in
     base:*)
       n=${s#base:}
       # GitHub retargets a stacked PR by itself when its base branch is deleted on merge.
       # It does so seconds after the merge, so a check made right after can still see the old base
-      # and the edit then collides with GitHub's ("A pull request already exists", after #543).
+      # and the edit then collides with GitHub's ("A pull request already exists").
       base_of() { gh pr view "$n" --repo "$R" --json baseRefName -q .baseRefName; }
       if [ "$(base_of)" = "$BASE" ]; then
         say "already on $BASE: $n"
@@ -148,6 +166,14 @@ for i in "${!steps[@]}"; do
     grep -q '^STOP' "$LOG" || { n="${s#base:}"; n="${n#close:}"; say "STOP ${n%%:*}: worker died without a stop line"; }
     say "REMAINING: ${steps[*]:$i}"; record_exit stopped "${steps[*]:$i}"; exit 1
   }
+done
+if [ "${AUTO_REFILL:-}" = 1 ]; then
+  say "list empty: looking for new PRs"
+  sk="${PROCESSED#,}"; sk="${sk%,}"
+  list_prs --skip "$sk"; fresh="$LISTED"
+  if [ -n "$fresh" ]; then say "new PRs: $fresh"; read -r -a steps <<<"$fresh"; continue; fi
+fi
+break
 done
 say "all done"
 record_exit "done" ""
