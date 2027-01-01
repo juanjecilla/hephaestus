@@ -5,7 +5,9 @@
 #   checks-N.json    [{name, bucket, required}] for `gh pr checks N`; with checks-N.1.json,
 #                    checks-N.2.json… the k-th call reads the k-th file (the last one repeats)
 #   repo.json        what `gh repo view --json …` sees
-#   api/<path>.json  what `gh api <path>` returns, `/` in the path written as `_` (missing: [])
+#   api/<path>.json  what `gh api <path>` returns, `/` in the path written as `_` (missing: []);
+#                    api/<path>.p2.json, .p3.json… are its later pages, returned only with
+#                    --paginate, each run through the --jq filter on its own, as gh does
 # A file fail-<verb> (e.g. fail-merge) makes that verb exit 1; fail-api (every path) or fail-api-<path>
 # (`/` written as `_`) makes `gh api` exit 1 with output on stderr only, as a failed request does. While a file hold exists, every call waits.
 # A file race-edit-N holding a branch
@@ -16,13 +18,14 @@
 set -u
 echo "$*" >>"$FAKE_DIR/log"
 echo "${GH_REPO:-}" >>"$FAKE_DIR/gh-repo-env"
-filter='.'; required=0; watch=0; args=()
+filter='.'; required=0; watch=0; paginate=0; args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -q|--jq) filter="$2"; shift 2 ;;
     --json|--repo|-R|--body|--base|--comment|--interval) shift 2 ;;
     --required) required=1; shift ;;
     --watch) watch=1; shift ;;
+    --paginate) paginate=1; shift ;;
     --*) shift ;;
     *) args+=("$1"); shift ;;
   esac
@@ -32,6 +35,8 @@ if [ "${args[0]:-}" = api ]; then
   { [ -e "$FAKE_DIR/fail-api" ] || [ -e "$FAKE_DIR/fail-api-$(tr / _ <<<"${args[1]}")" ]; } && { echo "gh: HTTP 502: Bad Gateway" >&2; exit 1; }
   f="$FAKE_DIR/api/$(tr / _ <<<"${args[1]}").json"
   if [ -e "$f" ]; then jq -r "$filter" "$f"; else jq -rn "[] | $filter"; fi
+  k=2
+  while [ "$paginate" = 1 ] && [ -e "${f%.json}.p$k.json" ]; do jq -r "$filter" "${f%.json}.p$k.json"; k=$((k + 1)); done
   exit 0
 fi
 cmd="${args[0]:-} ${args[1]:-}"; n="${args[2]:-}"

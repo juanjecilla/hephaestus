@@ -148,9 +148,13 @@ setup_worktree() { # prints what failed
       # with no copy anywhere. Refused, the event is BLOCKED and the file stays.
       err="$(git -C "$WT" checkout -q --no-overwrite-ignore --detach "$base" 2>&1)" || { echo "git checkout $base in $WT failed: $err"; return 1; }
     fi
+    # A nested path (cfg/local.properties) needs its directory, which the checkout may lack. A
+    # copy that fails is a setup error: a run without the file would build against nothing.
     local f
     for f in ${COPY_FILES:-}; do
-      [ -f "$REPO_DIR/$f" ] && cp -p "$REPO_DIR/$f" "$WT/$f"
+      [ -f "$REPO_DIR/$f" ] || continue
+      err="$({ mkdir -p "$WT/$(dirname "$f")" && cp -p "$REPO_DIR/$f" "$WT/$f"; } 2>&1)" \
+        || { echo "copying COPY_FILES $f from $REPO_DIR into $WT failed: $err"; return 1; }
     done
   fi
   own_checkout
@@ -171,12 +175,17 @@ own_checkout() {
 # The save goes to $STATE/interrupted/<time>/: branch, status, diff.patch against HEAD, index.patch
 # for the staged changes (a staged change whose working file was put back to HEAD is in no diff
 # against HEAD), the untracked list and a copy of each untracked file under untracked-files/, and
-# under head-paths/ whatever obstructs a path HEAD tracks that the working tree deleted or turned
-# into another type (the list in head-paths.list): a directory or a file at that path, or a file
-# at one of its parents. The reset removes it to write HEAD's copy, and an ignored one is in no
-# other list. Other ignored files (build output) are never written by the reset and stay.
-# A failed save, or an abort that fails (its stderr goes to abort.err), returns before anything is
-# reset, so the event is BLOCKED with the worktree as it was. Nothing uses git stash, which the
+# under head-paths/ whatever obstructs a path a restore target tracks that the index or the working
+# tree lacks or holds as another type (the list in head-paths.list): a directory or a file at that
+# path, or a file at one of its parents. The targets are HEAD and what an abort goes back to: the
+# branch tip a rebase started from (rebase-*/orig-head) and the tip a cherry-pick or revert
+# sequence started from (sequencer/head). A rebase stopped before the commit that adds h has no h
+# at HEAD, but its abort writes the original tip's h over an ignored local one. The abort or the
+# reset removes such an obstruction to write the tracked copy, and an ignored one is in no other
+# list. Other ignored files (build output) are never written and stay.
+# A failed save, an unreadable restore target, or an abort that fails (its stderr goes to
+# abort.err), returns before anything is aborted or reset, so the event is BLOCKED with the
+# worktree as it was. Nothing uses git stash, which the
 # worktree shares with the main checkout. COPY_FILES are the adapter's own copies: never dirt.
 recover_worktree() {
   local op ops="" p dir err what f ex=(.)
@@ -196,6 +205,7 @@ recover_worktree() {
     what="an unfinished operation ($ops)"
   fi
   dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  restore_targets || { echo "$WT has $what, but what its abort would restore could not be read ($RESTORE_ERR); nothing was aborted or reset"; return 1; }
   save_worktree "$dir" "${ex[@]}" || { echo "$WT has $what that could not be saved to $dir; nothing was reset"; return 1; }
   for op in $ops; do
     case "$op" in
@@ -220,6 +230,21 @@ recover_worktree() {
   # Untracked files the reset kept in a worktree that is not ours still ride along: BLOCKED.
   wt_clean "${ex[@]}" || { not_ours "${ex[@]}"; return 1; }
 }
+# restore_targets: fills RESTORE_TARGETS with HEAD and every tip an abort goes back to. An
+# operation directory whose tip cannot be read fails (RESTORE_ERR says which): saving against HEAD
+# alone would miss what that abort writes. Not ORIG_HEAD itself: an older reset can leave it stale.
+restore_targets() {
+  local rel p c
+  RESTORE_TARGETS=(HEAD)
+  for rel in rebase-merge:orig-head rebase-apply:orig-head sequencer:head; do
+    p="$(git -C "$WT" rev-parse --path-format=absolute --git-path "${rel%%:*}" 2>/dev/null)" || { RESTORE_ERR="git rev-parse --git-path failed"; return 1; }
+    [ -d "$p" ] || continue
+    c="$(cat "$p/${rel#*:}" 2>/dev/null)"
+    c="$(git -C "$WT" rev-parse -q --verify "${c:-none}^{commit}" 2>/dev/null)" \
+      || { RESTORE_ERR="${rel%%:*}/${rel#*:} names no commit"; return 1; }
+    RESTORE_TARGETS+=("$c")
+  done
+}
 # wt_clean PATHSPEC…: no change to a tracked file and no untracked file (ignored ones do not count)
 wt_clean() { [ -z "$(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null)" ]; }
 not_ours() {
@@ -227,7 +252,7 @@ not_ours() {
 }
 # save_worktree DIR PATHSPEC…: one guarded chain; any failure returns 1 before the caller resets.
 save_worktree() {
-  local dir="$1" f; shift
+  local dir="$1" f t; shift
   mkdir -p "$dir/untracked-files" \
     && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
     && git -C "$WT" status --porcelain -b --untracked-files=all >"$dir/status" \
@@ -235,8 +260,12 @@ save_worktree() {
     && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
-    && git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT HEAD -- "$@" >"$dir/head-paths.z" \
+    && : >"$dir/head-paths.z" \
     || return 1
+  # D: a path the target tracks that the index lacks or the working tree deleted; T: another type.
+  for t in "${RESTORE_TARGETS[@]:-HEAD}"; do
+    git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT "$t" -- "$@" >>"$dir/head-paths.z" || return 1
+  done
   while IFS= read -r -d '' f; do
     mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
   done <"$dir/untracked.z"

@@ -79,7 +79,13 @@ for i in "${!steps[@]}"; do
         say "STOP $n: could not close (superseded by #$m)"; false
       fi ;;
     *) "$D/chain.sh" "$s" | tee -a "$LOG" ;;
-  esac || { say "REMAINING: ${steps[*]:$i}"; record_exit stopped "${steps[*]:$i}"; exit 1; }
+  esac || {
+    # A worker KILLed or crashed before its STOP line (chain.sh, nextpr.sh, fullreview.sh) would
+    # leave a record with no stop, which the adapter reads as a manual event with no PR. Name the
+    # step's PR instead. Any STOP in the log is this step's: the queue stops at the first failure.
+    grep -q '^STOP' "$LOG" || { n="${s#base:}"; n="${n#close:}"; say "STOP ${n%%:*}: worker died without a stop line"; }
+    say "REMAINING: ${steps[*]:$i}"; record_exit stopped "${steps[*]:$i}"; exit 1
+  }
 done
 say "all done"
 record_exit "done" ""

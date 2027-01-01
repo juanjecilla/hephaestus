@@ -39,12 +39,12 @@ Read the STOP line's reason and match the row. `N` is the PR.
 
 | Reason | Do |
 |---|---|
-| `review state=CHANGES_REQUESTED inline=N`, or `review state=CHANGES_REQUESTED` with no count (`fullreview.sh` prints none) | Read both sources: the root inline comments (`gh api repos/$REPO/pulls/N/comments`, keep `in_reply_to_id == null`) and the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`, its "Outside diff range" and nitpick sections hold findings with no inline comment). Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones, inline and body, in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
-| `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠). Fix them in **one** push; there is nothing to reply to inline. Restart from N. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
-| `review state=COMMENTED` (no count) | Read both: the root inline comments that have no reply, and the newest review's body. Inline ones as in `CHANGES_REQUESTED`; body ones as in the row above. Fix them all in **one** push, then restart from N, whether the findings were inline, in the body or both. |
+| `review state=CHANGES_REQUESTED inline=N`, or `review state=CHANGES_REQUESTED` with no count (`fullreview.sh` prints none) | Read both sources, every page of each, as **Reading the findings** below says: the root inline comments and the newest CodeRabbit review's body (its "Outside diff range" and nitpick sections hold findings with no inline comment). A read that failed is unknown, never "no finding". Verify each against the code: CodeRabbit is sometimes wrong. Fix the valid ones, inline and body, in **one** push. Reply to every root comment (`gh api repos/$REPO/pulls/N/comments/<id>/replies`) with "Valid — fixed in `<sha>`: …" or why not. File an issue for anything valid but out of scope. Restart from N. |
+| `review state=COMMENTED inline=0` | The findings are in the review **body** ("Outside diff range", 🟡, 🟠); read the newest CodeRabbit review's body as **Reading the findings** says. Fix them in **one** push; there is nothing to reply to inline. Restart from N. If the body has none and the decision is APPROVED, merge by hand (`gh pr merge N --squash`) only if the required checks are green, then restart with the rest. |
+| `review state=COMMENTED` (no count) | Read both, as **Reading the findings** says: the root inline comments that have no reply, and the newest CodeRabbit review's body. Inline ones as in `CHANGES_REQUESTED`; body ones as in the row above. Fix them all in **one** push, then restart from N, whether the findings were inline, in the body or both. |
 | `merge conflict with base` | Merge the base into the branch, resolve (usually both sides, plus the base's new helpers), run the touched modules' tests, push. Restart from N. |
 | `merge conflict with base (no review spent)` or `(approved; …)` | The PR merged ahead touched the same lines. Draft it (`gh pr ready N --undo`) **before** any push, merge the base in, re-check anything the base bumped under you (a version catalog conflict can hide a transitive pin), push, restart from N. |
-| `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body, then as above. |
+| `review state=CHANGES_REQUESTED (a later review replaced the approval)` | Treat as `CHANGES_REQUESTED`: read the newest review's inline comments and body (**Reading the findings**), then as above. |
 | `CI failing before review (no review spent)` | A required check was red before anything was asked of CodeRabbit. Fix it as in `CI failing`, then restart from N. |
 | `CI failing` | Read `gh run view <id> --log-failed` and grep for compile errors (`e:` followed by a space), `FAILED` or `What went wrong`. A branch merged with a refactor often breaks on references the refactor removed. Fix the cause, run the failing module's tests locally with the profile's `BUILD_CMD` until they pass, and push the fix once under the fixer rules (draft first). Then restart from N. A failure the PR did not cause (a flaky test, a runner or network error in the log): push nothing, rerun the failed jobs (`gh run rerun <id> --failed`), confirm the rerun shows `pending`, and restart from N. Never restart a PR whose failing check is neither fixed nor rerun: it stops again and costs a strike. |
 | `rate limited`, `rate limited (full review)`, `no review in N min` or `no full review in N polls` | Nothing to fix. Restart from N. If the decision is still CHANGES_REQUESTED, a pushed fix does not prove every finding was handled, and `@coderabbitai resolve` would approve whatever is left. Before you comment it, run the check in **Before a resolve** below; if it finds anything, handle it as the `CHANGES_REQUESTED` row (verify, fix, one push, reply to every comment), never `resolve`. Only when it finds nothing, comment `@coderabbitai resolve` and restart once it reads APPROVED. |
@@ -55,10 +55,27 @@ Read the STOP line's reason and match the row. `N` is the PR.
 | `could not retarget onto <base>` | Check `gh pr view N --json baseRefName,state`. Already on the base: restart from the step after it. A base branch that still exists and an edit that keeps failing: BLOCKED with the error. |
 | `could not close (superseded by #M)` | Check `gh pr view N --json state`. Already closed: restart from the step after it. Otherwise BLOCKED with what `gh pr close` said. |
 | `closed without merging` | Someone closed N. Restart with the steps after it (leave N out) and say so in the report. |
+| `worker died without a stop line` | `fullqueue.sh` prints this for N when the worker running N (`chain.sh`, `nextpr.sh`, `fullreview.sh`) exited without a STOP: it was killed or crashed, and nothing says how far it got. Check `gh pr view N --json state,reviewDecision,mergeable` and the tail of `$STATE/queue.log`. Merged: restart with the steps after it. Closed: as `closed without merging`. Open: restart from N (`nextpr.sh` starts each PR from its state on GitHub). If the log shows it dying again at the same point, BLOCKED with that tail. |
+| `could not read the reviews` or `could not read the review comments` | `queue.sh` saw a review land but could not read it (a GitHub request failed), so it neither merged nor stopped on a count it did not have. Check `gh auth status` and `gh api rate_limit`. If reads work again, restart from N. If they keep failing, BLOCKED with the error. |
 | `nextpr.sh missing in <dir>` | `chain.sh` prints this when `nextpr.sh` is missing **or not executable**: the scripts were deleted or damaged under the queue. `<dir>` is normally `$RUN/extras`: check `test -x "$RUN/extras/nextpr.sh"`. If that fails (missing, or there without its execute bit), `$RUN` is the damaged copy, and the `mq` on your `PATH` is `$RUN/bin/mq`, whose `mq start` would copy that same damaged directory: do not restart. BLOCKED, with the steps left; options: (a) the person restores the skill and runs `mq start $PROFILE <steps>` from an intact installed copy themselves (`mq answer` would rerun this damaged copy); (b) they skip the queue for now. If `$RUN/extras/nextpr.sh` is there and executable (the message named another directory), restart from the first step that was left. |
 | `done` (`Merge queue: all done`) | See **Done** below. |
 | `died` | See **Died** below. |
 | anything else | BLOCKED, with the stop line quoted. |
+
+### Reading the findings
+
+GitHub returns 30 items a page, oldest first, so a read without `--paginate` on a PR with many reviews or comments misses the newest ones. Fetch every page into a file, then filter, as separate commands; never pipe the fetch into `jq`, because a failed or partial fetch then reads as "no finding":
+
+```bash
+gh api "repos/$REPO/pulls/N/comments" --paginate --jq '.[]' > "$STATE/comments-N.json"
+```
+```bash
+gh api "repos/$REPO/pulls/N/reviews" --paginate --jq '.[]' > "$STATE/reviews-N.json"
+```
+
+The root inline comments: `jq -s '[.[]|select(.in_reply_to_id==null and (.user.login|test("coderabbit")))]' "$STATE/comments-N.json"`. The newest CodeRabbit review's body: `jq -rs '[.[]|select(.user.login|test("coderabbit"))]|sort_by(.submitted_at)|last|.body // empty' "$STATE/reviews-N.json"`.
+
+Use a result only when its fetch and its `jq` both exited `0`. A fetch that failed or printed an error, a `jq` that failed, or no CodeRabbit review where the stop line says there is one, leaves the findings **unknown**: retry once, then BLOCKED with the error. An unknown read is never "nothing left": it never justifies a reply that says all is fixed, a restart as fixed, or a resolve.
 
 ### Before a resolve
 
@@ -77,7 +94,7 @@ Read the STOP line's reason and match the row. `N` is the PR.
 
    Count only when the fetch exited `0`. A fetch that failed, or printed an error, leaves the count **unknown**, never `0`: retry it once, then BLOCKED with its error. The count must print `0`.
 2. **Every answered root comment is really answered.** A reply only lowers the count. For each root comment that has one, read the reply: it must say "fixed in `<sha>`" (check that the fix is on the branch, against the code) or give the reason the finding does not apply. A reply that only promises a fix ("will fix", "good catch"), or a fix that is not on the branch, leaves the finding open.
-3. **No open finding in the review body.** Read the newest CodeRabbit review's body (`gh api repos/$REPO/pulls/N/reviews`): each finding there ("Outside diff range", nitpicks) must be fixed on the branch, which you check against the code, not against a reply.
+3. **No open finding in the review body.** Read the newest CodeRabbit review's body over every page, as **Reading the findings** says: each finding there ("Outside diff range", nitpicks) must be fixed on the branch, which you check against the code, not against a reply. A read that failed, or that found no CodeRabbit review, is unknown: retry once, then BLOCKED, and no resolve.
 
 Anything left by any of the three is a finding to handle (the `CHANGES_REQUESTED` row), not to resolve.
 

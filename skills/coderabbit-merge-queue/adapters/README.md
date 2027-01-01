@@ -58,15 +58,18 @@ line (`STOP <pr>: <reason> (left: …)`, `Merge queue: all done`, `DIED: …`), 
    a run KILLed from elsewhere (exit 137) is an error.
    Before the checkout, **recover what an earlier run left in the worktree**. Save its branch,
    status, diff, staged (index) diff, untracked list and the untracked files themselves, and
-   whatever obstructs a path HEAD tracks that the index or the working tree deleted or retyped (a
-   file or directory at it, or a file at a parent: an ignored one is in no other list, and the
-   reset removes it), under `$STATE/interrupted/`, and say so in `state.md`.
+   whatever obstructs a path that HEAD, or a tip an abort goes back to (a rebase's original
+   branch tip, a cherry-pick or revert sequence's start), tracks and the index or the working
+   tree lacks or retyped (a file or directory at it, or a file at a parent: an ignored one is in
+   no other list, and the abort or the reset removes it), under `$STATE/interrupted/`, before
+   anything is aborted, and say so in `state.md`. A tip that cannot be read is BLOCKED.
    The checkout runs with `--no-overwrite-ignore`, so it never writes over an ignored file. A merge, cherry-pick, revert or rebase in
    progress (or unmerged paths) is then aborted and the tracked files reset, in any worktree; an
    abort that fails is BLOCKED with its stderr and nothing reset. Plain edits and new files are
    reset and cleaned in the adapter's own worktree only; in one the person named
    (`MQ_WORKTREE`/`WORKTREE`) they are BLOCKED, named and left alone. The profile's `COPY_FILES`
-   never count as leftovers.
+   never count as leftovers; each is copied in with its directory, and a copy that fails is
+   BLOCKED with no run.
    Export the event's inputs (`EVENT`, `MESSAGE`, `MODEL`, `PROFILE`, `STATE`, `RUN`,
    `WORKTREE`) to the run, as RUNBOOK.md's Inputs table says.
 7. **Log one line per run** to `runs.log`: `ts`, `event`, `pr`, `model`, `attempt`, `outcome`.

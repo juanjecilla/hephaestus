@@ -116,6 +116,9 @@ setup; comments 50 "1 2 3" "2"
 expect "it counts the root comments nobody answered" "$(REPO=o/r "$X/unanswered.sh" 50)" "2"
 setup
 expect "no comments at all is a real 0" "$(REPO=o/r "$X/unanswered.sh" 51)" "0"
+setup; comments 53 "7"; mv "$FAKE_DIR/api/repos_o_r_pulls_53_comments.json" "$FAKE_DIR/api/repos_o_r_pulls_53_comments.p2.json"
+comments 53 "1 2"
+expect "it counts the comments on every page, not the first 30 only" "$(REPO=o/r "$X/unanswered.sh" 53)" "3"
 setup; comments 52 "1"; touch "$FAKE_DIR/fail-api"
 out="$(REPO=o/r "$X/unanswered.sh" 52 2>/dev/null)"; rc=$?
 expect "a failed comments request is an error, not 0" "$rc:$out" "1:"
@@ -216,6 +219,21 @@ expect_has "with nothing left" "$rec" "remaining="
 setup; pr 62 none; checks 62 "$REQ_PASS"
 WINDOW=0 REVIEW_WAIT=1 BASE_BRANCH=develop "$X/fullqueue.sh" 62 >/dev/null 2>&1
 expect_has "a stop raised inside chain.sh is named too, not only fullqueue.sh's own" "$(cat "$FAKE_DIR/last-exit" 2>/dev/null)" "stop=STOP 62:"
+
+# A worker KILLed before its STOP line: the queue names the PR it was on, so the stop still
+# reaches the adapter as a stop on that PR (a record with no stop reads as a manual event).
+setup; fq="$(mktemp -d)"; TMPS+=("$fq"); cp "$X"/*.sh "$fq/"
+printf '#!/bin/bash\n[ "$1" = 90 ] && { echo "merged 90"; exit 0; }\necho "working on $1"; kill -KILL $$\n' >"$fq/chain.sh"
+QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' "$fq/fullqueue.sh" 90 91 92 >"$FAKE_DIR/out" 2>&1; rc=$?
+rec="$(cat "$FAKE_DIR/last-exit" 2>/dev/null)"
+expect "a worker that dies without a STOP still stops the queue" "$rc" "1"
+expect_has "and the record names a fallback STOP for the PR it was on" "$rec" "stop=STOP 91: worker died without a stop line"
+expect_has "with the steps left, that PR first" "$rec" "remaining=91 92"
+expect "and the notification is that STOP plus the steps left, as the adapter expects" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "STOP 91: worker died without a stop line (left: 91 92)"
+printf '#!/bin/bash\necho "STOP $1: review state=CHANGES_REQUESTED"; kill -KILL $$\n' >"$fq/chain.sh"
+"$fq/fullqueue.sh" 93 >"$FAKE_DIR/out" 2>&1
+expect_has "a worker that printed its STOP before dying keeps that STOP" "$(cat "$FAKE_DIR/last-exit" 2>/dev/null)" "stop=STOP 93: review state=CHANGES_REQUESTED"
+expect "and gets no fallback line" "$(grep -c 'worker died' "$FAKE_DIR/out")" "0"
 
 setup; pr 63 APPROVED APPROVED feat/x; touch "$FAKE_DIR/fail-edit"
 QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' BASE_BRANCH=develop "$X/fullqueue.sh" base:63 >/dev/null 2>&1
@@ -382,6 +400,35 @@ out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 25 2>/dev/null)"
 expect "queue.sh stops when it cannot count them, instead of reading 0" "$out" "STOP 25: could not count unanswered review comments"
 expect "and asks for no resolve" "$(grep -c resolve "$FAKE_DIR/log")" "0"
 
+# page2 FILE: FILE's items become page 2, behind a first page of 30 old (2020) items
+page2() {
+  mv "$1" "${1%.json}.p2.json"
+  jq -n '[range(30) | {"id":(.+500),"in_reply_to_id":null,"user":{"login":"coderabbitai[bot]"},"submitted_at":"2020-01-01T00:00:00Z","created_at":"2020-01-01T00:00:00Z","updated_at":"2020-01-01T00:00:00Z","state":"COMMENTED","body":"old"}]' >"$1"
+}
+setup; qpr 26 APPROVED; checks 26 "$REQ_PASS"; page2 "$FAKE_DIR/api/repos_o_r_pulls_26_reviews.json"
+out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 26)"
+expect "queue.sh finds a review on the second page (GitHub returns 30 a page, oldest first)" "$out" "merged 26
+queue done"
+setup; qpr 27 APPROVED; checks 27 "$REQ_PASS"
+echo '[{"id":1,"in_reply_to_id":null,"user":{"login":"coderabbitai[bot]"},"created_at":"2099-01-01T00:00:00Z"}]' >"$FAKE_DIR/api/repos_o_r_pulls_27_comments.json"
+page2 "$FAKE_DIR/api/repos_o_r_pulls_27_comments.json"
+out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 27)"
+expect "queue.sh counts an inline comment on the second page" "$out" "STOP 27: review state=APPROVED inline=1"
+expect_none "and does not merge" "$FAKE_DIR/merged-27"
+setup; qpr 28 APPROVED; checks 28 "$REQ_PASS"; touch "$FAKE_DIR/fail-api-repos_o_r_pulls_28_comments"
+out="$(SLEEP_SCALE=0 REVIEW_WAIT=1 REPO=o/r "$Q" 28 2>/dev/null)"
+expect "queue.sh stops when it cannot read the inline comments, instead of reading 0" "$out" "STOP 28: could not read the review comments"
+expect_none "and does not merge" "$FAKE_DIR/merged-28"
+
+echo "every review and comment read fetches every page"
+# Each `gh api` on a reviews or comments list, in the runbook and the scripts (a reply is a POST).
+unpaged="$(cd "$X/.." && grep -ohE 'gh api [^`]*' RUNBOOK.md queue.sh extras/*.sh adapters/claude/run.sh bin/mq bin/mqlib.sh \
+  | grep -E '/(reviews|comments)' | grep -v '/replies' | grep -v -- '--paginate')"
+expect "none reads only the first page" "$unpaged" ""
+expect "and the check sees the runbook's reads" "$([ "$(cd "$X/.." && grep -ohE 'gh api [^`]*' RUNBOOK.md | grep -cE '/(reviews|comments).*--paginate')" -ge 3 ] && echo yes || echo no)" "yes"
+expect "queue.sh reads every review and comment list through its paginated api_all" \
+  "$(grep -E '(pulls|issues)/\$pr/(reviews|comments)' "$X/../queue.sh" | grep -vc 'api_all')" "0"
+
 # ---- mq, the Claude adapter, the lock ----------------------------------------------------
 SKILL_DIR="$(dirname "$X")"
 ADAPTER="$SKILL_DIR/adapters/claude/run.sh"
@@ -397,7 +444,7 @@ mq_setup() {
   export MQ_PROFILE_DIR="$FAKE_DIR/profiles" MQ_STATE_HOME="$FAKE_DIR/state" MQ_CACHE_HOME="$FAKE_DIR/cache" \
     MQ_WORKTREE="$FAKE_DIR/wt" MQ_WATCH_INTERVAL=1 LOCK_WAIT=20 WINDOW=0 MQ_RUN_TIMEOUT=20 MQ_KILL_GRACE=2 \
     FAKE_CLAUDE_OUTCOME=ok
-  unset FAKE_CLAUDE_SLEEP FAKE_CLAUDE_VERSION MQ_LOCK_BREAK_PAUSE REPO_DIR
+  unset FAKE_CLAUDE_SLEEP FAKE_CLAUDE_VERSION MQ_LOCK_BREAK_BARRIER REPO_DIR
   STATE_DIR="$FAKE_DIR/state/mq-test"; mkdir -p "$STATE_DIR"
 }
 claude_calls() { cat "$FAKE_DIR/claude-count" 2>/dev/null || echo 0; }
@@ -651,6 +698,57 @@ expect "both are listed" "$(tr '\n' ' ' <"$saved" 2>/dev/null)" "d f "
 expect "the reset then put HEAD's copies back, and the run went on" "$(cat "$own_wt/f" "$own_wt/d/x" 2>/dev/null | tr '\n' ' ')$(claude_calls)" "other x 2"
 export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
+echo "adapter: a nested COPY_FILES path is copied, and a copy that fails blocks"
+mq_setup; conflict_repo
+printf 'COPY_FILES="cfg/local.properties"\n' >>"$FAKE_DIR/profiles/mq-test.env"
+mkdir -p "$FAKE_DIR/main/cfg"; echo key=2 >"$FAKE_DIR/main/cfg/local.properties"
+export REPO_DIR="$FAKE_DIR/main"; unset MQ_WORKTREE WORKTREE
+OLD_HOME="$HOME"; export HOME="$FAKE_DIR/home"
+own_wt="$HOME/.cache/mq/worktrees/mq-test"
+stop_event "STOP 35: CI failing" "35"
+expect "a nested file is copied into a new worktree that lacks its directory, and the run starts" "$(cat "$own_wt/cfg/local.properties" 2>/dev/null) $(claude_calls)" "key=2 1"
+stop_event "STOP 35: CI failing" "35"
+expect "the copied nested file is no leftover on the next event" "$(grep -c '^RECOVERED' "$STATE_DIR/state.md") $(claude_calls)" "0 2"
+chmod 000 "$FAKE_DIR/main/cfg/local.properties"
+stop_event "STOP 35: CI failing" "35"
+chmod 644 "$FAKE_DIR/main/cfg/local.properties"
+expect "a copy that fails starts no run" "$(claude_calls)" "2"
+expect_has "and blocks, naming the file" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "copying COPY_FILES cfg/local.properties"
+export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
+echo "adapter: an ignored file that a rebase's abort would write over is saved first"
+# The finding's steps: the topic branch changes f, then adds h; the rebase stops on f, before the
+# commit that adds h, so HEAD does not track h; an ignored local h exists. The abort goes back to
+# the original tip, which tracks h, and writes over it.
+mq_setup
+G=(git -c user.email=t@t -c user.name=t -c commit.gpgsign=false -c init.defaultBranch=develop)
+"${G[@]}" init -q --bare "$FAKE_DIR/origin.git"
+"${G[@]}" clone -q "$FAKE_DIR/origin.git" "$FAKE_DIR/main" 2>/dev/null
+( cd "$FAKE_DIR/main" && echo base >f && "${G[@]}" add f && "${G[@]}" commit -qm base && "${G[@]}" push -q origin HEAD:develop \
+  && "${G[@]}" checkout -qb topic && echo side >f && "${G[@]}" commit -qam side && echo tracked-h >h && "${G[@]}" add h \
+  && "${G[@]}" commit -qm h && "${G[@]}" push -q origin topic \
+  && "${G[@]}" checkout -q develop && echo other >f && "${G[@]}" commit -qam other && "${G[@]}" push -q origin develop )
+export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/rebase-wt"
+"${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$MQ_WORKTREE" origin/topic
+"${G[@]}" -C "$MQ_WORKTREE" rebase origin/develop >/dev/null 2>&1   # stops on f
+rm_dir="$("${G[@]}" -C "$MQ_WORKTREE" rev-parse --path-format=absolute --git-path rebase-merge)"
+excl="$("${G[@]}" -C "$MQ_WORKTREE" rev-parse --path-format=absolute --git-path info/exclude)"; mkdir -p "$(dirname "$excl")"
+echo h >>"$excl"; echo precious >"$MQ_WORKTREE/h"
+expect "the setup: a rebase stopped before h, with an ignored h" "$([ -d "$rm_dir" ] && echo rebasing) $("${G[@]}" -C "$MQ_WORKTREE" ls-files h)|$("${G[@]}" -C "$MQ_WORKTREE" status --porcelain --ignored -- h)" "rebasing |!! h"
+orig="$(cat "$rm_dir/orig-head")"; echo nonsense >"$rm_dir/orig-head"
+stop_event "STOP 36: merge conflict with base" "36"
+expect "a rebase whose original tip cannot be read starts no run" "$(claude_calls)" "0"
+expect_has "and blocks before any abort" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "rebase-merge/orig-head names no commit"
+expect "with the rebase and h as they were" "$([ -d "$rm_dir" ] && echo rebasing) $(cat "$MQ_WORKTREE/h")" "rebasing precious"
+echo "$orig" >"$rm_dir/orig-head"
+stop_event "STOP 36: merge conflict with base" "36"
+saved="$(find "$STATE_DIR/interrupted" -name head-paths.list 2>/dev/null | head -1)"
+expect "the ignored h is saved before the abort writes the original tip's h over it" "$(cat "$(dirname "$saved")/head-paths/h" 2>/dev/null)" "precious"
+expect_has "and listed" "$(cat "$saved" 2>/dev/null)" "h"
+expect "the rebase was aborted and the run went on" "$([ -d "$rm_dir" ] && echo rebasing || echo clean) $(claude_calls)" "clean 1"
+expect "nothing else BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "1"
+unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
 echo "adapter: an abort that fails blocks before any reset"
 mq_setup; conflict_repo
 export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/abort-wt"
@@ -717,6 +815,7 @@ expect_has "and still counts as a timeout, not an error" "$(cat "$STATE_DIR/runs
 expect_none "and the lock is released" "$STATE_DIR/run.lock"
 mq_setup; export FAKE_CLAUDE_OUTCOME=spawn-child MQ_RUN_TIMEOUT=1
 stop_event "STOP 42: CI failing"; sleep 0.5
+expect "the run's child recorded its pid" "$(grep -cE '^[0-9]+$' "$FAKE_DIR/child-pid" 2>/dev/null)" "1"
 expect "a child the run started is stopped with it" "$(kill -0 "$(cat "$FAKE_DIR/child-pid")" 2>/dev/null && echo alive || echo gone)" "gone"
 mq_setup; export FAKE_CLAUDE_OUTCOME=killed MQ_RUN_TIMEOUT=20
 stop_event "STOP 43: CI failing"
@@ -730,6 +829,7 @@ start=$SECONDS
 MQ_KILL_GRACE=1 bash -c '. "$1"; _timeout_fallback 1 bash -c "sleep 30 & echo \$! >\"$2/fb-child\"; sleep 30"' _ "$LIB" "$FAKE_DIR"; rc=$?
 expect "it returns 124 on timeout" "$rc" "124"
 sleep 0.3
+expect "the command's child recorded its pid" "$(grep -cE '^[0-9]+$' "$FAKE_DIR/fb-child" 2>/dev/null)" "1"
 expect "and the command's children go with it (the whole process group)" "$(kill -0 "$(cat "$FAKE_DIR/fb-child")" 2>/dev/null && echo alive || echo gone)" "gone"
 MQ_KILL_GRACE=1 bash -c '. "$1"; _timeout_fallback 1 bash -c "trap \"\" TERM; sleep 30"' _ "$LIB"; rc=$?
 expect "a command that ignores SIGTERM gets KILL after the grace" "$rc" "124"
@@ -867,10 +967,16 @@ echo "mqlib: the lock (docs/adr/0002)"
 mq_setup
 ln -s "999999:gone" "$STATE_DIR/run.lock"
 # B sees the dead owner first and is held between seeing it and breaking it; A breaks it, takes
-# the lock and holds it. B must not remove A's lock.
-MQ_LOCK_BREAK_PAUSE=1.5 holder B 0.5 & b=$!
-sleep 0.5
+# the lock and holds it. B must not remove A's lock. Barrier, not sleeps: B is let go only once
+# it has seen the dead owner and A holds the replacement.
+bar="$FAKE_DIR/barrier"; mkdir "$bar"
+MQ_LOCK_BREAK_BARRIER="$bar" holder B 0.5 & b=$!
+for _ in $(seq 1 100); do [ -e "$bar/seen" ] && break; sleep 0.1; done
+expect "B saw the dead owner and waits at the barrier" "$([ -e "$bar/seen" ] && echo yes || echo no)" "yes"
 holder A 2 & a=$!
+wait_for "$FAKE_DIR/lock.log" "start A"
+expect "A broke the dead lock and holds its own while B waits" "$(tr '\n' ' ' <"$FAKE_DIR/lock.log")" "start A "
+touch "$bar/go"
 wait "$a" "$b"
 expect "two contenders that saw the same dead owner do not both take the lock" "$(tr '\n' ' ' <"$FAKE_DIR/lock.log")" "start A end A start B end B "
 
@@ -916,6 +1022,30 @@ printf 'status=running\npid=%s\nat=2026-12-12T00:00:00Z\n' "$$" >"$STATE_DIR/las
 out="$("$MQ" start mq-test 10 2>&1)"; rc=$?
 expect "mq start refuses while a queue runs" "$rc" "1"
 expect_has "and says to use mq add" "$out" "use mq add"
+
+echo "mq start: an incomplete run copy starts nothing"
+mq_setup; skill_copy; c="$SKILL_COPY"; rm "$c/adapters/claude/run.sh"
+out="$("$c/bin/mq" start mq-test 10 2>&1)"; rc=$?
+expect "a copy without the adapter fails the start" "$rc" "1"
+expect_has "naming what is missing" "$out" "adapters/claude/run.sh missing"
+expect "and leaves no run copy behind" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name 'mq-test-*' 2>/dev/null | wc -l | tr -d ' ')" "0"
+expect_none "nor publishes its steps" "$STATE_DIR/queue.steps"
+expect_none "nor its run path" "$STATE_DIR/run.path"
+expect_none "nor a notify hook" "$STATE_DIR/notify.cmd"
+expect_has "the record says it stopped, with the steps asked for" "$(cat "$STATE_DIR/last-exit" 2>/dev/null)" "remaining=10"
+expect_none "and the lock is released" "$STATE_DIR/run.lock"
+mq_setup; skill_copy; c="$SKILL_COPY"; echo x >"$c/zz-unreadable"; chmod 000 "$c/zz-unreadable"
+out="$("$c/bin/mq" start mq-test 10 2>&1)"; rc=$?
+chmod 644 "$c/zz-unreadable"
+expect "a copy that fails partway fails the start" "$rc" "1"
+expect_has "and says the copy failed" "$out" "the copy failed"
+expect "with no run copy left" "$(find "$FAKE_DIR/cache" -maxdepth 1 -name 'mq-test-*' 2>/dev/null | wc -l | tr -d ' ')" "0"
+expect_none "and no steps published" "$STATE_DIR/queue.steps"
+
+echo "adapter: the queue's fallback STOP is a stop on its PR"
+mq_setup
+stop_event "STOP 91: worker died without a stop line" "91 92"
+expect_has "runs as a stop event on that PR, not as manual" "$(cat "$STATE_DIR/runs.log")" "event=stop pr=91 model=haiku attempt=1 outcome=ok"
 
 echo "mq start from a run: the queue and its watchdog outlive the run's process group"
 mq_setup; skill_copy; c="$SKILL_COPY"

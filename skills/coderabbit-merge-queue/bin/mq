@@ -167,7 +167,25 @@ launch() {
   mkdir -p "$CACHE" || die "cannot create $CACHE"
   run="$CACHE/$PROFILE-$ts-$$"
   mkdir "$run" || die "run copy $run already exists"
-  cp -R "$SKILL/." "$run/" && rm -rf "$run/.git"
+  # Nothing is published (queue.steps, run.path, notify.cmd) until the copy is whole: a partial
+  # one can hold fullqueue.sh but not the adapter its notifications run, and the queue would
+  # then stop with nobody told. A failed copy starts nothing and leaves a stopped record.
+  local err piece missing=""
+  err="$(cp -R "$SKILL/." "$run/" 2>&1 && rm -rf "$run/.git" 2>&1)" || missing="the copy failed: $(head -2 <<<"$err" | tr '\n' ' ')"
+  for piece in extras/fullqueue.sh extras/chain.sh extras/nextpr.sh extras/fullreview.sh \
+    extras/status.sh extras/unanswered.sh adapters/claude/run.sh bin/mq; do
+    [ -x "$run/$piece" ] || missing="${missing:+$missing; }$piece missing or not executable"
+  done
+  for piece in bin/mqlib.sh adapters/claude/settings.json RUNBOOK.md; do
+    [ -r "$run/$piece" ] || missing="${missing:+$missing; }$piece missing"
+  done
+  if [ -n "$missing" ]; then
+    rm -rf "$run"
+    printf 'status=stopped\nat=%s\nstop=queue did not start: the run copy of %s was incomplete\nremaining=%s\n' \
+      "$(stamp)" "$SKILL" "$*" >"$STATE/last-exit"
+    printf '\n## %s start failed: the run copy was incomplete (%s)\n' "$(stamp)" "$missing" >>"$STATE/state.md"
+    die "the run copy $run was incomplete ($missing); nothing was started"
+  fi
   printf '%s\n' "$@" >"$STATE/queue.steps"
   printf '%s\n' "$run" >"$STATE/run.path"   # mq answer runs this copy's adapter
   # The queue calls this with the STOP or done line as $1. It returns at once: the agent runs

@@ -122,8 +122,12 @@ take_lock() {
   until ln -sn "$token" "$LOCK" 2>/dev/null; do
     owner="$(_lock_owner)"
     if [ -n "$owner" ] && ! _token_alive "$owner"; then
-      # Tests widen the window between seeing a dead owner and breaking its lock.
-      [ -n "${MQ_LOCK_BREAK_PAUSE:-}" ] && sleep "$MQ_LOCK_BREAK_PAUSE"
+      # A test barrier between seeing a dead owner and breaking its lock: touch <dir>/seen, then
+      # wait (30 s at most) for <dir>/go, so a test can let another contender in at that point.
+      if [ -n "${MQ_LOCK_BREAK_BARRIER:-}" ]; then
+        touch "$MQ_LOCK_BREAK_BARRIER/seen"
+        local _b; for _b in $(seq 1 300); do [ -e "$MQ_LOCK_BREAK_BARRIER/go" ] && break; sleep 0.1; done
+      fi
       _break_stale "$owner" && continue
     fi
     [ "$waited" -ge "${LOCK_WAIT:-1800}" ] && return 1
