@@ -1,0 +1,43 @@
+#!/bin/bash
+# A stand-in for `gh` for scripts/collect.sh, driven by fixture files in $FAKE_DIR. Every call is
+# logged to $FAKE_DIR/log. A query is keyed by what it asks for, with "/" written as "_":
+#   run-<workflow>     gh run list --workflow <workflow>
+#   ci-<branch>        gh run list --branch <branch>
+#   issue-search       gh issue list --search …
+#   issue-label-<l>    gh issue list --label <l>
+#   pr-label-<l>       gh pr list --label <l>
+#   base-<branch>      gh pr list --base <branch>
+#   pr-search          gh pr list --search …
+#   release-list       gh release list
+# out-<key> is the answer: a JSON array cut to --limit, then filtered by --jq when given; a
+# missing file means []. fail-<key> holds stderr lines, and the call exits 1.
+set -u
+echo "$*" >>"$FAKE_DIR/log"
+cmd="${1:-} ${2:-}"
+filter=''; limit=''; wf=''; br=''; base=''; label=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q|--jq) filter="$2"; shift 2 ;;
+    --limit) limit="$2"; shift 2 ;;
+    --workflow) wf="$2"; shift 2 ;;
+    --branch) br="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
+    --label) label="$2"; shift 2 ;;
+    --search|--json|--repo|-R|--state) shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$cmd" in
+  "run list") if [ -n "$wf" ]; then key="run-$wf"; else key="ci-$br"; fi ;;
+  "issue list") if [ -n "$label" ]; then key="issue-label-$label"; else key="issue-search"; fi ;;
+  "pr list") if [ -n "$label" ]; then key="pr-label-$label"; elif [ -n "$base" ]; then key="base-$base"; else key="pr-search"; fi ;;
+  "release list") key="release-list" ;;
+  *) echo "fake-gh: unexpected call: $cmd" >&2; exit 2 ;;
+esac
+key="$(tr / _ <<<"$key")"
+if [ -e "$FAKE_DIR/fail-$key" ]; then cat "$FAKE_DIR/fail-$key" >&2; exit 1; fi
+data="$(cat "$FAKE_DIR/out-$key" 2>/dev/null || echo '[]')"
+if [ -n "$limit" ] && jq -e 'type == "array"' <<<"$data" >/dev/null 2>&1; then
+  data="$(jq -c --argjson l "$limit" '.[:$l]' <<<"$data")"
+fi
+if [ -n "$filter" ]; then jq -r "$filter" <<<"$data"; else printf '%s\n' "$data"; fi

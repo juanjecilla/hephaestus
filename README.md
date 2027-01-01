@@ -62,7 +62,7 @@ Claude Code:
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
 
-Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`).
+Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`). Test the release-train collector the same way: `skills/release-train-check/test/collect-test.sh` (needs jq; a fake `gh` and a local bare origin).
 
 ## Try it in two minutes
 
