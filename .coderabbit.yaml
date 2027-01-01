@@ -4,7 +4,9 @@ language: en-US
 early_access: false
 reviews:
   profile: chill
-  # The merge queue merges on a CodeRabbit APPROVED review, or on a COMMENTED one when the PR-wide decision is APPROVED and no inline comment is new. That PR-wide approval need not come from CodeRabbit. auto_approvals lets CodeRabbit approve once its threads are resolved.
+  # queue.sh merges on a CodeRabbit APPROVED review, or on a COMMENTED one when the PR-wide decision is APPROVED, and only when no inline comment was created since the PR was marked ready. That PR-wide approval need not come from CodeRabbit.
+  # extras/fullqueue.sh runs extras/fullreview.sh, which merges on the PR-wide APPROVED decision without counting new inline comments (#30). See docs/repo-setup.md.
+  # auto_approvals lets CodeRabbit approve once its threads are resolved.
   auto_approvals:
     enabled: true
   # An errored review fails the required CodeRabbit check instead of passing it (schema default: false).
