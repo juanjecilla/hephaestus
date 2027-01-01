@@ -32,7 +32,7 @@ Rules can also be narrowed in conversation (e.g. "only copy and layout"). Never 
    - [references/android.md](references/android.md)
    - [references/ios.md](references/ios.md)
    For `--deep`, also read [references/catalog.md](references/catalog.md), [references/profile-tips.md](references/profile-tips.md), and the relevant parts of [references/sources.md](references/sources.md).
-4. Note explicit exceptions before flagging: native system fonts/icons (Android/iOS), a real color key, brand-mandated styling, data visualizations, and anything the user asked to keep. On Android, consult the companion `a11y-audit` skill (installed next to this one; see the README) for accessibility specifics rather than duplicating or weakening them. On iOS, use HIG/Xcode accessibility inspection (`a11y-audit` is Android/Compose-focused).
+4. Note explicit exceptions before flagging: native system fonts/icons (Android/iOS), a real color key, brand-mandated styling, data visualizations, and anything the user asked to keep. On Android, consult the companion `a11y-audit` skill for accessibility specifics rather than duplicating or weakening them. It is the sibling folder `<skill-dir>/../a11y-audit/`: read its `SKILL.md`, and run its static scanner with `python3 <skill-dir>/../a11y-audit/scripts/scan_compose.py <android-path>` (Python 3 only; its device checks also need `adb` and a connected device). Copy that folder next to this skill whenever you copy this one. If it is missing, say that the detailed semantics checks were not run instead of guessing at them. On iOS, use HIG/Xcode accessibility inspection (`a11y-audit` is Android/Compose-focused).
 
 ### 2. Run deterministic candidates first
 

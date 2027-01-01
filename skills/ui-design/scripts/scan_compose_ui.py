@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 from _common import (
+    CodeMasker,
     check_copy_patterns,
     clean_text,
     line_evidence,
@@ -63,8 +64,11 @@ CONTENT_DESC_RE = re.compile(r"\bcontentDescription\s*=\s*\"([^\"]+)\"")
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
+    masker = CodeMasker()
 
     for number, line in enumerate(read_lines(path), 1):
+        # Comments and string contents are blanked for the candidate checks that read code.
+        code = masker.mask(line)
         if not line.strip() or COMMENT_RE.match(line):
             continue
 
@@ -80,10 +84,14 @@ def scan_file(path: Path) -> list[dict]:
         # copy-05: vague Text/contentDescription labels. Text("OK") is often a
         # button label in Compose, so report it as a candidate.
         for match in TEXT_CALL_RE.finditer(line):
+            if not code.startswith("Text", match.start()):
+                continue  # inside a comment or a string
             label = clean_text(match.group(1))
             if v_button_match(label):
                 record(findings, seen, "copy-05", path, number, f'Text("{label}")')
         for match in CONTENT_DESC_RE.finditer(line):
+            if not code.startswith("contentDescription", match.start()):
+                continue
             label = clean_text(match.group(1))
             if v_button_match(label):
                 record(findings, seen, "copy-05", path, number, f'contentDescription="{label}"')

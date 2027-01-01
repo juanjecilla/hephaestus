@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scrollbar zero-dimension fixture</title>
+<style>
+.visible-a::-webkit-scrollbar { width: 0.5em; }
+.visible-b::-webkit-scrollbar { height: 0.75rem; }
+.visible-c::-webkit-scrollbar { max-width: 0; }
+.hidden-px::-webkit-scrollbar { width: 0px; }
+.hidden-bare::-webkit-scrollbar { height: 0; }
+.hidden-decimal::-webkit-scrollbar { width: 0.0; }
+.hidden-display::-webkit-scrollbar { display: none; }
+</style>
+</head>
+<body>
+<p>Scrollbar rules only; nothing visible to audit.</p>
+</body>
+</html>

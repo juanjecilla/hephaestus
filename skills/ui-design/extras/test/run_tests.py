@@ -507,12 +507,14 @@ def test_scanner_edge_cases() -> None:
             "::-webkit-scrollbar { width: 0.5em; }\n"
             "::-webkit-scrollbar { height: 0.75rem; }\n"
             "::-webkit-scrollbar { width: 0px; }\n"
-            "::-webkit-scrollbar { height: 0; }\n",
+            "::-webkit-scrollbar { height: 0; }\n"
+            "::-webkit-scrollbar { width: 0.0; }\n"
+            "::-webkit-scrollbar { max-width: 0; }\n",
             encoding="utf-8",
         )
         payload = json_scan("scan_web.py", str(scrollbar))[1]
         hidden = sorted(f["line"] for f in payload["findings"] if f["rule"] == "behavior-09")
-        assert hidden == [3, 4], hidden
+        assert hidden == [3, 4, 5], hidden
 
         # An unreadable file is an I/O error (exit 2) that names the path, never an empty clean scan.
         if hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -571,6 +573,21 @@ def test_web_button_labels() -> None:
     assert (2, 'button label "Submit"') in hits, hits
 
 
+def test_browser_scrollbar_zero_dimension() -> None:
+    chrome = find_chrome()
+    if not chrome:
+        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
+    report = run_browser_audit(chrome, "browser-scrollbar.html")
+    hidden = sorted(f["selector"] for f in report["findings"] if f["rule"] == "behavior-09")
+    # 0.5em, 0.75rem and max-width: 0 leave the bar visible; 0px, 0, 0.0 and display:none hide it.
+    assert hidden == [
+        ".hidden-bare::-webkit-scrollbar",
+        ".hidden-decimal::-webkit-scrollbar",
+        ".hidden-display::-webkit-scrollbar",
+        ".hidden-px::-webkit-scrollbar",
+    ], hidden
+
+
 def test_web_multiline_button_tags() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / "Toolbar.tsx"
@@ -598,6 +615,153 @@ def test_button_tag_pattern_is_linear() -> None:
     assert scan_web.BUTTON_TEXT_RE.search("<button " + "{" * 10000) is None
     assert scan_web.BUTTON_TEXT_RE.search("<button x=\"" + "a" * 10000) is None
     assert time.monotonic() - started < 1.0, "button tag pattern backtracks"
+
+
+def test_web_commented_out_buttons() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Commented.tsx"
+        page.write_text(
+            '<!-- <button aria-label="Confirm">Submit</button> -->\n'
+            "<!--\n"
+            '<button aria-label="Y">Submit</button>\n'
+            "-->\n"
+            "{/* <button>Confirm</button> */}\n"
+            "<button>Submit</button>\n",
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_web.py", page)
+    hits = sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+    # Only the live button on line 6 is a candidate; the commented markup on lines 1-5 is not.
+    assert hits == [(6, 'button label "Submit"')], hits
+
+
+def test_button_text_pattern_is_linear_on_whitespace() -> None:
+    scan_web = load_script("scan_web")
+    # A run of blank lines before a JSX expression: the old overlapping-whitespace form took seconds here.
+    worst = "<button>\n" + " \n" * 800 + "{label}</button>\n"
+    started = time.monotonic()
+    assert scan_web.BUTTON_TEXT_RE.search(worst) is None
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"button text pattern backtracks: {elapsed:.2f}s on 800 blank lines"
+    # The capture still holds the label without its surrounding whitespace.
+    match = scan_web.BUTTON_TEXT_RE.search("<button>\n   Submit  \n</button>")
+    assert match and match.group(1) == "Submit", match and match.group(1)
+
+
+def test_browser_scrollbar_zero_dimension() -> None:
+    chrome = find_chrome()
+    if not chrome:
+        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
+    report = run_browser_audit(chrome, "browser-scrollbar.html")
+    hidden = sorted(f["selector"] for f in report["findings"] if f["rule"] == "behavior-09")
+    # 0.5em, 0.75rem and max-width: 0 leave the bar visible; 0px, 0, 0.0 and display:none hide it.
+    assert hidden == [
+        ".hidden-bare::-webkit-scrollbar",
+        ".hidden-decimal::-webkit-scrollbar",
+        ".hidden-display::-webkit-scrollbar",
+        ".hidden-px::-webkit-scrollbar",
+    ], hidden
+
+
+def swift_copy05_hits(source: str) -> list[tuple[int, str]]:
+    with tempfile.TemporaryDirectory() as tmp:
+        screen = Path(tmp) / "Screen.swift"
+        screen.write_text(source, encoding="utf-8")
+        _, payload = scan_target("scan_swiftui.py", screen)
+    return sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+
+
+def test_compose_commented_out_labels_are_not_candidates() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        screen = Path(tmp) / "Screen.kt"
+        screen.write_text(
+            'val a = 1 // Text("OK")\n'
+            'Button(onClick = {}) { Text(text = "Submit") } // Text("OK")\n'
+            "val c = '\"'; Text(\"Submit\")\n"
+            "/*\n"
+            'Text("OK")\n'
+            "*/\n",
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_compose_ui.py", screen)
+    hits = sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+    # The char literal '"' does not open a string, so the Text after it is still a candidate.
+    assert hits == [(2, 'Text("Submit")'), (3, 'Text("Submit")')], hits
+
+
+def test_swift_comments_do_not_move_label_braces() -> None:
+    # Braces and // inside a comment, and // inside a string, do not count.
+    commented = (
+        "VStack {\n"
+        "    Button {\n"
+        '        save(url: "https://example.com") // }\n'
+        '        log("}")\n'
+        "    } label: {\n"
+        '        Text("Submit")\n'
+        "    }\n"
+        '    Text("Submit")\n'
+        "}\n"
+    )
+    # The unbalanced brace in the string and the one in the comment both stay out of the count.
+    assert swift_copy05_hits(commented) == [(6, 'Text("Submit")')], swift_copy05_hits(commented)
+    # A brace inside a block comment on the label's action line keeps the label open across lines.
+    block = (
+        "Button {\n"
+        "    save() /* a\n"
+        "    } */\n"
+        "} label: {\n"
+        '    Text("Submit")\n'
+        "}\n"
+    )
+    assert swift_copy05_hits(block) == [(5, 'Text("Submit")')], swift_copy05_hits(block)
+    # A `{` inside a comment must not open a label that then swallows the sibling Text.
+    opened = (
+        "VStack {\n"
+        "    Button { // {\n"
+        "        save()\n"
+        "    }\n"
+        '    Text("Submit")\n'
+        "}\n"
+    )
+    assert swift_copy05_hits(opened) == [], swift_copy05_hits(opened)
+
+
+def test_swift_label_depth_is_taken_at_the_button_token() -> None:
+    # The Button opens inside VStack on the same line, so its label ends with the Button, not VStack.
+    multi = (
+        "VStack { Button {\n"
+        "    save()\n"
+        "} label: {\n"
+        '    Text("Submit")\n'
+        "}\n"
+        '    Text("Submit")\n'
+        "}\n"
+    )
+    assert swift_copy05_hits(multi) == [(4, 'Text("Submit")')], swift_copy05_hits(multi)
+    # A sibling Text after the label on the same line is not a label.
+    one_line = 'VStack { Button { save() } label: { Text("Submit") }  Text("OK") }\n'
+    assert swift_copy05_hits(one_line) == [(1, 'Text("Submit")')], swift_copy05_hits(one_line)
+
+
+def test_swift_label_call_does_not_leak_into_siblings() -> None:
+    # Label("Save", systemImage:) has no braces; the Text after it is a sibling, not a label.
+    source = (
+        "VStack {\n"
+        '    Label("Save", systemImage: "square.and.arrow.down")\n'
+        '    Text("Submit")\n'
+        "}\n"
+    )
+    assert swift_copy05_hits(source) == [], swift_copy05_hits(source)
+    # A later brace that is not the Label's trailing closure does not turn the sibling into a label.
+    later = (
+        "VStack {\n"
+        '    Label("Save", systemImage: "square.and.arrow.down")\n'
+        "    Section {\n"
+        '        Text("Submit")\n'
+        "    }\n"
+        "}\n"
+    )
+    assert swift_copy05_hits(later) == [], swift_copy05_hits(later)
 
 
 def test_compose_named_text_argument() -> None:
@@ -670,6 +834,9 @@ def test_skill_structure() -> None:
         assert flag in skill, f"SKILL.md missing {flag}"
     for unsafe in ("--scope-placeholder", "2>/dev/null || true"):
         assert unsafe not in skill, f"SKILL.md contains broken example {unsafe}"
+    # A copied ui-design folder has no README: the companion must be reachable by its own path.
+    assert "(see the README)" not in skill and "see the README" not in skill, "SKILL.md points at a README"
+    assert "<skill-dir>/../a11y-audit/scripts/scan_compose.py" in skill, "SKILL.md lacks the companion script path"
 
 
 TESTS = [
@@ -687,6 +854,13 @@ TESTS = [
     ("web button tag pattern is linear", test_button_tag_pattern_is_linear),
     ("compose named text argument", test_compose_named_text_argument),
     ("swift button label across lines", test_swift_button_label_across_lines),
+    ("web commented-out buttons are not candidates", test_web_commented_out_buttons),
+    ("web button text pattern is linear on whitespace", test_button_text_pattern_is_linear_on_whitespace),
+    ("browser scrollbar zero dimension (0, 0px, 0.0 vs 0.5em)", test_browser_scrollbar_zero_dimension),
+    ("swift comments and strings do not move label braces", test_swift_comments_do_not_move_label_braces),
+    ("swift label depth is taken at the Button token", test_swift_label_depth_is_taken_at_the_button_token),
+    ("swift Label(...) call does not leak into siblings", test_swift_label_call_does_not_leak_into_siblings),
+    ("compose commented-out labels are not candidates", test_compose_commented_out_labels_are_not_candidates),
     ("KB validator checks SKILL.md links", test_validate_kb_checks_skill_links),
 ]
 

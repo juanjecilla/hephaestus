@@ -388,7 +388,9 @@
         var rule = rules[i];
         if (rule.selectorText && /::-webkit-scrollbar/.test(rule.selectorText)) {
           var css = rule.style && rule.style.cssText ? rule.style.cssText : "";
-          if (/display\s*:\s*none|width\s*:\s*0\b|height\s*:\s*0\b/i.test(css)) {
+          // A zero dimension is 0, 0.0 or 0px exactly (0.5em and 0.75rem keep the bar visible). The
+          // property name must start a declaration, so border-width and max-width do not count.
+          if (/display\s*:\s*none|(?:^|[^-\w])(?:width|height)\s*:\s*0+(?:\.0+)?(?:px)?(?![\w.%])/i.test(css)) {
             out.push(rule.selectorText);
           }
         }

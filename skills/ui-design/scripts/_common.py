@@ -301,3 +301,63 @@ def run_scan(
     if args.strict and findings:
         return 1
     return 0
+
+
+class CodeMasker:
+    """Blanks comments and string contents to spaces, keeping every line the same length.
+
+    A block comment or a multi-line string carries over to the following lines, so the
+    masker is fed each line of a file in order.
+    """
+
+    def __init__(self) -> None:
+        self.in_block = False
+        self.in_multiline = False
+
+    def mask(self, line: str) -> str:
+        out: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if self.in_block:
+                end = line.find("*/", i)
+                stop = n if end == -1 else end + 2
+                self.in_block = end == -1
+                out.append(" " * (stop - i))
+                i = stop
+            elif self.in_multiline:
+                end = line.find('"""', i)
+                stop = n if end == -1 else end + 3
+                self.in_multiline = end == -1
+                out.append(" " * (stop - i))
+                i = stop
+            elif line.startswith("//", i):
+                out.append(" " * (n - i))
+                break
+            elif line.startswith("/*", i):
+                self.in_block = True
+                out.append("  ")
+                i += 2
+            elif line.startswith('"""', i):
+                self.in_multiline = True
+                out.append("   ")
+                i += 3
+            elif line[i] == "'":
+                # A Kotlin char literal such as '"' must not open a string.
+                j = i + 1
+                while j < n and line[j] != "'":
+                    j += 2 if line[j] == "\\" else 1
+                stop = min(j + 1, n)
+                out.append(" " * (stop - i))
+                i = stop
+            elif line[i] == '"':
+                j = i + 1
+                while j < n and line[j] != '"':
+                    j += 2 if line[j] == "\\" else 1
+                stop = min(j + 1, n)
+                out.append(" " * (stop - i))
+                i = stop
+            else:
+                out.append(line[i])
+                i += 1
+        return "".join(out)

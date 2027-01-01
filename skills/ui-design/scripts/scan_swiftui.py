@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 from _common import (
+    CodeMasker,
     check_copy_patterns,
     clean_text,
     line_evidence,
@@ -57,21 +58,93 @@ PULSE_RE = re.compile(
     r"|\brepeatForever\s*\(",
 )
 BUTTON_TEXT_RE = re.compile(r"\bButton\s*\(\s*\"([^\"]+)\"")
-BUTTON_START_RE = re.compile(r"\b(?:Button|Label)\s*(?:\(|\{)")
 TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*\"([^\"]+)\"")
-STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+# Tokens the label tracker walks. Strings and comments are blanked before this runs.
+LABEL_TOKEN_RE = re.compile(r"[{}()]|\b(?:Button|Label|Text)\b")
+# What may follow a Button/Label token: its argument list or its trailing closure.
+LABEL_OPEN_RE = re.compile(r"\s*([({])")
+# `} label: {`: the action closure of a Button is followed by its label closure.
+LABEL_ARG_RE = re.compile(r"\s*label\s*:")
+# The trailing closure of `Button(...) {`: it must follow the `)` on the same line.
+TRAILING_BRACE_RE = re.compile(r"\s*\{")
+
+
+class LabelTracker:
+    """Follows the label of each Button/Label through the braces, token by token.
+
+    A label opens at the brace depth of its Button/Label token, not the depth of the line it
+    starts on, and closes when the depth falls back to that level. A `{ ... } label: { ... }`
+    pair keeps the label open across the action closure. Fed masked code, so braces in
+    comments and strings do not count.
+    """
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.base: int | None = None
+        self.pending: dict | None = None
+
+    def feed(self, code: str) -> list[int]:
+        """Walk one masked line. Returns the offsets of Text tokens that are inside a label."""
+        text_offsets: list[int] = []
+        for match in LABEL_TOKEN_RE.finditer(code):
+            token = match.group(0)
+            pending = self.pending
+            if pending and pending["state"] == "after_call" and token != "{":
+                # Something other than a trailing closure follows `Label(...)`: not a label block.
+                self.pending = pending = None
+
+            if token in ("Button", "Label"):
+                if self.base is None and pending is None:
+                    opener = LABEL_OPEN_RE.match(code, match.end())
+                    if opener:
+                        state = "brace" if opener.group(1) == "{" else "call"
+                        self.pending = {"base": self.depth, "state": state, "parens": 0}
+            elif token == "Text":
+                if self.base is not None:
+                    text_offsets.append(match.start())
+            elif token == "(":
+                if pending and pending["state"] == "call":
+                    pending.update(state="in_call", parens=1)
+                elif pending and pending["state"] == "in_call":
+                    pending["parens"] += 1
+            elif token == ")":
+                if pending and pending["state"] == "in_call":
+                    pending["parens"] -= 1
+                    if pending["parens"] == 0:
+                        if TRAILING_BRACE_RE.match(code, match.end()):
+                            pending["state"] = "after_call"
+                        else:
+                            self.pending = pending = None
+            elif token == "{":
+                if pending and pending["state"] == "brace":
+                    self.base = pending["base"]
+                    self.pending = None
+                elif pending and pending["state"] == "after_call":
+                    if self.depth == pending["base"]:
+                        self.base = pending["base"]
+                    self.pending = None
+                self.depth += 1
+            elif token == "}":
+                self.depth -= 1
+                if (
+                    self.base is not None
+                    and self.depth <= self.base
+                    and LABEL_ARG_RE.match(code, match.end()) is None
+                ):
+                    self.base = None
+        return text_offsets
 
 
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
-    # SwiftUI closure buttons span lines: Button {\n save()\n} label: {\n Text("Submit")\n}.
-    # A Button/Label opens a label block at the brace depth it starts on; the block ends
-    # when the depth falls back to that level. Braces inside string literals do not count.
-    depth = 0
-    label_base: int | None = None
+    masker = CodeMasker()
+    tracker = LabelTracker()
 
     for number, line in enumerate(read_lines(path), 1):
+        # Every line is walked, comment lines included, so a block comment's state carries on.
+        code = masker.mask(line)
+        label_texts = tracker.feed(code)
         if not line.strip() or COMMENT_RE.match(line):
             continue
 
@@ -83,23 +156,16 @@ def scan_file(path: Path) -> list[dict]:
             record(findings, seen, "visual-03", path, number, line_evidence(line))
 
         for match in BUTTON_TEXT_RE.finditer(line):
+            if not code.startswith("Button", match.start()):
+                continue  # inside a comment or a string
             label = clean_text(match.group(1))
             if v_button_match(label):
                 record(findings, seen, "copy-05", path, number, f'Button("{label}")')
 
-        code = STRING_LITERAL_RE.sub('""', line)
-        starts_label = BUTTON_START_RE.search(code) is not None
-        in_label = starts_label or label_base is not None
-        depth_before = depth
-        depth += code.count("{") - code.count("}")
-        if starts_label and label_base is None:
-            label_base = depth_before
-        if label_base is not None and depth <= label_base:
-            label_base = None
-
         # The label of a Button/Label: the Text source line is the finding's line.
-        if in_label:
-            for match in TEXT_CALL_RE.finditer(line):
+        for offset in label_texts:
+            match = TEXT_CALL_RE.match(line, offset)
+            if match:
                 label = clean_text(match.group(1))
                 if v_button_match(label):
                     record(findings, seen, "copy-05", path, number, f'Text("{label}")')

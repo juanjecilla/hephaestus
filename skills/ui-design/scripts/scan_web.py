@@ -130,7 +130,18 @@ SSR_OBJECT_CAPS_RE = re.compile(
 # different characters, so the match is linear and cannot backtrack exponentially.
 BUTTON_OPEN_TAG = r"<(?:button|Button)\b(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^>\"'{}])*>"
 BUTTON_TAG_RE = re.compile(BUTTON_OPEN_TAG)
-BUTTON_TEXT_RE = re.compile(BUTTON_OPEN_TAG + r"\s*([^<{]+?)\s*<")
+# The text starts and ends on a non-space character, so the whitespace quantifiers around it never
+# overlap: the text group is `[^\s<{]` then anything, then one `[^\s<{]`. A `\s*([^<{]+?)\s*` form let
+# three quantifiers claim the same whitespace and backtracked cubically on a run of blank lines.
+BUTTON_TEXT_RE = re.compile(BUTTON_OPEN_TAG + r"\s*([^\s<{](?:[^<{]*[^\s<{])?)\s*<")
+# Comments that can hold markup which is not rendered: `<!-- ... -->`, JSX `{/* ... */}`, and
+# block or line comments that start a line. A `//` mid-line is left alone: it is usually a URL.
+MARKUP_COMMENT_RE = re.compile(
+    r"<!--[\s\S]*?-->"
+    r"|\{\s*/\*[\s\S]*?\*/\s*\}"
+    r"|(?m:^\s*/\*[\s\S]*?\*/)"
+    r"|(?m:^\s*//[^\n]*)"
+)
 ARIA_LABEL_RE = re.compile(r"\baria-label\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 ATTR_RE = re.compile(r"\b([a-zA-Z:-]+)\s*=\s*[\"']([^\"']*)[\"']")
@@ -168,11 +179,20 @@ def display_fragments(line: str, file_suffix: str) -> list[str]:
     return [f for f in fragments if f.strip()]
 
 
+def mask_markup_comments(content: str) -> str:
+    """Blank commented-out markup, keeping every newline so line numbers and columns stay put."""
+    return MARKUP_COMMENT_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), content)
+
+
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
     lines = read_lines(path)
     file_suffix = path.suffix.lower()
+    content = "\n".join(lines)
+    # Button candidates are read from this copy, so commented-out markup never becomes a finding.
+    masked = mask_markup_comments(content)
+    masked_lines = masked.split("\n")
 
     for number, line in enumerate(lines, 1):
         if not line.strip() or COMMENT_RE.match(line):
@@ -216,18 +236,19 @@ def scan_file(path: Path) -> list[dict]:
 
         # copy-05: vague button labels.
         if file_suffix in MARKUP_OR_SCRIPT:
-            for match in BUTTON_TEXT_RE.finditer(line):
+            code_line = masked_lines[number - 1]
+            for match in BUTTON_TEXT_RE.finditer(code_line):
                 label = clean_text(match.group(1))
                 if v_button_match(label):
                     record(findings, seen, "copy-05", path, number, f'button label "{label}"')
             # Icon-only buttons have no text child, so the aria-label is read from the tag itself.
-            for tag_match in BUTTON_TAG_RE.finditer(line):
+            for tag_match in BUTTON_TAG_RE.finditer(code_line):
                 tag = tag_match.group(0)
                 for attr_match in ARIA_LABEL_RE.finditer(tag):
                     label = clean_text(attr_match.group(1))
                     if v_button_match(label):
                         record(findings, seen, "copy-05", path, number, f'aria-label "{label}"')
-            for input_match in INPUT_TAG_RE.finditer(line):
+            for input_match in INPUT_TAG_RE.finditer(code_line):
                 attrs = {k.lower(): v for k, v in ATTR_RE.findall(input_match.group(0))}
                 if attrs.get("type", "").lower() == "submit":
                     label = clean_text(attrs.get("value", ""))
@@ -258,8 +279,6 @@ def scan_file(path: Path) -> list[dict]:
                         include_zero_pad=True,
                     )
 
-    content = "\n".join(lines)
-
     # copy-07: CSS block with uppercase + letter-spacing (a styled eyebrow).
     for match in re.finditer(r"([^{}]{1,120})\{([^{}]*text-transform\s*:\s*uppercase[^{}]*)\}", content, re.I):
         declarations = match.group(2)
@@ -283,14 +302,14 @@ def scan_file(path: Path) -> list[dict]:
     # only sees one line at a time. Single-line matches were reported above, so only matches
     # that cross a newline are added here.
     if file_suffix in MARKUP_OR_SCRIPT:
-        for match in BUTTON_TEXT_RE.finditer(content):
+        for match in BUTTON_TEXT_RE.finditer(masked):
             if "\n" not in match.group(0):
                 continue
             label = clean_text(match.group(1))
             if v_button_match(label):
                 line_no = content.count("\n", 0, match.start()) + 1
                 record(findings, seen, "copy-05", path, line_no, f'button label "{label}"')
-        for tag_match in BUTTON_TAG_RE.finditer(content):
+        for tag_match in BUTTON_TAG_RE.finditer(masked):
             if "\n" not in tag_match.group(0):
                 continue
             for attr_match in ARIA_LABEL_RE.finditer(tag_match.group(0)):
@@ -301,8 +320,9 @@ def scan_file(path: Path) -> list[dict]:
 
     # behavior-09: CSS rule hiding webkit scrollbars.
     for match in re.finditer(
-        # A zero dimension is `0` or `0px` exactly: `0.5em` and `0.75rem` keep the bar visible.
-        r"::-webkit-scrollbar[^{}]*\{[^{}]*(?:display\s*:\s*none|width\s*:\s*0(?:px)?(?![\w.%])|height\s*:\s*0(?:px)?(?![\w.%]))[^{}]*\}",
+        # A zero dimension is `0`, `0.0` or `0px` exactly: `0.5em` and `0.75rem` keep the bar visible.
+        # The property name is anchored so `max-width: 0` and `border-width: 0` do not count.
+        r"::-webkit-scrollbar[^{}]*\{[^{}]*(?:display\s*:\s*none|(?<![-\w])(?:width|height)\s*:\s*0+(?:\.0+)?(?:px)?(?![\w.%]))[^{}]*\}",
         content,
         re.I,
     ):
