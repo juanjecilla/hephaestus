@@ -15,6 +15,7 @@
 #   CHECKS_TIMEOUT seconds to wait for the required checks (default 5400)
 #   SLEEP_SCALE    multiplies every pause; 0 in the tests (default 1)
 set -u
+QD="$(cd "$(dirname "$0")" && pwd)"
 nap() { sleep "$(( $1 * ${SLEEP_SCALE:-1} ))"; }
 R="${REPO:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 WINDOW="${WINDOW:-3600}"
@@ -35,7 +36,17 @@ wait_required_checks() {
     nap 60
   done
 }
-BOT='coderabbit'
+# CodeRabbit's account, matched exactly: a login that merely contains "coderabbit" is someone else.
+# REST calls it coderabbitai[bot]; GraphQL (gh pr view --json, fullreview.sh) calls it coderabbitai.
+BOT='coderabbitai[bot]'
+# api_all PATH FILTER: every page of a list endpoint, then FILTER over all of them. Unpaginated,
+# GitHub answers the oldest 30 items only, so a newer review or comment would read as none.
+# A failed request fails here and prints nothing: piped straight into jq it would read as 0.
+api_all() {
+  local raw
+  raw="$(gh api "$1" --paginate --jq '.[]')" || return 1
+  jq -rs "$2" <<<"$raw"
+}
 
 first=1
 for pr in "$@"; do
@@ -62,8 +73,9 @@ for pr in "$@"; do
     nap 60
     [ "$i" -eq "$REQUEST_AFTER" ] && [ "$n" -eq 0 ] \
       && gh pr comment "$pr" -R "$R" --body "@coderabbitai review" >/dev/null
-    n=$(gh api "repos/$R/pulls/$pr/reviews" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.submitted_at>\"$start\")]|length")
-    rl=$(gh api "repos/$R/issues/$pr/comments" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.updated_at>\"$start\")|select(.body|test(\"Review limit reached|rate limit\";\"i\"))]|length")
+    # A poll that fails counts as "not yet": the next poll asks again.
+    n=$(api_all "repos/$R/pulls/$pr/reviews" "[.[]|select(.user.login==\"$BOT\")|select(.submitted_at>\"$start\")]|length") || n=0
+    rl=$(api_all "repos/$R/issues/$pr/comments" "[.[]|select(.user.login==\"$BOT\")|select(.updated_at>\"$start\")|select(.body|test(\"Review limit reached|rate limit\";\"i\"))]|length") || rl=0
     [ "$rl" -gt 0 ] && { echo "STOP $pr: rate limited"; exit 1; }
     [ "$n" -gt 0 ] && break
     # A re-review that finds nothing new posts no review at all: it answers
@@ -75,13 +87,13 @@ for pr in "$@"; do
     if [ "$done_" -gt 0 ]; then
       # The status can land a moment before a real review's objects do.
       nap 90
-      n=$(gh api "repos/$R/pulls/$pr/reviews" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.submitted_at>\"$start\")]|length")
+      n=$(api_all "repos/$R/pulls/$pr/reviews" "[.[]|select(.user.login==\"$BOT\")|select(.submitted_at>\"$start\")]|length") || n=0
       [ "$n" -gt 0 ] && break
       if [ "$(gh pr view "$pr" -R "$R" --json reviewDecision --jq .reviewDecision)" = CHANGES_REQUESTED ]; then
         # Never resolve away findings nobody answered: a resolve flips the decision to APPROVED.
-        unanswered=$(gh api "repos/$R/pulls/$pr/comments" --paginate --jq '.[]' | jq -s --arg bot "$BOT" '
-          ([.[]|select(.in_reply_to_id!=null and (.user.login|test($bot)|not))|.in_reply_to_id]) as $answered
-          | [.[]|select(.in_reply_to_id==null and (.user.login|test($bot)))|select(.id as $i|$answered|index($i)|not)]|length')
+        # An unknown count (a failed fetch) is no 0: stop rather than resolve.
+        unanswered=$(REPO="$R" "$QD/extras/unanswered.sh" "$pr") \
+          || { echo "STOP $pr: could not count unanswered review comments"; exit 1; }
         [ "$unanswered" != 0 ] && { echo "STOP $pr: review state=CHANGES_REQUESTED inline=$unanswered unanswered"; exit 1; }
         gh pr comment "$pr" -R "$R" --body "@coderabbitai resolve" >/dev/null
         for _ in $(seq 1 15); do
@@ -98,9 +110,13 @@ for pr in "$@"; do
   if [ -n "${silent:-}" ]; then
     state=$(gh pr view "$pr" -R "$R" --json reviewDecision --jq .reviewDecision); silent=
   else
-    state=$(gh api "repos/$R/pulls/$pr/reviews" --jq "[.[]|select(.user.login|test(\"$BOT\"))|select(.submitted_at>\"$start\")]|last|.state")
+    # sort_by: the newest review, whatever order the pages came in. A failed read is no verdict.
+    state=$(api_all "repos/$R/pulls/$pr/reviews" "[.[]|select(.user.login==\"$BOT\")|select(.submitted_at>\"$start\")]|sort_by(.submitted_at)|last|.state") \
+      || { echo "STOP $pr: could not read the reviews"; exit 1; }
   fi
-  inline=$(gh api "repos/$R/pulls/$pr/comments" --jq "[.[]|select(.created_at>\"$start\")]|length")
+  # A failed read is no 0: merging on it would skip every inline finding.
+  inline=$(api_all "repos/$R/pulls/$pr/comments" "[.[]|select(.created_at>\"$start\")]|length") \
+    || { echo "STOP $pr: could not read the review comments"; exit 1; }
   # A re-review with nothing to add is COMMENTED while the PR stays APPROVED.
   if [ "$state" = COMMENTED ] \
     && [ "$(gh pr view "$pr" -R "$R" --json reviewDecision --jq .reviewDecision)" = APPROVED ]; then

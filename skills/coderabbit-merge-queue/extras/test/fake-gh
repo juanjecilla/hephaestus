@@ -1,32 +1,43 @@
 #!/bin/bash
 # A stand-in for `gh` driven by JSON fixtures in $FAKE_DIR. Every call is logged to
-# $FAKE_DIR/log. `--json … -q FILTER` is answered by running FILTER over a fixture with jq:
+# $FAKE_DIR/log (and the GH_REPO it saw to $FAKE_DIR/gh-repo-env). `--json … -q FILTER` is answered by running FILTER over a fixture with jq:
 #   pr-N.json        what `gh pr view N --json …` sees
 #   checks-N.json    [{name, bucket, required}] for `gh pr checks N`; with checks-N.1.json,
 #                    checks-N.2.json… the k-th call reads the k-th file (the last one repeats)
 #   repo.json        what `gh repo view --json …` sees
-#   api/<path>.json  what `gh api <path>` returns, `/` in the path written as `_` (missing: [])
-# A file fail-<verb> (e.g. fail-merge) makes that verb exit 1. A file race-edit-N holding a branch
+#   api/<path>.json  what `gh api <path>` returns, `/` in the path written as `_` (missing: []);
+#                    api/<path>.p2.json, .p3.json… are its later pages, returned only with
+#                    --paginate, each run through the --jq filter on its own, as gh does
+# A file merge-delay holding N makes `pr merge` take N seconds and then append "merged" to order.
+# A file fail-<verb> (e.g. fail-merge) makes that verb exit 1; fail-api (every path) or fail-api-<path>
+# (`/` written as `_`) makes `gh api` exit 1 with output on stderr only, as a failed request does. While a file hold exists, every call waits.
+# A file race-edit-N holding a branch
 # makes `pr edit N` fail the way it does when GitHub retargeted N first, and sets that base.
 # A file on-comment-N.json replaces pr-N.json on the next `pr comment N` (a review that a
 # fresh request brings in). A `--watch` over a pending
 # check touches $FAKE_DIR/stalled, since the real one would block until it finishes.
 set -u
 echo "$*" >>"$FAKE_DIR/log"
-filter='.'; required=0; watch=0; args=()
+echo "${GH_REPO:-}" >>"$FAKE_DIR/gh-repo-env"
+filter='.'; required=0; watch=0; paginate=0; args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -q|--jq) filter="$2"; shift 2 ;;
     --json|--repo|-R|--body|--base|--comment|--interval) shift 2 ;;
     --required) required=1; shift ;;
     --watch) watch=1; shift ;;
+    --paginate) paginate=1; shift ;;
     --*) shift ;;
     *) args+=("$1"); shift ;;
   esac
 done
+while [ -e "$FAKE_DIR/hold" ]; do sleep 0.1; done
 if [ "${args[0]:-}" = api ]; then
+  { [ -e "$FAKE_DIR/fail-api" ] || [ -e "$FAKE_DIR/fail-api-$(tr / _ <<<"${args[1]}")" ]; } && { echo "gh: HTTP 502: Bad Gateway" >&2; exit 1; }
   f="$FAKE_DIR/api/$(tr / _ <<<"${args[1]}").json"
   if [ -e "$f" ]; then jq -r "$filter" "$f"; else jq -rn "[] | $filter"; fi
+  k=2
+  while [ "$paginate" = 1 ] && [ -e "${f%.json}.p$k.json" ]; do jq -r "$filter" "${f%.json}.p$k.json"; k=$((k + 1)); done
   exit 0
 fi
 cmd="${args[0]:-} ${args[1]:-}"; n="${args[2]:-}"
@@ -48,7 +59,10 @@ case "$cmd" in
     if [ "$watch" = 1 ] && jq -e 'any(.[]; .bucket == "pending")' <<<"$set_" >/dev/null; then touch "$FAKE_DIR/stalled"; fi
     jq -r "$filter" <<<"$set_" ;;
   "repo view") jq -r "$filter" "$FAKE_DIR/repo.json" ;;
-  "pr merge") touch "$FAKE_DIR/merged-$n" ;;
+  "pr merge")
+    # merge-delay: the merge takes that many seconds (pid in merge-pid), then appends "merged" to order.
+    if [ -e "$FAKE_DIR/merge-delay" ]; then echo "$$" >"$FAKE_DIR/merge-pid"; sleep "$(cat "$FAKE_DIR/merge-delay")"; fi
+    touch "$FAKE_DIR/merged-$n"; [ -e "$FAKE_DIR/merge-delay" ] && echo merged >>"$FAKE_DIR/order"; : ;;
   "pr comment") [ -e "$FAKE_DIR/on-comment-$n.json" ] && mv "$FAKE_DIR/on-comment-$n.json" "$FAKE_DIR/pr-$n.json"; : ;;
   "pr edit") jq '.baseRefName = "edited"' "$FAKE_DIR/pr-$n.json" >"$FAKE_DIR/.tmp" && mv "$FAKE_DIR/.tmp" "$FAKE_DIR/pr-$n.json" ;;
   *) : ;;  # comment, ready, update-branch, close: logged only
