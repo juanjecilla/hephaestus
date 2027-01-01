@@ -15,7 +15,9 @@ cycle do what the docs say, and is anything silently stuck?*
 1. **Read the contract first.** Find the repo's release doc (`docs/RELEASING.md`,
    an ADR on staged releases) and note the schedule, the gates, and which
    workflow does which step. Check against that, not against memory.
-2. **Collect facts**: `scripts/collect.sh [N]` from inside the repo. It prints
+2. **Collect facts**: run `<skill-dir>/scripts/collect.sh [N]` from inside the
+   audited repo, where `<skill-dir>` is the installed `release-train-check`
+   skill directory (the repo itself does not contain the script). It prints
    recent runs of the train, RC, promote, release and ramp workflows, the
    release issues, `release-blocker` items, PRs into `release/*`, back-merges,
    whether `main` is fully in `develop`, GitHub releases, and each live release
@@ -30,9 +32,10 @@ cycle do what the docs say, and is anything silently stuck?*
      deleted" notice (fine);
    - ramp: `Production <code> is now inProgress at <fraction>`;
    - RC: which store steps ran and which printed `skipped` / `not set`.
-4. **Cross-check the release issue markers** (`gh issue view N`): each stage
-   should read done/current/pending consistent with the dates, with a comment
-   from the release bot for every promotion. A marker that says "current" for a
+4. **Cross-check the release issue markers** (`gh issue view N --json body,comments`,
+   so the comment bodies are in the output): each stage should read
+   done/current/pending consistent with the dates, with a comment from the
+   release bot for every promotion. A marker that says "current" for a
    step that logged "skipped" is stale, say so.
 5. **Check outcomes, not only runs**: GitHub Release exists with the expected
    assets, back-merge PR merged, `git rev-list --count origin/develop..origin/main`
@@ -61,14 +64,18 @@ Separate the three clearly:
 - The RC workflow triggers on pushes to any branch that edits the workflow; those
   runs on `feat/*` branches fail with zero jobs. Filter to `release/*`,
   `hotfix/*` (the collector does).
-- A late scheduled cron (hours after the slot) is normal; check the run did not
+- A late scheduled cron is noise only if it still meets the deadline the release
+  doc states. Read that deadline first: a run that starts after it breaks the
+  contract, even when it did not cut twice. Either way, check the run did not
   cut twice.
 - "branch already deleted" in the tag job: expected.
 - A release issue marker that still says a store step is "current" when that
   store has no credentials: stale marker, not a failed run.
 
-## Filing follow-ups
+## Proposed follow-ups
 
-Anything found and not fixed in the session becomes an issue. If the repo is
+The audit changes nothing, so it does not file issues. List each unresolved
+problem in the report as a proposed follow-up (a title and a one-line reason).
+Create an issue only after the user approves that specific one. If the repo is
 public, describe the engineering gap only: no project refs, no key names beyond
 what the public workflows already show, no owner-setup checklists.
