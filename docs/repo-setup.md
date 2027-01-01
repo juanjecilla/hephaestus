@@ -10,6 +10,8 @@ In the GitHub app settings for the account that owns this repository, enable Sou
 
 Create a branch ruleset on `main` that requires the passing `CodeRabbit` status check and resolved review conversations before merge. GitHub enforces only those two requirements. A bot review does not count toward `required_approving_review_count`, which stays `0`, so GitHub does not require a CodeRabbit approval. The merge queue merges on a CodeRabbit `APPROVED` review. When CodeRabbit's last review only commented, it merges on a PR-wide `APPROVED` review decision instead, which a human approval can set once `required_approving_review_count` is at least 1. In that case the queue merges without a CodeRabbit approval.
 
+The silent-review path is a second case. When CodeRabbit completes a review without submitting one (a re-review that finds nothing new posts no review object), the queue reads the PR-wide `reviewDecision` directly and does not check whether CodeRabbit's last review was `COMMENTED`. The same zero-inline-comments check still applies: any inline comment created since the queue started blocks the merge.
+
 Placeholders to replace: `OWNER` (the account that owns the repo), `REPO` (`hephaestus`), and `APP_ID` (the numeric id of the CodeRabbit GitHub app; look it up with `gh api /apps/coderabbitai --jq .id`). Do not guess the id.
 
 ```bash
