@@ -4,7 +4,7 @@ Created because `skills/coderabbit-merge-queue/GLOSSARY.md` does not exist on `o
 
 **Policy**: planned: the committed, per-repository file `.merge-queue/config.yml`. It would hold the required checks, the preflight checks, the round cap, the bot policy, the login allow-list and the protected paths. Not yet implemented: the file is not in the repository and the queue scripts do not load it. Distinct from the machine-local Profile.
 
-**Round**: one CodeRabbit review that carries findings on a PR. The queue currently selects only reviews submitted after the current review request. Planned: count rounds for the PR's whole lifetime, using only reviews that carry a Run ID.
+**Round**: one CodeRabbit review that carries findings on a PR. `queue.sh` selects only reviews submitted after the PR's `start` timestamp, which it records just before it marks the PR ready and requests review. `extras/nextpr.sh` takes its `since` one minute before its request, and `extras/fullreview.sh` selects reviews after the `since` it is given, so a review submitted in that minute can be counted there. Planned: count rounds for the PR's whole lifetime, using only reviews that carry a Run ID.
 
 **Strike**: a Stop that repeats a Family after a claimed fix. A Fix run that ends ready-to-restart with no change counts as a Strike too.
 

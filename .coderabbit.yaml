@@ -4,7 +4,7 @@ language: en-US
 early_access: false
 reviews:
   profile: chill
-  # The merge queue merges only on a CodeRabbit APPROVED review, so CodeRabbit must be allowed to approve once its threads are resolved.
+  # The merge queue merges on a CodeRabbit APPROVED review, or on a COMMENTED one when the PR-wide decision is APPROVED and no inline comment is new. That PR-wide approval need not come from CodeRabbit. auto_approvals lets CodeRabbit approve once its threads are resolved.
   auto_approvals:
     enabled: true
   # An errored review fails the required CodeRabbit check instead of passing it (schema default: false).
