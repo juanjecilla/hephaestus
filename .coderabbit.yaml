@@ -1,0 +1,42 @@
+# CodeRabbit configuration for hephaestus.
+# Owner steps that pair with this file (Sourcery, the main ruleset) are in docs/repo-setup.md.
+language: en-US
+early_access: false
+reviews:
+  profile: chill
+  # queue.sh merges on a CodeRabbit APPROVED review, or on a COMMENTED one when the PR-wide decision is APPROVED, and only when the first page of comments, read once when its check runs, shows no inline comment created since the PR was marked ready. That check covers only that page at that moment: a comment beyond it, or posted while it waits for required checks, is not caught (see docs/repo-setup.md). That PR-wide approval need not come from CodeRabbit.
+  # extras/fullqueue.sh runs extras/fullreview.sh, which merges on the PR-wide APPROVED decision without counting new inline comments (#30). See docs/repo-setup.md.
+  # auto_approvals lets CodeRabbit approve once its threads are resolved.
+  auto_approvals:
+    enabled: true
+  # An errored review fails the required CodeRabbit check instead of passing it (schema default: false).
+  fail_commit_status: true
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+      - "feat/.*"
+  path_filters:
+    - "!**/*.lock"
+    - "!**/package-lock.json"
+    - "!**/pnpm-lock.yaml"
+    - "!**/yarn.lock"
+    - "!**/Cargo.lock"
+    - "!**/gradle.lockfile"
+  path_instructions:
+    - path: "**/*.sh"
+      instructions: "POSIX/bash safety: quoting, set -euo pipefail where intended, NUL-delimited git path reads (-z), gh api list calls need --paginate, never treat a failed read as empty, re-read live state before acting; never print tokens."
+    - path: "**/bin/*"
+      instructions: "POSIX/bash safety: quoting, set -euo pipefail where intended, NUL-delimited git path reads (-z), gh api list calls need --paginate, never treat a failed read as empty, re-read live state before acting; never print tokens."
+    - path: "**/adapters/**"
+      instructions: "Headless agent adapters: no permission-bypass flags, explicit tool allow-list, no network tools, no secrets in env."
+    - path: "skills/**/SKILL.md"
+      instructions: "Skills are portable markdown: no repo- or machine-specific names, no infra references; claims must match the scripts."
+    - path: "**/test/**"
+      instructions: "Tests must fail if the behaviour they pin is removed."
+chat:
+  auto_reply: true
