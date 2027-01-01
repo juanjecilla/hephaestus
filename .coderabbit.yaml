@@ -5,6 +5,9 @@ early_access: false
 reviews:
   profile: chill
   request_changes_workflow: true
+  # The merge queue merges only on a CodeRabbit APPROVED review, so CodeRabbit must be allowed to approve once its threads are resolved.
+  auto_approvals:
+    enabled: true
   high_level_summary: true
   poem: false
   collapse_walkthrough: true
