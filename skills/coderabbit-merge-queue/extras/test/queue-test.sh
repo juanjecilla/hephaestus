@@ -235,6 +235,32 @@ printf '#!/bin/bash\necho "STOP $1: review state=CHANGES_REQUESTED"; kill -KILL 
 expect_has "a worker that printed its STOP before dying keeps that STOP" "$(cat "$FAKE_DIR/last-exit" 2>/dev/null)" "stop=STOP 93: review state=CHANGES_REQUESTED"
 expect "and gets no fallback line" "$(grep -c 'worker died' "$FAKE_DIR/out")" "0"
 
+# The record is what mq start, status.sh and the adapter read: one that cannot be written stops the
+# queue before any gh call, and a final one that fails sends no normal notification.
+setup; pr 66 APPROVED develop
+QUEUE_EXIT_FILE="$FAKE_DIR/missing/last-exit" QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' \
+  BASE_BRANCH=develop "$X/fullqueue.sh" base:66 >"$FAKE_DIR/out" 2>&1; rc=$?
+expect "a running record that cannot be written stops the queue" "$rc" "1"
+expect "before any gh call" "$(cat "$FAKE_DIR/log" 2>/dev/null | wc -l | tr -d ' ')" "0"
+expect_has "and says why" "$(cat "$FAKE_DIR/out")" "cannot be written"
+expect_none "with no notification" "$FAKE_DIR/notified"
+setup; fq="$(mktemp -d)"; TMPS+=("$fq"); cp "$X"/*.sh "$fq/"; mkdir "$FAKE_DIR/rec"
+printf '#!/bin/bash
+rm -rf "$(dirname "$QUEUE_EXIT_FILE")"; echo "merged $1"
+' >"$fq/chain.sh"
+QUEUE_EXIT_FILE="$FAKE_DIR/rec/last-exit" QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' \
+  REPO=o/r BASE_BRANCH=develop "$fq/fullqueue.sh" 67 >"$FAKE_DIR/out" 2>&1; rc=$?
+expect "a final record that cannot be written fails the queue" "$rc" "1"
+expect_has "and says so" "$(cat "$FAKE_DIR/out")" "could not be written (status=done"
+expect_none "instead of a normal notification" "$FAKE_DIR/notified"
+setup; mkdir "$FAKE_DIR/rec"
+printf '#!/bin/bash\nchmod 555 "$(dirname "$QUEUE_EXIT_FILE")"; echo "merged $1"\n' >"$fq/chain.sh"
+QUEUE_EXIT_FILE="$FAKE_DIR/rec/last-exit" QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' \
+  REPO=o/r BASE_BRANCH=develop "$fq/fullqueue.sh" 68 >"$FAKE_DIR/out" 2>&1; rc=$?
+chmod 755 "$FAKE_DIR/rec"
+expect "a final record refused by a read-only directory fails the queue too" "$rc $(cat "$FAKE_DIR/notified" 2>/dev/null)" "1 "
+expect_has "and leaves the running record whole, for the watchdog's DIED" "$(cat "$FAKE_DIR/rec/last-exit" 2>/dev/null)" "status=running"
+
 setup; pr 63 APPROVED APPROVED feat/x; touch "$FAKE_DIR/fail-edit"
 QUEUE_NOTIFY_CMD='printf %s "$1" >"$FAKE_DIR/notified"' BASE_BRANCH=develop "$X/fullqueue.sh" base:63 >/dev/null 2>&1
 expect_has "a stop runs the notify hook with the STOP line" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "STOP 63: could not retarget onto develop"
@@ -754,7 +780,6 @@ mq_setup; conflict_repo
 export REPO_DIR="$FAKE_DIR/main" MQ_WORKTREE="$FAKE_DIR/abort-wt"
 "${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$MQ_WORKTREE" origin/side
 "${G[@]}" -C "$MQ_WORKTREE" merge -q origin/develop >/dev/null 2>&1
-echo keep >"$MQ_WORKTREE/untracked.txt"
 real_git="$(command -v git)"
 printf '#!/bin/bash\nfor a in "$@"; do [ "$a" = --abort ] && { echo "error: simulated abort refusal" >&2; exit 128; }; done\nexec %q "$@"\n' "$real_git" >"$FAKE_DIR/bin/git"
 chmod +x "$FAKE_DIR/bin/git"
@@ -766,7 +791,6 @@ expect "the merge is still in progress" "$(test -e "$("${G[@]}" -C "$MQ_WORKTREE
 expect_has "with its conflict markers in place (no reset)" "$(cat "$MQ_WORKTREE/f")" "<<<<<<<"
 saved="$(find "$STATE_DIR/interrupted" -name diff.patch 2>/dev/null | head -1)"
 expect_has "the backup is kept" "$(cat "$saved" 2>/dev/null)" "+<<<<<<<"
-expect "with the untracked file's contents" "$(cat "$(dirname "$saved")/untracked-files/untracked.txt" 2>/dev/null)" "keep"
 expect_has "and the abort's stderr" "$(cat "$(dirname "$saved")/abort.err" 2>/dev/null)" "simulated abort refusal"
 unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
 
@@ -794,6 +818,179 @@ expect "the abort git refused starts no run" "$(claude_calls)" "0"
 expect_has "and blocks, naming the abort" "$(grep '^BLOCKED' "$STATE_DIR/state.md")" "aborting MERGE_HEAD failed"
 expect "with the index left as it was (no reset)" "$("${G[@]}" -C "$MQ_WORKTREE" diff --cached --name-only -- h)" "h"
 unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+
+echo "adapter: worktree recovery, row by row (docs/adr/0002 \"Worktree recovery\")"
+# recovery_repo: origin/develop changes f and adds a/b; side changes f; topic changes f, then adds
+# a file a (where develop has a directory) and h. g is never touched, for an autostash.
+recovery_repo() {
+  G=(git -c user.email=t@t -c user.name=t -c commit.gpgsign=false -c init.defaultBranch=develop)
+  "${G[@]}" init -q --bare "$FAKE_DIR/origin.git"
+  "${G[@]}" clone -q "$FAKE_DIR/origin.git" "$FAKE_DIR/main" 2>/dev/null
+  ( cd "$FAKE_DIR/main" && echo base >f && echo g >g && "${G[@]}" add f g && "${G[@]}" commit -qm base \
+    && "${G[@]}" push -q origin HEAD:develop \
+    && "${G[@]}" checkout -qb side && echo side >f && "${G[@]}" commit -qam side && "${G[@]}" push -q origin side \
+    && "${G[@]}" checkout -q develop && "${G[@]}" checkout -qb topic && echo side >f && "${G[@]}" commit -qam side \
+    && echo file-a >a && echo tracked-h >h && "${G[@]}" add a h && "${G[@]}" commit -qm a && "${G[@]}" push -q origin topic \
+    && "${G[@]}" checkout -q develop && echo other >f && mkdir a && echo x >a/b && "${G[@]}" add f a/b \
+    && "${G[@]}" commit -qm other && "${G[@]}" push -q origin develop )
+}
+# a person's worktree at REF, in W
+person_wt() { W="$FAKE_DIR/rwt"; export MQ_WORKTREE="$W"; "${G[@]}" -C "$REPO_DIR" worktree add -q --detach "$W" "$1"; }
+git_path() { "${G[@]}" -C "$W" rev-parse --path-format=absolute --git-path "$1"; }
+exclude() { local e; e="$(git_path info/exclude)"; mkdir -p "$(dirname "$e")"; printf '%s\n' "$@" >>"$e"; }
+in_progress() { [ -e "$(git_path "$1")" ] && echo yes || echo no; }
+saved() { cat "$SAVED/$1" 2>/dev/null; }
+
+setup_clean() { person_wt origin/side; }
+check_clean() { expect_none "clean: nothing saved" "$STATE_DIR/interrupted"; }
+
+setup_edits_person() { person_wt origin/side; echo dirty >"$W/f"; echo mine >"$W/n.txt"; }
+check_edits_person() {
+  expect "edits_person: the edits are untouched" "$(cat "$W/f" "$W/n.txt" | tr '\n' ' ')" "dirty mine "
+  expect_none "edits_person: nothing saved" "$STATE_DIR/interrupted"
+}
+
+setup_edits_own() { echo dirty >"$W/f"; echo new >"$W/n.txt"; }
+check_edits_own() {
+  expect_has "edits_own: the edit is saved" "$(saved diff.patch)" "+dirty"
+  expect "edits_own: and the untracked file's contents" "$(saved untracked-files/n.txt)" "new"
+  expect "edits_own: the worktree is clean" "$(git -C "$W" status --porcelain --untracked-files=all)" ""
+}
+
+setup_ignored_own() { rm "$W/f"; mkdir "$W/f"; echo important >"$W/f/important"; exclude f; }
+check_ignored_own() {
+  expect "ignored_own: the ignored directory at a tracked path is saved" "$(saved head-paths/f/important)" "important"
+  expect "ignored_own: HEAD's f is back" "$(cat "$W/f" 2>/dev/null)" "other"
+}
+
+setup_merge_untracked_person() { person_wt origin/side; "${G[@]}" -C "$W" merge -q origin/develop >/dev/null 2>&1; echo keep >"$W/u.txt"; }
+check_merge_untracked_person() {
+  expect "merge_untracked_person: the merge is untouched" "$(in_progress MERGE_HEAD) $(cat "$W/u.txt")" "yes keep"
+  expect_has "merge_untracked_person: with its conflict markers" "$(cat "$W/f")" "<<<<<<<"
+  expect_none "merge_untracked_person: nothing saved" "$STATE_DIR/interrupted"
+}
+
+setup_unreadable_target() {
+  person_wt origin/topic; "${G[@]}" -C "$W" rebase origin/develop >/dev/null 2>&1
+  echo nonsense >"$(git_path rebase-merge)/orig-head"
+}
+check_unreadable_target() {
+  expect "unreadable_target: the rebase is untouched" "$(in_progress rebase-merge)" "yes"
+  expect_none "unreadable_target: nothing saved" "$STATE_DIR/interrupted"
+}
+
+setup_merge() { person_wt origin/side; "${G[@]}" -C "$W" merge -q origin/develop >/dev/null 2>&1; }
+check_merge() {
+  expect "merge: aborted" "$(in_progress MERGE_HEAD)" "no"
+  expect_has "merge: its diff saved first" "$(saved diff.patch)" "+<<<<<<<"
+}
+
+setup_cherry_pick() { person_wt origin/side; "${G[@]}" -C "$W" cherry-pick origin/develop >/dev/null 2>&1; }
+check_cherry_pick() {
+  expect "cherry_pick: aborted, the run on the base" "$(in_progress CHERRY_PICK_HEAD) $(cat "$W/f")" "no other"
+  expect_has "cherry_pick: its diff saved first" "$(saved diff.patch)" "+<<<<<<<"
+}
+
+setup_rebase_ignored() {
+  person_wt origin/topic; "${G[@]}" -C "$W" rebase origin/develop >/dev/null 2>&1
+  exclude h; echo precious >"$W/h"
+}
+check_rebase_ignored() {
+  expect "rebase_ignored: the ignored h the abort writes over is saved" "$(saved head-paths/h)" "precious"
+  expect "rebase_ignored: aborted" "$(in_progress rebase-merge)" "no"
+}
+
+# HEAD (develop's tip, mid-rebase) tracks the file a/b, the original tip the file a. An ignored
+# directory at a/b and an ignored a/sibling: the abort removes the directory a to write the file a.
+setup_overlap() {
+  person_wt origin/topic; "${G[@]}" -C "$W" rebase origin/develop >/dev/null 2>&1
+  rm "$W/a/b"; mkdir "$W/a/b"; echo in-b >"$W/a/b/inner"; echo sib >"$W/a/sibling"; exclude a/b/ a/sibling
+}
+check_overlap() {
+  expect "overlap: the sibling the abort removes is saved, with its contents" "$(saved head-paths/a/sibling)" "sib"
+  expect "overlap: and what sat at a/b" "$(saved head-paths/a/b/inner)" "in-b"
+  expect "overlap: listed once, as the outer path" "$(saved head-paths.list | tr '\n' ' ')" "a "
+  expect "overlap: aborted, and the run on the base" "$(in_progress rebase-merge) $(cat "$W/a/b" 2>/dev/null)" "no x"
+}
+
+setup_autostash_merge() {
+  person_wt origin/side; echo dirty >>"$W/g"
+  "${G[@]}" -C "$W" merge -q --autostash origin/develop >/dev/null 2>&1
+}
+check_autostash_merge() {
+  expect "autostash_merge: the merge and its autostash are untouched" "$(in_progress MERGE_HEAD) $(in_progress MERGE_AUTOSTASH)" "yes yes"
+  expect_none "autostash_merge: nothing saved" "$STATE_DIR/interrupted"
+  expect "autostash_merge: nothing pushed onto the shared stash list" "$("${G[@]}" -C "$W" stash list | wc -l | tr -d ' ')" "0"
+}
+
+setup_autostash_rebase() {
+  person_wt origin/topic; echo dirty >>"$W/g"
+  "${G[@]}" -C "$W" -c rebase.autoStash=true rebase origin/develop >/dev/null 2>&1
+}
+check_autostash_rebase() {
+  expect "autostash_rebase: the rebase and its autostash are untouched" "$(in_progress rebase-merge) $(in_progress rebase-merge/autostash)" "yes yes"
+  expect_none "autostash_rebase: nothing saved" "$STATE_DIR/interrupted"
+}
+
+setup_abort_fails() {
+  person_wt origin/side; "${G[@]}" -C "$W" merge -q origin/develop >/dev/null 2>&1
+  printf '#!/bin/bash\nfor a in "$@"; do [ "$a" = --abort ] && { echo "error: simulated abort refusal" >&2; exit 128; }; done\nexec %q "$@"\n' \
+    "$(command -v git)" >"$FAKE_DIR/bin/git"; chmod +x "$FAKE_DIR/bin/git"
+}
+check_abort_fails() {
+  rm -f "$FAKE_DIR/bin/git"
+  expect "abort_fails: the merge is still there" "$(in_progress MERGE_HEAD)" "yes"
+  expect_has "abort_fails: not reset" "$(cat "$W/f")" "<<<<<<<"
+  expect_has "abort_fails: the save is kept" "$(saved diff.patch)" "+<<<<<<<"
+  expect_has "abort_fails: with the abort's stderr" "$(saved abort.err)" "simulated abort refusal"
+}
+
+setup_save_fails() {
+  person_wt origin/side; "${G[@]}" -C "$W" merge -q origin/develop >/dev/null 2>&1
+  : >"$STATE_DIR/interrupted"   # a file where the save directory goes
+}
+# save-fails expects a mkdir error on stderr; every row asserts on state.md and the worktree instead
+stop_event_quiet() { stop_event "$@" 2>/dev/null; }
+check_save_fails() {
+  expect "save_fails: the merge is still there, not reset" "$(in_progress MERGE_HEAD) $(grep -c '<<<<<<<' "$W/f")" "yes 1"
+  rm -f "$STATE_DIR/interrupted"
+}
+
+# name | worktree | runs | BLOCKED says (- for no BLOCKED); in the ADR's order
+RECOVERY_ROWS=(
+  "autostash_merge|person|0|MERGE_AUTOSTASH"
+  "autostash_rebase|person|0|rebase-merge/autostash"
+  "clean|person|1|-"
+  "edits_person|person|0|not the adapter's own worktree"
+  "edits_own|own|1|-"
+  "ignored_own|own|1|-"
+  "merge_untracked_person|person|0|and untracked files"
+  "unreadable_target|person|0|rebase-merge/orig-head names no commit"
+  "merge|person|1|-"
+  "cherry_pick|person|1|-"
+  "rebase_ignored|person|1|-"
+  "overlap|person|1|-"
+  "save_fails|person|0|could not be saved"
+  "abort_fails|person|0|simulated abort refusal"
+)
+for row in "${RECOVERY_ROWS[@]}"; do
+  IFS='|' read -r name kind runs says <<<"$row"
+  mq_setup; recovery_repo
+  export REPO_DIR="$FAKE_DIR/main"; unset MQ_WORKTREE WORKTREE; OLD_HOME="$HOME"
+  before=0
+  if [ "$kind" = own ]; then
+    export HOME="$FAKE_DIR/home"; W="$HOME/.cache/mq/worktrees/mq-test"
+    stop_event "STOP 40: CI failing" "40"; before="$(claude_calls)"
+  fi
+  "setup_$name"
+  stop_event_quiet "STOP 41: CI failing" "41"
+  expect "$name: runs" "$(($(claude_calls) - before))" "$runs"
+  if [ "$says" = - ]; then expect "$name: nothing BLOCKED" "$(grep -c '^BLOCKED' "$STATE_DIR/state.md")" "0"
+  else expect_has "$name: BLOCKED says why" "$(grep '^BLOCKED' "$STATE_DIR/state.md" | tail -1)" "$says"; fi
+  SAVED="$(find "$STATE_DIR/interrupted" -name status 2>/dev/null | head -1)"; SAVED="${SAVED%/status}"; SAVED="${SAVED:-/nonexistent}"
+  "check_$name"
+  export HOME="$OLD_HOME"; unset REPO_DIR; export MQ_WORKTREE="$FAKE_DIR/wt"
+done
 
 echo "adapter: claude must be new enough to keep ambient settings out"
 mq_setup; export FAKE_CLAUDE_VERSION=2.1.200
@@ -1076,6 +1273,27 @@ kill -KILL "$qpid"
 wait_for "$FAKE_DIR/notified" "DIED" >/dev/null
 expect_has "the watchdog notifies DIED only once the dead queue's worker is gone" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "gone DIED"
 expect_has "and state.md says the group was reaped" "$(cat "$STATE_DIR/state.md")" "reaped: queue group $qpid is empty"
+kill "$worker" 2>/dev/null
+
+echo "mq: the watchdog's DIED goes to the dead queue's hook, even if a start replaces it"
+mq_setup; skill_copy; c="$SKILL_COPY"; worker_queue "$c"
+# A start that takes the lock the moment the watchdog releases it writes its own notify.cmd: model
+# that by swapping the hook inside release_lock, once armed.
+cat >>"$c/bin/mqlib.sh" <<'LIB'
+eval "orig_$(declare -f release_lock)"
+release_lock() {
+  orig_release_lock "$@"; local rc=$?
+  [ -e "$FAKE_DIR/swap-armed" ] && printf 'echo "new $1" >"%s/notified"' "$FAKE_DIR" >"$STATE/notify.cmd"
+  return $rc
+}
+LIB
+"$c/bin/mq" start mq-test 5 >/dev/null 2>&1
+qpid="$(sed -n 's/^pid=//p' "$STATE_DIR/last-exit")"
+wait_for "$FAKE_DIR/worker-pid" "" >/dev/null; worker="$(cat "$FAKE_DIR/worker-pid")"
+printf 'echo "old $1" >"%s/notified"\n' "$FAKE_DIR" >"$STATE_DIR/notify.cmd"
+touch "$FAKE_DIR/swap-armed"; kill -KILL "$qpid"
+wait_for "$FAKE_DIR/notified" "DIED" >/dev/null
+expect_has "the DIED runs the hook read under the lock" "$(cat "$FAKE_DIR/notified" 2>/dev/null)" "old DIED"
 kill "$worker" 2>/dev/null
 
 echo "mq start: a replacement waits until the dead queue's workers are stopped"

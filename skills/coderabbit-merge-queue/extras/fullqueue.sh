@@ -20,7 +20,11 @@ EXIT_FILE="${QUEUE_EXIT_FILE:-$D/last-exit}"
 # process's start time, normalized as status.sh and mqlib.sh's proc_start read it: a pid that
 # shows another start time later (reused, after a reboot) is not this queue and is never signalled.
 started="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')"
-printf 'status=running\npid=%s\nstarted=%s\nat=%s\n' "$$" "$started" "$(date -u +%FT%TZ)" >"$EXIT_FILE"
+# A record that cannot be written leaves `mq start` and status.sh blind: stop before any gh call.
+if ! printf 'status=running\npid=%s\nstarted=%s\nat=%s\n' "$$" "$started" "$(date -u +%FT%TZ)" >"$EXIT_FILE"; then
+  echo "refusing to start: the queue record $EXIT_FILE cannot be written" >&2
+  exit 1
+fi
 R="${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
 BASE="${BASE_BRANCH:-$(gh repo view "$R" --json defaultBranchRef -q .defaultBranchRef.name)}"
 # Every gh call below, and the ones chain.sh/nextpr.sh/fullreview.sh make, goes to R.
@@ -29,9 +33,21 @@ steps=("$@")
 LOG="$(mktemp)"; trap 'rm -f "$LOG"' EXIT
 set -o pipefail
 say() { echo "$*" | tee -a "$LOG"; }
+# A final record that cannot be written sends no notification: the hook's run would read a record
+# that does not back the message and find it stale. The queue exits 1 with the reason on stderr
+# instead. The record is written to a temporary file beside it and renamed over it, so a failed
+# write (a read-only directory, a full disk) leaves the `running` record whole, and under mq the
+# watchdog then sees its pid gone and reports DIED. Only a state directory that vanished leaves no
+# record: then the exit code and stderr are all that remain (a tracked background queue still
+# wakes its session on the exit).
 record_exit() { # status remaining
-  printf 'status=%s\npid=%s\nat=%s\nstop=%s\nremaining=%s\n' "$1" "$$" "$(date -u +%FT%TZ)" \
-    "$(grep '^STOP' "$LOG" | tail -1)" "$2" >"$EXIT_FILE"
+  local tmp="$EXIT_FILE.$$.tmp"
+  if ! { printf 'status=%s\npid=%s\nat=%s\nstop=%s\nremaining=%s\n' "$1" "$$" "$(date -u +%FT%TZ)" \
+    "$(grep '^STOP' "$LOG" | tail -1)" "$2" >"$tmp" && mv -f "$tmp" "$EXIT_FILE"; }; then
+    rm -f "$tmp" 2>/dev/null
+    echo "the queue record $EXIT_FILE could not be written (status=$1, remaining: ${2:-none}); no notification was sent" >&2
+    exit 1
+  fi
   notify "$1" "$2"
 }
 # A detached queue fires no task notification, so tell the person ourselves.

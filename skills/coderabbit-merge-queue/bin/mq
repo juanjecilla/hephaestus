@@ -291,10 +291,13 @@ cmd_watch() {
         notify_user "Merge queue $PROFILE: the queue (pid $pid) died and processes in its group would not stop; no run was started. Stop them, then mq start $PROFILE <steps>"
         exit 0
       fi
-      local msg="DIED: the $PROFILE queue (pid $pid) stopped without a record; see $STATE/queue.log"
+      local msg="DIED: the $PROFILE queue (pid $pid) stopped without a record; see $STATE/queue.log" hook
       printf '\n## %s died: pid %s\n' "$(stamp)" "$pid" >>"$STATE/state.md"
+      # The dead queue's hook, read under the lock: a start that takes the lock next writes its own
+      # notify.cmd, and this DIED belongs to the adapter of the queue that died.
+      hook="$(cat "$STATE/notify.cmd" 2>/dev/null)"
       release_lock
-      bash -c "$(cat "$STATE/notify.cmd")" _ "$msg" >/dev/null 2>&1 || true
+      bash -c "$hook" _ "$msg" >/dev/null 2>&1 || true
       exit 0
     fi
   done

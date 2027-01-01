@@ -168,10 +168,11 @@ own_checkout() {
 # What an earlier run left in the worktree, before the checkout. An unfinished merge, cherry-pick,
 # revert or rebase, or unmerged paths (needs-advice on a conflict, a timeout) would fail every
 # later checkout; plain uncommitted edits or new files would ride along onto the next PR's branch.
-#   - An unfinished operation, in any worktree: save, abort it, reset the tracked files.
-#   - Uncommitted edits and untracked files in the adapter's own worktree: save, reset, clean.
-#   - The same in a worktree named by MQ_WORKTREE or WORKTREE: BLOCKED, naming the files, with
-#     nothing saved or discarded, since it may be a person's work.
+# Recovery is one planner and one executor, driven by the table in docs/adr/0002 ("Worktree
+# recovery"): recovery_plan only reads and decides every refusal it can before anything is
+# written; recover_worktree then saves, aborts, resets and cleans in that order, and stops (BLOCKED)
+# at the first step that fails. The rule: when recovery cannot prove nothing is lost, it blocks the
+# event and leaves the worktree as it was.
 # The save goes to $STATE/interrupted/<time>/: branch, status, diff.patch against HEAD, index.patch
 # for the staged changes (a staged change whose working file was put back to HEAD is in no diff
 # against HEAD), the untracked list and a copy of each untracked file under untracked-files/, and
@@ -179,35 +180,21 @@ own_checkout() {
 # tree lacks or holds as another type (the list in head-paths.list): a directory or a file at that
 # path, or a file at one of its parents. The targets are HEAD and what an abort goes back to: the
 # branch tip a rebase started from (rebase-*/orig-head) and the tip a cherry-pick or revert
-# sequence started from (sequencer/head). A rebase stopped before the commit that adds h has no h
-# at HEAD, but its abort writes the original tip's h over an ignored local one. The abort or the
-# reset removes such an obstruction to write the tracked copy, and an ignored one is in no other
-# list. Other ignored files (build output) are never written and stay.
-# A failed save, an unreadable restore target, or an abort that fails (its stderr goes to
-# abort.err), returns before anything is aborted or reset, so the event is BLOCKED with the
-# worktree as it was. Nothing uses git stash, which the
-# worktree shares with the main checkout. COPY_FILES are the adapter's own copies: never dirt.
+# sequence started from (sequencer/head). An obstruction inside another one is not copied twice:
+# the outer one is copied whole, descendants included. Other ignored files (build output) are never
+# written and stay. Nothing uses git stash, which the worktree shares with the main checkout.
+# COPY_FILES are the adapter's own copies: never dirt.
 recover_worktree() {
-  local op ops="" p dir err what f ex=(.)
+  local op dir err f ex=(.)
   for f in ${COPY_FILES:-}; do ex+=(":(exclude)$f"); done
-  for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-    p="$(git -C "$WT" rev-parse --git-path "$op" 2>/dev/null)" || continue
-    case "$p" in /*) ;; *) p="$WT/$p" ;; esac
-    [ -e "$p" ] && ops="$ops $op"
-  done
-  [ -n "$(git -C "$WT" ls-files -u 2>/dev/null)" ] && ops="$ops unmerged-paths"
-  ops="${ops# }"
-  if [ -z "$ops" ]; then
-    wt_clean "${ex[@]}" && return 0
-    own_worktree || { not_ours "${ex[@]}"; return 1; }
-    what="uncommitted changes"
-  else
-    what="an unfinished operation ($ops)"
-  fi
+  recovery_plan "${ex[@]}"
+  case "$PLAN" in
+    proceed) return 0 ;;
+    block) echo "$REASON"; return 1 ;;
+  esac
   dir="$STATE/interrupted/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  restore_targets || { echo "$WT has $what, but what its abort would restore could not be read ($RESTORE_ERR); nothing was aborted or reset"; return 1; }
-  save_worktree "$dir" "${ex[@]}" || { echo "$WT has $what that could not be saved to $dir; nothing was reset"; return 1; }
-  for op in $ops; do
+  save_worktree "$dir" "${ex[@]}" || { echo "$WT has $WHAT that could not be saved to $dir; nothing was aborted or reset"; return 1; }
+  for op in $OPS; do
     case "$op" in
       MERGE_HEAD) err="$(git -C "$WT" merge --abort 2>&1)" ;;
       CHERRY_PICK_HEAD) err="$(git -C "$WT" cherry-pick --abort 2>&1)" ;;
@@ -225,10 +212,49 @@ recover_worktree() {
     err="$(git -C "$WT" clean -fdq -- "${ex[@]}" 2>&1)" || { echo "git clean in $WT failed after saving to $dir: $err"; return 1; }
   fi
   printf '\n## %s worktree recovered\n\nRECOVERED: %s held %s from an earlier run; saved to %s (branch, status, diff.patch, index.patch, untracked list and untracked-files/, head-paths/), then %s.\n' \
-    "$(stamp)" "$WT" "$what" "$dir" "$([ -n "$ops" ] && echo "aborted and the tracked files reset" || echo "reset and cleaned")" >>"$STATE_MD"
-  notify_user "Merge queue $PROFILE: the worktree held $what from an earlier run; saved to $dir and reset"
-  # Untracked files the reset kept in a worktree that is not ours still ride along: BLOCKED.
+    "$(stamp)" "$WT" "$WHAT" "$dir" "$([ -n "$OPS" ] && echo "aborted and the tracked files reset" || echo "reset and cleaned")" >>"$STATE_MD"
+  notify_user "Merge queue $PROFILE: the worktree held $WHAT from an earlier run; saved to $dir and reset"
+  # A safety net: the plan already refused untracked files in a worktree that is not ours.
   wt_clean "${ex[@]}" || { not_ours "${ex[@]}"; return 1; }
+}
+# recovery_plan PATHSPEC…: reads the worktree and sets PLAN (proceed, block, save-reset-clean,
+# save-abort-reset), OPS (the operations to abort), WHAT (for the messages), REASON (for a block),
+# RESTORE_TARGETS and OBSTRUCTIONS (what the save copies under head-paths/). Writes nothing. The
+# order of the checks is the order of the rows in docs/adr/0002 "Worktree recovery".
+recovery_plan() {
+  local op p a sha
+  PLAN=block; OPS=""; WHAT=""; REASON=""; OBSTRUCTIONS=()
+  # An autostash: an abort re-applies it (or, on a conflict, pushes it onto the stash list the
+  # worktree shares with the main checkout) and the reset right after discards what it re-applied.
+  for a in MERGE_AUTOSTASH rebase-merge/autostash rebase-apply/autostash; do
+    p="$(git -C "$WT" rev-parse --path-format=absolute --git-path "$a" 2>/dev/null)" \
+      || { REASON="$WT: git rev-parse --git-path failed; nothing was aborted or reset"; return; }
+    [ -e "$p" ] || continue
+    sha="$(head -c 40 "$p" 2>/dev/null)"
+    REASON="$WT holds an autostash ($a ${sha:-unreadable}) from an unfinished operation: an abort would re-apply it and the reset would discard it, so nothing was aborted or reset; finish or abort the operation by hand (its abort re-applies the stash), then retry"
+    return
+  done
+  for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    p="$(git -C "$WT" rev-parse --path-format=absolute --git-path "$op" 2>/dev/null)" || continue
+    [ -e "$p" ] && OPS="$OPS $op"
+  done
+  [ -n "$(git -C "$WT" ls-files -u 2>/dev/null)" ] && OPS="$OPS unmerged-paths"
+  OPS="${OPS# }"
+  if [ -z "$OPS" ]; then
+    wt_clean "$@" && { PLAN=proceed; return; }
+    own_worktree || { REASON="$(not_ours "$@")"; return; }
+    WHAT="uncommitted changes"; PLAN=save-reset-clean
+  else
+    WHAT="an unfinished operation ($OPS)"; PLAN=save-abort-reset
+    # Untracked files survive the abort and the reset, and in a person's worktree nothing cleans
+    # them: the run would block after the abort anyway. Refuse before it instead.
+    if ! own_worktree && [ -n "$(git -C "$WT" ls-files --others --exclude-standard -- "$@" 2>/dev/null)" ]; then
+      PLAN=block; REASON="$WT has $WHAT and untracked files, and is not the adapter's own worktree (MQ_WORKTREE/WORKTREE), so nothing was aborted or reset: $(git -C "$WT" ls-files --others --exclude-standard -- "$@" 2>/dev/null | head -5 | tr '\n' ' '); commit, move or remove them"
+      return
+    fi
+  fi
+  restore_targets || { PLAN=block; REASON="$WT has $WHAT, but what its abort would restore could not be read ($RESTORE_ERR); nothing was aborted or reset"; return; }
+  obstructions "$@" || { PLAN=block; REASON="$WT has $WHAT, but what its reset would remove could not be listed; nothing was aborted or reset"; return; }
 }
 # restore_targets: fills RESTORE_TARGETS with HEAD and every tip an abort goes back to. An
 # operation directory whose tip cannot be read fails (RESTORE_ERR says which): saving against HEAD
@@ -245,38 +271,57 @@ restore_targets() {
     RESTORE_TARGETS+=("$c")
   done
 }
+# obstructions PATHSPEC…: fills OBSTRUCTIONS with what the abort or the reset would remove to write
+# a path some restore target tracks (D: the index lacks it or the working tree deleted it; T:
+# another type), over every target at once, then drops each path that lies inside another one in
+# the list: copying the outer one takes it along. Saving per target instead, a path saved for HEAD
+# (a/b) made the directory that hid the wider one (a) an older tip needs, and its siblings were lost.
+obstructions() {
+  local t f tmp all=() kept=() p q up inside
+  tmp="$(mktemp)" || return 1
+  for t in "${RESTORE_TARGETS[@]}"; do
+    git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT "$t" -- "$@" >>"$tmp" || { rm -f "$tmp"; return 1; }
+  done
+  while IFS= read -r -d '' f; do
+    f="$(obstruction "$f")" && all+=("$f")
+  done <"$tmp"
+  rm -f "$tmp"
+  for p in "${all[@]+"${all[@]}"}"; do
+    inside=0; up="$p"
+    while [ "$up" != "${up%/*}" ]; do
+      up="${up%/*}"
+      for q in "${all[@]}"; do [ "$q" = "$up" ] && { inside=1; break 2; }; done
+    done
+    for q in "${kept[@]+"${kept[@]}"}"; do [ "$q" = "$p" ] && inside=1; done   # listed twice
+    [ "$inside" = 1 ] || kept+=("$p")
+  done
+  OBSTRUCTIONS=("${kept[@]+"${kept[@]}"}")
+}
 # wt_clean PATHSPEC…: no change to a tracked file and no untracked file (ignored ones do not count)
 wt_clean() { [ -z "$(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null)" ]; }
 not_ours() {
   echo "$WT has uncommitted changes and is not the adapter's own worktree (MQ_WORKTREE/WORKTREE), so they were left as they are: $(git -C "$WT" status --porcelain --untracked-files=all -- "$@" 2>/dev/null | cut -c4- | head -5 | tr '\n' ' '); commit, move or remove them"
 }
-# save_worktree DIR PATHSPEC…: one guarded chain; any failure returns 1 before the caller resets.
+# save_worktree DIR PATHSPEC…: one guarded chain; any failure returns 1 before the caller aborts.
 save_worktree() {
-  local dir="$1" f t; shift
-  mkdir -p "$dir/untracked-files" \
+  local dir="$1" f; shift
+  mkdir -p "$dir/untracked-files" "$dir/head-paths" \
     && { git -C "$WT" symbolic-ref -q --short HEAD || git -C "$WT" rev-parse HEAD; } >"$dir/branch" \
     && git -C "$WT" status --porcelain -b --untracked-files=all >"$dir/status" \
     && git -C "$WT" diff --binary HEAD >"$dir/diff.patch" \
     && git -C "$WT" diff --cached --binary >"$dir/index.patch" \
     && git -C "$WT" ls-files --others --exclude-standard -- "$@" >"$dir/untracked" \
     && git -C "$WT" ls-files -z --others --exclude-standard -- "$@" >"$dir/untracked.z" \
-    && : >"$dir/head-paths.z" \
+    && : >"$dir/head-paths.list" \
     || return 1
-  # D: a path the target tracks that the index lacks or the working tree deleted; T: another type.
-  for t in "${RESTORE_TARGETS[@]:-HEAD}"; do
-    git -C "$WT" diff --no-renames --name-only -z --diff-filter=DT "$t" -- "$@" >>"$dir/head-paths.z" || return 1
-  done
   while IFS= read -r -d '' f; do
     mkdir -p "$dir/untracked-files/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/untracked-files/$f" || return 1
   done <"$dir/untracked.z"
-  : >"$dir/head-paths.list" || return 1
-  while IFS= read -r -d '' f; do
-    f="$(obstruction "$f")" || continue
-    [ -e "$dir/head-paths/$f" ] || [ -L "$dir/head-paths/$f" ] && continue   # saved already
+  rm -f "$dir/untracked.z"
+  for f in "${OBSTRUCTIONS[@]+"${OBSTRUCTIONS[@]}"}"; do
     printf '%s\n' "$f" >>"$dir/head-paths.list" \
       && mkdir -p "$dir/head-paths/$(dirname "$f")" && cp -pPR "$WT/$f" "$dir/head-paths/$f" || return 1
-  done <"$dir/head-paths.z"
-  rm -f "$dir/untracked.z" "$dir/head-paths.z"
+  done
 }
 # obstruction PATH: for a path HEAD tracks that is deleted or of another type in the working tree,
 # prints what the reset would remove to write it back: a non-directory at one of its parents, or

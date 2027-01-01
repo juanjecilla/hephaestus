@@ -84,8 +84,13 @@ signal arrived, which started an agent Run nobody asked for.
    the queue leads a process group of its own whose id is that pid, and so does its watchdog. An
    agent run that calls `mq start` has its own group ended when it exits (`run_with_timeout`);
    the queue it started is not in it.
-2. `fullqueue.sh` writes `status=running` with `pid=$$` first, before any network call. Its exit
-   records carry `pid=` too.
+2. `fullqueue.sh` writes `status=running` with `pid=$$` first, before any network call, and
+   exits 1 if it cannot (so no queue works unregistered). Its exit records carry `pid=` too, and
+   are written to a temporary file beside the record and renamed over it. An exit record that
+   cannot be written sends no notification (no record would back the message): the queue exits
+   1 with the reason on stderr. The rename means a failed write leaves the `running` record
+   whole, so the watchdog reports `DIED`; only a state directory that vanished leaves no record,
+   and then the exit code and stderr are all that remain.
 3. `launch` waits, up to `MQ_START_WAIT` seconds (30), for `last-exit` to carry that pid. A
    record with it, `running` or already finished, means registered. A queue that dies first, or
    stays silent past the wait (it is then stopped), fails the start: `mq` writes a `stopped`
@@ -117,13 +122,57 @@ would be signalled; a start time cannot be checked for a leader that is gone.
 | Process identity | A recorded process is a pid **and** its start time, checked in one place; a reused pid is never the owner, the agent or the queue. Unverifiable (`ps` fails on a live pid) means held for a lock, not proven for a signal. | `mqlib.sh` `proc_start`, `_proc_is` |
 | Lock ownership | The lock is free only when its owner is gone (by identity) **and** no agent group recorded against its token is alive (or unverifiable). Nothing removes a live owner's lock; only its owner or a breaker, under the mutex `run.lock.break`, removes it. | `mqlib.sh` `_token_alive`, `_break_stale`, `release_lock` |
 | Lock ownership | The agent's group is recorded by its own leader before the agent runs, under the mutex; the leader starts the agent only while the lock still names its token and that owner is alive, and never while another recorded agent lives. The record is removed only by the token it names and only once that group is gone (`_drop_agent_record`), and while it stays no release removes the lock, whoever calls it (normal exit, EXIT trap after a signal, an interrupted supervisor). | `_agent_leader`, `_drop_agent_record`, `release_lock`, `run.sh` |
-| Saved before an abort or a reset | Before any abort and before `reset --hard`: branch, status, diff against HEAD, the staged diff, every untracked file's contents, and whatever obstructs a path a restore target tracks that the index or the working tree lacks or retyped: a file or directory at that path, or a file at one of its parents (ignored ones included). The restore targets are HEAD and every tip an abort goes back to (`rebase-*/orig-head`, `sequencer/head`); one that cannot be read, a failed save, or a failed abort, aborts and resets nothing. Other ignored files are never written by the abort or the reset. | `run.sh` `restore_targets`, `save_worktree`, `recover_worktree` |
+| Saved before an abort or a reset | Recovery follows the table in **Worktree recovery** below, row by row: every refusal it can decide is decided before the first write, a failed save or abort stops it before the reset, and when it cannot prove nothing is lost it blocks the event and leaves the worktree as it was. | `run.sh` `recovery_plan`, `recover_worktree` |
 | Worktree setup | Every `COPY_FILES` file that exists in `REPO_DIR` is in the worktree before a run starts, its directory created; a copy that fails is BLOCKED with no run. | `run.sh` `setup_worktree` |
 | Saved before a checkout | The checkout never writes over an ignored file (`--no-overwrite-ignore`); a refusal is BLOCKED with the file in place. A person's worktree is never reset for plain edits. | `run.sh` `setup_worktree` |
 | Verified before a launch | The frozen run copy is whole (the copy exited 0 and the queue scripts, the adapter and `mq` are there and executable) before anything is published: no `queue.steps`, `run.path` or `notify.cmd`, and no queue, for an incomplete copy; the copy is removed and the record says stopped. | `mq` `launch` |
+| The record is written | A queue writes its `running` record before any network call or exits 1. An exit record is written to a temporary file and renamed over the record; one that cannot be written exits 1 with no notification and leaves the `running` record whole, so the watchdog reports `DIED` (unless the state directory itself is gone). The watchdog reads the dead queue's `notify.cmd` under the lock, so its `DIED` goes to that queue's adapter, not a later start's. | `fullqueue.sh` `record_exit`, `mq` `cmd_watch` |
 | A stop names its PR | A queue step that fails always leaves a STOP line naming its PR: a worker that died without one gets `STOP <pr>: worker died without a stop line`, so the adapter handles it as a stop on that PR, never as a manual event. | `fullqueue.sh` |
 | Verified before a kill | A recorded queue pid is signalled only while it is alive with the recorded start time, or, dead, through its own group. A reused pid is never signalled. | `status.sh`, `mq` `queue_alive`, `reap_dead_queue` |
 | Verified before a resolve | No `@coderabbitai resolve` while a CodeRabbit root comment has no reply; a count that could not be read is an error, never 0. The runbook adds: each reply really answers its finding, and the review body has none open. Every review and comment list is read over all its pages (GitHub answers 30 a page, oldest first); a read that failed is unknown, never clean: `queue.sh` stops instead of merging on it, and the runbook blocks instead of resolving. | `extras/unanswered.sh`, `queue.sh` `api_all`, `fullreview.sh`, `RUNBOOK.md` Reading the findings, Before a resolve |
+
+### Worktree recovery
+
+Before each Run's checkout, `run.sh` recovers what an earlier Run left in the worktree. It is one
+planner, `recovery_plan`, which only reads and decides, and one executor, `recover_worktree`,
+which acts on the plan. **Rule: when recovery cannot prove nothing is lost, it blocks the event
+and leaves the worktree as it was.** "Own" is the adapter's default worktree; "a person's" is one
+named by `MQ_WORKTREE` or `WORKTREE`. `COPY_FILES` never count.
+
+The planner checks the rows in order and the first that matches decides, except row 6, which
+every case headed for row 4 or row 7 passes first, before anything is written.
+
+| # | The worktree holds | Saved | Aborted | Reset | Cleaned | Outcome | Test row |
+|---|---|---|---|---|---|---|---|
+| 1 | an autostash (`MERGE_AUTOSTASH`, `rebase-merge/autostash`, `rebase-apply/autostash`) | nothing | no | no | no | BLOCKED, naming the autostash; untouched. An abort re-applies it (or, on a conflict, pushes it onto the stash list shared with the main checkout) and the reset right after would discard it | `autostash_merge`, `autostash_rebase` |
+| 2 | nothing (no operation, no change, no untracked file; ignored files do not count) | nothing | no | no | no | the Run goes on | `clean` |
+| 3 | plain edits or untracked files, a person's worktree | nothing | no | no | no | BLOCKED, naming the files; untouched | `edits_person` |
+| 4 | plain edits or untracked files, own worktree | all (below) | no | yes | yes | RECOVERED, the Run goes on | `edits_own`, `ignored_own` |
+| 5 | an unfinished merge, cherry-pick, revert or rebase, or unmerged paths, plus untracked files, a person's worktree | nothing | no | no | no | BLOCKED, naming the files; untouched. Nothing would clean them, so the Run would block after the abort anyway | `merge_untracked_person` |
+| 6 | (row 4 or 7) a restore target that cannot be read, or obstructions that cannot be listed | nothing | no | no | no | BLOCKED, naming the target; untouched | `unreadable_target` |
+| 7 | an unfinished operation, any worktree | all (below) | yes | yes | own only | RECOVERED, the Run goes on | `merge`, `cherry_pick`, `rebase_ignored`, `overlap` |
+
+And the executor, for rows 4 and 7, in this order, stopping at the first failure:
+
+1. **Save** to `$STATE/interrupted/<time>/`: the branch, `status`, the diff against HEAD, the
+   staged diff, the untracked list and each untracked file's contents, and under `head-paths/`
+   every **obstruction**: whatever the abort or the reset removes to write a path that a restore
+   target tracks and the index or the working tree lacks or retyped (a file or directory at the
+   path, or a file at one of its parents; ignored ones included, which are in no other list). The
+   restore targets are HEAD and every tip an abort goes back to (`rebase-*/orig-head`,
+   `sequencer/head`). The obstructions of all targets are listed first, and one inside another
+   (`a/b` for HEAD, `a` for the rebase's original tip) is dropped: the outer one is copied whole.
+   A failed save: BLOCKED, nothing aborted or reset (`save_fails`).
+2. **Abort** each operation. A failed abort: BLOCKED with its stderr in `abort.err`; the save is
+   kept and nothing is reset (`abort_fails`).
+3. **Reset** the tracked files (`reset --hard HEAD`). Ignored files that obstruct nothing are never
+   written.
+4. **Clean** untracked files, own worktree only.
+5. Write `RECOVERED` to `state.md`, then check the worktree is clean: a safety net for row 5.
+
+The checkout after it runs with `--no-overwrite-ignore`, so it never writes over an ignored file;
+a refusal is BLOCKED with the file in place. The rows are exercised by the table-driven test in
+`extras/test/queue-test.sh` ("adapter: worktree recovery, row by row").
 
 ### Stopping a queue (`mq add`)
 
