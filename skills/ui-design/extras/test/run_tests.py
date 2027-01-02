@@ -1059,6 +1059,75 @@ const cases = JSON.parse(process.argv[2]);
     assert got == [expected for _, expected in cases], got
 
 
+def test_layout_shift_drains_late_records() -> None:
+    # A shift queued after the last observer callback is only reachable through takeRecords(), and
+    # disconnect() drops it, as in the browser: the watch must read it first, through the same filter.
+    script = r"""
+globalThis.window = globalThis;
+let callback = null;
+let queue = [];
+class FakeObserver {
+  constructor(cb) { callback = cb; }
+  observe() {}
+  takeRecords() { const out = queue; queue = []; return out; }
+  disconnect() { queue = []; }
+}
+FakeObserver.supportedEntryTypes = ["layout-shift"];
+globalThis.PerformanceObserver = FakeObserver;
+require(process.argv[1]);
+const audit = globalThis.__uiAudit;
+const cases = JSON.parse(process.argv[2]);
+const entry = ([startTime, value, input]) => ({ startTime, value, hadRecentInput: !!input });
+(async () => {
+  const out = [];
+  for (const [delivered, late] of cases) {
+    const pending = audit.watchLayoutShift(5);
+    callback({ getEntries: () => delivered.map(entry) });
+    queue = late.map(entry);
+    const result = await pending;
+    out.push([result.cls, result.entries.length]);
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+    cases = [
+        (([[100, 0.1]], [[300, 0.2]]), [0.3, 2]),  # the late shift joins the window
+        (([], [[300, 0.25]]), [0.25, 1]),  # only a late shift
+        (([[100, 0.1]], [[300, 0.2, True]]), [0.1, 1]),  # a late shift after input is still filtered out
+        (([[100, 0.1]], []), [0.1, 1]),
+    ]
+    proc = run_cmd([_node(), "-e", script, str(SCRIPTS / "audit_browser.js"), json.dumps([c for c, _ in cases])])
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout)
+    assert got == [expected for _, expected in cases], got
+
+
+def test_browser_selector_reads_the_id_attribute() -> None:
+    # A form's named controls shadow its properties: `<input name="id">` makes form.id the input
+    # element, so a selector built from it named `[object HTMLInputElement]`, not the form.
+    chrome = find_chrome()
+    if not chrome:
+        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
+    box = "width:40px;height:20px;background-image:linear-gradient(red,blue)"
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "forms.html"
+        page.write_text(
+            "<!doctype html><html><body>"
+            f'<form id="invoice" style="{box}"><input name="id"></form>'
+            f'<section class="shell"><form class="plain" style="{box}"><input name="id"><input name="name">'
+            f'<div class="inner" style="{box}"></div></form></section>'
+            "</body></html>",
+            encoding="utf-8",
+        )
+        report = run_browser_audit(chrome, str(page))
+    selectors = sorted(f["selector"] for f in report["findings"] if f["rule"] == "visual-02")
+    assert selectors == [
+        "#invoice",
+        "body > section.shell > form.plain",
+        "body > section.shell > form.plain > div.inner",
+    ], selectors
+
+
 PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
 
@@ -1109,7 +1178,9 @@ def test_browser_scrollbar_zero_dimension() -> None:
     report = run_browser_audit(chrome, "browser-scrollbar.html")
     hidden = sorted(f["selector"] for f in report["findings"] if f["rule"] == "behavior-09")
     # 0.5em, 0.75rem and max-width: 0 leave the bar visible; 0px, 0, 0.0 and display:none hide it.
+    # Hiding a part (-button, -thumb) leaves the bar; a pseudo-class on the whole bar still counts.
     assert hidden == [
+        ".hidden-axis::-webkit-scrollbar:horizontal",
         ".hidden-bare::-webkit-scrollbar",
         ".hidden-decimal::-webkit-scrollbar",
         ".hidden-display::-webkit-scrollbar",
@@ -1451,11 +1522,15 @@ def test_bounded_patterns_still_match() -> None:
         css.write_text(
             ".a::-webkit-scrollbar, .b::-webkit-scrollbar { width: 0; }\n"
             ".c::-webkit-scrollbar { width: 4px; }\n"
-            ".d::-webkit-scrollbar { display: none }\n",
+            ".d::-webkit-scrollbar { display: none }\n"
+            ".e::-webkit-scrollbar-button { display: none }\n"
+            ".f::-webkit-scrollbar-thumb { width: 0; }\n"
+            ".g::-webkit-scrollbar:horizontal { height: 0; }\n",
             encoding="utf-8",
         )
         hidden = sorted(f["line"] for f in scan_web.scan_file(css) if f["rule"] == "behavior-09")
-    assert hidden == [1, 3], hidden
+    # A scrollbar part (-button, -thumb) hidden leaves the bar on screen; a pseudo-class on it does not.
+    assert hidden == [1, 3, 6], hidden
     assert scan_web.ATTR_RE.findall('<input type="submit" value="Go">') == [("type", "submit"), ("value", "Go")]
 
 
@@ -1742,6 +1817,8 @@ TESTS = [
     ("web button text pattern is linear on whitespace", test_button_text_pattern_is_linear_on_whitespace),
     ("browser scrollbar zero dimension (0, 0px, 0.0 vs 0.5em)", test_browser_scrollbar_zero_dimension),
     ("layout shift reports the largest session window, not the sum", test_layout_shift_reports_the_largest_session_window),
+    ("layout shift reads late records before disconnecting", test_layout_shift_drains_late_records),
+    ("browser selector reads the id attribute, not a form's named control", test_browser_selector_reads_the_id_attribute),
     ("browser aspect-ratio and RTL alignment", test_browser_aspect_ratio_and_rtl_alignment),
     ("swift named label closures in the argument list", test_swift_named_label_closures_in_argument_list),
     ("web comment markers in attribute values stay intact", test_web_comment_markers_in_attribute_values),

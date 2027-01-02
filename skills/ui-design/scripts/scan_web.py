@@ -149,7 +149,8 @@ EXPRESSION_STOP_RE = re.compile(r"[{}\"'`/]")
 # behavior-09: a declaration block that hides a WebKit scrollbar. A zero dimension is `0`, `0.0` or `0px`
 # exactly (`0.5em` and `0.75rem` keep the bar visible), and the property name is anchored so `max-width: 0`
 # and `border-width: 0` do not count.
-SCROLLBAR_SELECTOR_RE = re.compile(r"::-webkit-scrollbar", re.IGNORECASE)
+# The whole pseudo-element only: `::-webkit-scrollbar-button` or `-thumb` hidden leaves the bar on screen.
+SCROLLBAR_SELECTOR_RE = re.compile(r"::-webkit-scrollbar(?![-\w])", re.IGNORECASE)
 SCROLLBAR_HIDDEN_RE = re.compile(
     r"display\s*:\s*none|(?<![-\w])(?:width|height)\s*:\s*0+(?:\.0+)?(?:px)?(?![\w.%])", re.IGNORECASE
 )

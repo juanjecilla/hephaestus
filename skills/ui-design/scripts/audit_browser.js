@@ -130,22 +130,53 @@
     return out;
   }
 
+  /* DOM reads that a form's named controls cannot shadow. `<form id="invoice"><input name="id">`
+     makes form.id the input element (forms override even inherited members such as tagName,
+     parentElement and getAttribute), so the selector builder reads through the prototypes. */
+  function protoGetter(proto, name) {
+    var desc = proto ? Object.getOwnPropertyDescriptor(proto, name) : null;
+    return desc && desc.get ? desc.get : null;
+  }
+  var ElementProto = typeof Element !== "undefined" ? Element.prototype : null;
+  var NodeProto = typeof Node !== "undefined" ? Node.prototype : null;
+  var getTagName = protoGetter(ElementProto, "tagName");
+  var getParentElement = protoGetter(NodeProto, "parentElement");
+  var getNodeType = protoGetter(NodeProto, "nodeType");
+  var getChildren = protoGetter(ElementProto, "children");
+
+  function attrOf(el, name) {
+    return ElementProto ? ElementProto.getAttribute.call(el, name) : el.getAttribute(name);
+  }
+  function tagOf(el) {
+    return getTagName ? getTagName.call(el) : el.tagName;
+  }
+  function parentOf(el) {
+    return getParentElement ? getParentElement.call(el) : el.parentElement;
+  }
+  function nodeTypeOf(el) {
+    return getNodeType ? getNodeType.call(el) : el.nodeType;
+  }
+  function childrenOf(el) {
+    return getChildren ? getChildren.call(el) : el.children;
+  }
+
   function selectorFor(el) {
-    if (!el || el.nodeType !== 1) return "";
-    if (el.id) return "#" + escapeIdent(el.id);
+    if (!el || nodeTypeOf(el) !== 1) return "";
+    var id = attrOf(el, "id");
+    if (id) return "#" + escapeIdent(id);
     var parts = [];
     var node = el;
     var guard = 0;
     while (
       node &&
-      node.nodeType === 1 &&
+      nodeTypeOf(node) === 1 &&
       node !== document.documentElement &&
       parts.length < 5 &&
       guard < 8
     ) {
       guard += 1;
-      var part = node.tagName.toLowerCase();
-      var classes = (node.getAttribute("class") || "")
+      var part = tagOf(node).toLowerCase();
+      var classes = (attrOf(node, "class") || "")
         .trim()
         .split(/\s+/)
         .filter(function (c) {
@@ -158,17 +189,18 @@
       if (classes.length) {
         part += "." + classes.map(escapeIdent).join(".");
       }
-      var parent = node.parentElement;
+      var parent = parentOf(node);
       if (parent) {
-        var siblings = Array.prototype.filter.call(parent.children, function (c) {
-          return c.tagName === node.tagName;
+        var nodeTag = tagOf(node);
+        var siblings = Array.prototype.filter.call(childrenOf(parent), function (c) {
+          return tagOf(c) === nodeTag;
         });
         if (siblings.length > 1) {
           part += ":nth-of-type(" + (siblings.indexOf(node) + 1) + ")";
         }
       }
       parts.unshift(part);
-      node = node.parentElement;
+      node = parent;
     }
     return parts.join(" > ");
   }
@@ -427,7 +459,9 @@
       if (!rules) return;
       for (var i = 0; i < rules.length; i += 1) {
         var rule = rules[i];
-        if (rule.selectorText && /::-webkit-scrollbar/.test(rule.selectorText)) {
+        /* The whole pseudo-element, not a part of it: ::-webkit-scrollbar-button or -thumb hidden
+           leaves the bar itself on screen. */
+        if (rule.selectorText && /::-webkit-scrollbar(?![-\w])/i.test(rule.selectorText)) {
           var css = rule.style && rule.style.cssText ? rule.style.cssText : "";
           // A zero dimension is 0, 0.0 or 0px exactly (0.5em and 0.75rem keep the bar visible). The
           // property name must start a declaration, so border-width and max-width do not count.
@@ -1190,17 +1224,20 @@
       var shifts = [];
       var entries = [];
       var observer;
+      function take(list) {
+        (list || []).forEach(function (entry) {
+          if (!entry.hadRecentInput) {
+            shifts.push({ value: entry.value, startTime: entry.startTime });
+            entries.push({
+              value: Math.round(entry.value * 10000) / 10000,
+              startTime: Math.round(entry.startTime)
+            });
+          }
+        });
+      }
       try {
         observer = new PerformanceObserver(function (list) {
-          list.getEntries().forEach(function (entry) {
-            if (!entry.hadRecentInput) {
-              shifts.push({ value: entry.value, startTime: entry.startTime });
-              entries.push({
-                value: Math.round(entry.value * 10000) / 10000,
-                startTime: Math.round(entry.startTime)
-              });
-            }
-          });
+          take(list.getEntries());
         });
         observer.observe({ type: "layout-shift", buffered: true });
       } catch (err) {
@@ -1208,6 +1245,13 @@
         return;
       }
       window.setTimeout(function () {
+        try {
+          /* Shifts queued after the last callback are delivered only through takeRecords(), and
+             disconnect() drops them: read them first, through the same filter. */
+          if (typeof observer.takeRecords === "function") take(observer.takeRecords());
+        } catch (err) {
+          /* ignore */
+        }
         try {
           observer.disconnect();
         } catch (err) {
