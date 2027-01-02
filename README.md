@@ -70,6 +70,15 @@ Claude Code:
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, `device-toggles` and `contrast-check`, and `ui-design`, whose Android reference links to `a11y-audit`. Copy `a11y-audit` with those three too if you want `ui-design` to cover Android. Keep `a11y-audit` next to `ui-design` if you also want to run `ui-design`'s tests: `validate_kb.py` checks that link, so a copy without it fails validation.
 
+The commands in `a11y-audit`'s `SKILL.md` (and in "Try it" below) are written from the root of this repo, as `skills/<name>/scripts/...`. In a copied installation, replace `skills/` with the folder you copied into, because the companions are siblings there too. From the project root of a `.agents/skills/` copy, `ui-design`'s Android checks run as:
+```bash
+python3 .agents/skills/a11y-audit/scripts/scan_compose.py <android-path>     # static scan
+.agents/skills/a11y-audit/scripts/dump_tree.sh out search                     # dynamic scan of one screen
+python3 .agents/skills/a11y-audit/scripts/tree_audit.py out/search.xml --density $(cat out/search.density)
+python3 .agents/skills/talkback-speak/scripts/speak.py out/search.xml
+```
+For any install location, the same scripts are `<skill-dir>/../a11y-audit/scripts/...` and `<skill-dir>/../talkback-speak/scripts/...`, where `<skill-dir>` is the `ui-design` folder.
+
 Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` from a checkout of this repo, or `python3 .agents/skills/ui-design/extras/test/run_tests.py` from the project root of a copied installation (use the folder you copied into, such as `~/.claude/skills/ui-design/extras/test/run_tests.py`). It needs the `a11y-audit` folder beside `ui-design`, as above. It uses headless Chrome when available for `audit_browser.js` and skips that test if Chrome is missing.
 
 Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`).

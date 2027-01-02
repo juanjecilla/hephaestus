@@ -56,6 +56,8 @@ python3 <skill-dir>/scripts/scan_swiftui.py --json <ios-path>
 #   await window.__uiAudit.watchLayoutShift(1500)
 ```
 
+`window.__uiAudit()` audits the whole document and lists at most 30 findings per rule, in document order. When `summary.rulesWithMoreCandidates` is not empty, the listing for those rules is incomplete, and a candidate in the requested component can be among the unlisted ones. Do not report the component clean for those rules: inspect its elements directly (for example `getComputedStyle` on the component and its children for gradients and shadows), or re-run the audit on a page, story or route that renders only that component, and say which of the two you did.
+
 Platform filters:
 
 | Platform | Static scanner | Runtime / render support |
@@ -87,7 +89,7 @@ Catalog, rules, and profile notes are read-only context. Do not add generated re
 - reduce unnecessary borders, disable a redundant toast for already-visible success only when an equivalent accessible success announcement (a live region or status message) remains, never by removing a live region, give a matching single skeleton, reserve layout space, contain inner overscroll, style scrollbars safely;
 - remove tiny tracked uppercase eyebrows/separator characters/decorative numbering when the text remains intact;
 - normalize obvious date/number/unit formatting to one existing project format; add a visible focus style if missing; add URL state for tabs/filters when the routing pattern already exists;
-- update sibling instances of a component/layout when the change is the same local fix and all uses are verified.
+- update sibling instances of a component/layout when the change is the same local fix, all uses are verified, and each instance is inside the requested scope (`--scope`, or the files the user named). List instances outside that scope as proposals with their locations; apply them only with the user's approval.
 
 **Risky or intent-changing actions: do not apply silently; propose them.** Examples:
 
