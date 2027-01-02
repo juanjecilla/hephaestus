@@ -288,8 +288,44 @@ def run_browser_audit(chrome: str, fixture_name: str) -> dict:
     return json.loads(raw)
 
 
+# Every finding each positive fixture must give, as (file, line, rule), compared exactly: a line that
+# carries two rules (an icon with a vague contentDescription, a gradient and a coloured shadow of the
+# same rule on two lines) fails a test if either detection is removed, not only if the rule vanishes.
+POSITIVE_LOCATIONS = {
+    "web-positive": {
+        ("App.tsx", 1, "visual-05"), ("App.tsx", 5, "behavior-07"), ("App.tsx", 5, "visual-11"),
+        ("App.tsx", 6, "copy-07"), ("App.tsx", 7, "copy-14"), ("App.tsx", 8, "copy-12"),
+        ("App.tsx", 9, "copy-11"), ("App.tsx", 10, "copy-08"), ("App.tsx", 11, "copy-09"),
+        ("App.tsx", 12, "copy-13"), ("App.tsx", 13, "copy-05"), ("App.tsx", 14, "behavior-09"),
+        ("App.tsx", 15, "visual-05"),
+        ("styles.css", 2, "visual-01"), ("styles.css", 6, "visual-02"), ("styles.css", 10, "visual-03"),
+        ("styles.css", 14, "visual-02"), ("styles.css", 14, "visual-11"), ("styles.css", 17, "copy-07"),
+        ("styles.css", 24, "behavior-07"), ("styles.css", 28, "behavior-09"), ("styles.css", 31, "visual-03"),
+    },
+    "compose-positive": {
+        ("Main.kt", 1, "visual-05"), ("Main.kt", 7, "visual-03"), ("Main.kt", 8, "visual-02"),
+        ("Main.kt", 9, "copy-05"), ("Main.kt", 10, "visual-05"), ("Main.kt", 10, "copy-05"),
+        ("Main.kt", 11, "copy-08"), ("Main.kt", 12, "copy-09"), ("Main.kt", 13, "copy-11"),
+        ("Main.kt", 14, "copy-12"), ("Main.kt", 15, "copy-13"), ("Main.kt", 16, "copy-14"),
+        ("Main.kt", 17, "behavior-06"),
+    },
+    "swift-positive": {
+        ("View.swift", 6, "visual-05"), ("View.swift", 7, "visual-02"), ("View.swift", 8, "visual-02"),
+        ("View.swift", 10, "visual-03"), ("View.swift", 11, "copy-05"), ("View.swift", 12, "copy-08"),
+        ("View.swift", 13, "copy-09"), ("View.swift", 14, "copy-11"), ("View.swift", 15, "copy-12"),
+        ("View.swift", 16, "copy-13"), ("View.swift", 17, "copy-14"),
+    },
+}
+
+
 def assert_static_scanner(scanner: str, positive: str, negative: str, expected_rules: set[str]) -> None:
     code, payload = json_scan(scanner, positive)
+    locations = {(Path(f["path"]).name, f["line"], f["rule"]) for f in payload["findings"]}
+    expected_locations = POSITIVE_LOCATIONS[positive]
+    assert locations == expected_locations, (
+        f"{scanner} {positive}: missing {sorted(expected_locations - locations)}, "
+        f"unexpected {sorted(locations - expected_locations)}"
+    )
     assert code == 0, f"{scanner} advisory run should exit 0, got {code}"
     assert payload["tool"] == scanner, f"wrong tool field: {payload['tool']}"
     assert payload["strict"] is False
@@ -420,6 +456,15 @@ def test_browser_audit() -> None:
         f for f in positive["findings"] if f["rule"] == "visual-02" and "glow-oklch" in f["selector"]
     ]
     assert oklch_glow, [f["selector"] for f in positive["findings"] if f["rule"] == "visual-02"]
+    # Each element of the fixture that should give a candidate, by the class its selector carries:
+    # several share a rule (four visual-02 sources) or carry two, so a rule count cannot see a branch go.
+    for rule, marker in (
+        ("visual-02", "div.gradient"), ("visual-02", "div.glow:"), ("visual-02", "div.glow-oklch"),
+        ("visual-02", "div.grid-pattern"), ("visual-11", "div.grid-pattern"),
+        ("layout-09", "table.wrap-table"), ("layout-11", "table.wrap-table"), ("layout-11", "p.squeezed"),
+        ("behavior-09", "::-webkit-scrollbar"), ("behavior-09", "div.scrollbox"),
+    ):
+        assert any(f["rule"] == rule and marker in f["selector"] for f in positive["findings"]), (rule, marker)
 
     # Every candidate is counted, past the 30-per-rule display cap and past 10 (the old stop).
     with tempfile.TemporaryDirectory() as tmp:
