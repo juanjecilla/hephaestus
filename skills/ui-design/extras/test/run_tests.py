@@ -20,6 +20,7 @@ import html
 import importlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1001,6 +1002,54 @@ WEB_MASKING_CASES = [
         [(1, 'button label "OK"')],
     ),
     (
+        "an unclosed tag still leaves every later button recorded",
+        "<List empty={<p>Don't</p>} />\n<button>Submit</button>\n<button>OK</button>\n",
+        "<List empty={<p>Don't</p>} />\n<button>Submit</button>\n<button>OK</button>\n",
+        [(2, 'button label "Submit"'), (3, 'button label "OK"')],
+    ),
+    (
+        "a brace in a regex literal is not an expression brace",
+        "<button onClick={() => /\\{/.test(x)}>Submit</button>\n<button>OK</button>\n",
+        "<button onClick={() => /\\{/.test(x)}>Submit</button>\n<button>OK</button>\n",
+        [(1, 'button label "Submit"'), (2, 'button label "OK"')],
+    ),
+    (
+        "a / in a regex class does not close it, nor does an escaped one",
+        "<button onClick={() => /[/{]/.test(x) || /\\/{/.test(y)}>Submit</button>\n",
+        "<button onClick={() => /[/{]/.test(x) || /\\/{/.test(y)}>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "division is not a regex: a comment after it is still masked",
+        "<B onClick={() => { x = a / b; /* <button>Submit</button> */ }} />\n<button>OK</button>\n",
+        "<B onClick={() => { x = a / b; " + B("/* <button>Submit</button> */") + " }} />\n<button>OK</button>\n",
+        [(2, 'button label "OK"')],
+    ),
+    (
+        "a regex literal that never closes on its line is division, and its braces count",
+        "<B sx={{ w: (/ 2), h: { a: 1 } }} />\n<button>OK</button>\n",
+        "<B sx={{ w: (/ 2), h: { a: 1 } }} />\n<button>OK</button>\n",
+        [(2, 'button label "OK"')],
+    ),
+    (
+        "a comment opener in a regex literal in text masks nothing",
+        "s = s.replace(/<!--/g, '');\nconst F = () => <button>Submit</button>;\n",
+        "s = s.replace(/<!--/g, '');\nconst F = () => <button>Submit</button>;\n",
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "a regex literal in text, then a button on the same line",
+        "x = /<!--/; <button>Submit</button>\n",
+        "x = /<!--/; <button>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "a slash in prose after a digit is not a regex",
+        "<p>5/month <!-- <button>OK</button> --></p> <button>Submit</button>\n",
+        "<p>5/month " + B("<!-- <button>OK</button> -->") + "</p> <button>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
         "blank lines are left alone",
         " \n" * 3 + "\t\n<button>Submit</button>\n",
         " \n" * 3 + "\t\n<button>Submit</button>\n",
@@ -1053,6 +1102,121 @@ def test_web_comment_masking_is_linear_on_openers() -> None:
     assert scan_web.mask_markup_comments(cases["long unterminated comment"]).strip() == ""
     assert scan_web.mask_markup_comments(cases["many blank lines"]).strip() == ""
     assert scan_web.mask_markup_comments(cases["long tag name"]) == cases["long tag name"]
+
+
+def test_css_comments_are_masked_in_both_passes() -> None:
+    scan_web = load_script("scan_web")
+    with tempfile.TemporaryDirectory() as tmp:
+        sheet = Path(tmp) / "styles.css"
+        sheet.write_text(
+            "/*\n"
+            ".hero {\n"
+            "  background-image: linear-gradient(red, blue);\n"
+            "}\n"
+            ".eyebrow { text-transform: uppercase; letter-spacing: 2px; }\n"
+            ".s::-webkit-scrollbar { display: none; }\n"
+            "*/\n"
+            '.quote { content: "/*"; }\n'
+            ".live { background: linear-gradient(red, blue); } /* .off { animation: pulse 1s; } */\n"
+            ".e { text-transform: uppercase; /* letter-spacing: 2px; */ }\n",
+            encoding="utf-8",
+        )
+        sheet_hits = sorted((f["rule"], f["line"]) for f in scan_web.scan_file(sheet))
+        page = Path(tmp) / "page.html"
+        page.write_text(
+            "<!--\n"
+            "<style>\n"
+            ".e { text-transform: uppercase; letter-spacing: 2px }\n"
+            ".s::-webkit-scrollbar { display: none }\n"
+            "</style>\n"
+            "-->\n"
+            "<style>\n"
+            ".a { color: red; } /* .g { background: linear-gradient(red, blue) } */\n"
+            ".t { text-transform: uppercase; letter-spacing: 1px }\n"
+            "</style>\n",
+            encoding="utf-8",
+        )
+        page_hits = sorted((f["rule"], f["line"]) for f in scan_web.scan_file(page))
+    # A comment in a style sheet, a style block in an HTML comment and a CSS comment in a <style>
+    # element hide what they hold; a `/*` in a CSS string opens nothing, so the live rule is found.
+    assert sheet_hits == [("visual-02", 9)], sheet_hits
+    assert page_hits == [("copy-07", 9)], page_hits
+    # Offsets and newlines are kept, and an unterminated comment runs to the end.
+    source = 'a { b: "/*" } /* x\ny */ c\n/* open'
+    masked = scan_web.mask_css_comments(source)
+    assert masked == 'a { b: "/*" } ' + " " * 4 + "\n" + " " * 4 + " c\n" + " " * 7, repr(masked)
+
+
+def test_web_submit_input_across_lines() -> None:
+    scan_web = load_script("scan_web")
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "form.html"
+        page.write_text('<form>\n  <input\n    type="submit"\n    value="OK"\n  >\n</form>\n', encoding="utf-8")
+        hits = [(f["line"], f["evidence"]) for f in scan_web.scan_file(page) if f["rule"] == "copy-05"]
+    assert hits == [(2, 'input value "OK"')], hits
+
+
+def test_literal_labels_across_lines() -> None:
+    # The call and its literal on different lines report like the one-line form, on the call's line;
+    # a call in a comment or a string still does not.
+    compose = (
+        "Text(\n"
+        '    text = "Submit"\n'
+        ")\n"
+        "Icon(\n"
+        "    Icons.Default.Close,\n"
+        "    contentDescription =\n"
+        '        "OK"\n'
+        ")\n"
+        "// Text(\n"
+        '//     "OK")\n'
+        'val s = "Text(\n'
+        '"\n'
+    )
+    assert compose_copy05_hits(compose) == [(1, 'Text("Submit")'), (6, 'contentDescription="OK"')], (
+        compose_copy05_hits(compose)
+    )
+    swift = (
+        "Button(\n"
+        '    "Submit"\n'
+        ") { save() }\n"
+        "Button {\n"
+        "    save()\n"
+        "} label: {\n"
+        "    Text(\n"
+        '        "OK")\n'
+        "}\n"
+        "/* Button(\n"
+        '   "Submit") */\n'
+    )
+    assert swift_copy05_hits(swift) == [(1, 'Button("Submit")'), (7, 'Text("OK")')], swift_copy05_hits(swift)
+
+
+def _segments_oracle(line: str, quotes: str) -> list[str]:
+    """The regex segments_in_quotes replaced: correct, but it restarted at every escaped quote."""
+    quote_class = re.escape(quotes)
+    pattern = re.compile(rf"([{quote_class}])((?:\\.|(?!\1)[^\\])*)\1")
+    return [m.group(2) for m in pattern.finditer(line)]
+
+
+def test_quote_extraction_is_one_pass() -> None:
+    common = load_common()
+    rnd = random.Random(20270102)
+    for _ in range(20000):
+        line = "".join(rnd.choice("\"'`\\ab") for _ in range(rnd.randint(0, 16)))
+        for quotes in ("\"'`", '"'):
+            expected = _segments_oracle(line, quotes)
+            assert common.segments_in_quotes(line, quotes) == expected, (line, quotes, expected)
+    # An apostrophe with no partner opens nothing; the string after it is still read.
+    assert common.segments_in_quotes("it's \"Submit\"") == ["Submit"]
+    # A quote with no partner followed by escaped quotes: the regex rescanned the rest of the line
+    # from each of them (2.4 s at 16 KB). Bounded from 16 to 64 KB.
+    for size in (16_000, 32_000, 64_000):
+        line = "x = `" + '\\"' * (size // 2)
+        started = time.monotonic()
+        assert common.segments_in_quotes(line) == []
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5, f"quote extraction is superlinear: {elapsed:.2f}s at {size} bytes"
 
 
 def test_swift_argument_braces_are_linear() -> None:
@@ -1529,6 +1693,20 @@ RUNTIME_BOUND_CASES = [
     ("scan_swiftui.py", "Shadow.swift", ".shadow(" * 8000 + "\n"),
     ("scan_compose_ui.py", "Icons.kt", "Icons." * 8000 + "\n"),
     ("scan_compose_ui.py", "Painter.kt", "painterResource(" * 8000 + "\n"),
+    # An unclosed template before a long run of escaped quotes (escaped JSON in a string).
+    ("scan_web.py", "escaped.tsx", "const s = `" + '\\"' * 16000 + "\n"),
+    ("scan_compose_ui.py", "Escaped.kt", 'val s = "' + '\\"' * 16000 + "\n"),
+    ("scan_swiftui.py", "Escaped.swift", 'let s = "' + '\\"' * 16000 + "\n"),
+    # Regex literals that never close, in text and in an attribute expression.
+    ("scan_web.py", "regex-text.tsx", "x = (/[" * 8000 + "\n"),
+    ("scan_web.py", "regex-expr.tsx", "<a b={" + "(/[" * 8000 + "\n"),
+    # CSS comments and strings that never close.
+    ("scan_web.py", "open-comment.css", "/*" + " .a { background: linear-gradient(red, blue) }\n" * 2000),
+    ("scan_web.py", "open-strings.css", '.a { content: "' * 8000 + "\n"),
+    ("scan_web.py", "styles.html", "<style>" * 8000 + "\n"),
+    # Call names far from their literals.
+    ("scan_compose_ui.py", "Calls.kt", "Text(" * 8000 + "\n"),
+    ("scan_swiftui.py", "Calls.swift", "Button(" * 8000 + "\n"),
 ]
 
 
@@ -1872,6 +2050,10 @@ TESTS = [
     ("web comment masking is linear on openers", test_web_comment_masking_is_linear_on_openers),
     ("web comment masking table (masked copy and findings)", test_web_comment_masking_table),
     ("swift argument braces are linear", test_swift_argument_braces_are_linear),
+    ("CSS comments are masked in both CSS passes", test_css_comments_are_masked_in_both_passes),
+    ("web submit input across lines", test_web_submit_input_across_lines),
+    ("literal labels across lines (Compose Text/contentDescription, Swift Button/Text)", test_literal_labels_across_lines),
+    ("quote extraction is one pass (oracle and 16-64 KB ceiling)", test_quote_extraction_is_one_pass),
     ("swift comments and strings do not move label braces", test_swift_comments_do_not_move_label_braces),
     ("swift label depth is taken at the Button token", test_swift_label_depth_is_taken_at_the_button_token),
     ("swift Label(...) call does not leak into siblings", test_swift_label_call_does_not_leak_into_siblings),

@@ -144,15 +144,41 @@ def record(
 
 
 def segments_in_quotes(line: str, quotes: str = "\"'`") -> list[str]:
-    """Return simple single-line quoted string contents."""
-    if not quotes:
-        return []
-    quote_class = re.escape(quotes)
-    # Escaped pairs and ordinary characters are disjoint (an ordinary character
-    # excludes the backslash), so each backslash has exactly one way to match.
-    # With `.` in both branches, a long run of backslashes backtracks exponentially.
-    pattern = re.compile(rf"([{quote_class}])((?:\\.|(?!\1)[^\\])*)\1")
-    return [m.group(2) for m in pattern.finditer(line)]
+    r"""Return simple single-line quoted string contents, left to right, in one pass.
+
+    A string opens at any quote in `quotes` and runs to the same quote; a backslash escapes the
+    character after it (`\"` does not close), and a backslash at the end of the text closes nothing.
+    A quote with no partner opens nothing and the scan goes on from the character after it.
+
+    Linear: once a quote character `c` has no partner from one position, no later `c` has one either
+    (a later `c` the failed scan passed over was escaped, and from just after it the scan is the same
+    one), so `c` is not tried again. Each character is read at most once per quote character, where
+    a regex search restarted at every later escaped quote and rescanned the rest of the line.
+    """
+    out: list[str] = []
+    dead: set[str] = set()
+    n = len(line)
+    i = 0
+    while i < n:
+        quote = line[i]
+        if quote not in quotes or quote in dead:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and line[j] != quote:
+            if line[j] == "\\":
+                if j + 1 >= n or line[j + 1] == "\n":
+                    break  # an escape with nothing after it: the string cannot close here
+                j += 2
+            else:
+                j += 1
+        if j < n and line[j] == quote:
+            out.append(line[i + 1 : j])
+            i = j + 1
+        else:
+            dead.add(quote)
+            i += 1
+    return out
 
 
 def check_copy_patterns(
@@ -348,7 +374,8 @@ class CodeMasker:
        `\(` are plain text.
     5. Linear time: each character is visited once.
 
-    Known limit: Swift extended delimiters (`#"..."#`) are read as ordinary strings.
+    Known limits: Swift extended delimiters (`#"..."#`) are read as ordinary strings, and Swift's
+    bare regex literals (`/[a-z]+/`) as code, so a quote or comment opener inside one is lexed.
     """
 
     def __init__(self, language: str = "kotlin") -> None:

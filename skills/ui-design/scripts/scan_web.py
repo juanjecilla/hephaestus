@@ -282,6 +282,40 @@ class MarkupMasker:
         # (start, end) of every opening <button>/<Button> tag outside a comment, `>` included.
         self.buttons: list[tuple[int, int]] = []
         self.tag_closed = False
+        # Past this offset no `/` is read as a regex literal: one opened before it found no close on
+        # its line, and trying again from each later `/` of that line would rescan it.
+        self.no_regex_until = -1
+
+    def _regex_end(self, start: int) -> int | None:
+        """Where the regex literal opening at `start` ends (after its closing `/`), or None.
+
+        A `/` opens one only where an expression can start (the rule for quotes, `_starts_js_string`:
+        after an operator, an opening bracket, `=>` or `return`); after a name, a number or `)` it
+        is division. The body honours `\\` escapes and `[...]` classes, where `/` does not close,
+        and must close on its line: if it does not, the `/` is division after all, and no later
+        `/` on that line is tried again.
+        """
+        text, n = self.text, len(self.text)
+        if start < self.no_regex_until or text.startswith(("/*", "//"), start):
+            return None
+        if not _starts_js_string(text, start):
+            return None
+        i = start + 1
+        in_class = False
+        while i < n and text[i] != "\n":
+            char = text[i]
+            if char == "\\":
+                i += 2
+                continue
+            if char == "[":
+                in_class = True
+            elif char == "]":
+                in_class = False
+            elif char == "/" and not in_class:
+                return i + 1
+            i += 1
+        self.no_regex_until = i
+        return None
 
     def run(self) -> str:
         text, n = self.text, len(self.text)
@@ -301,6 +335,11 @@ class MarkupMasker:
                 i = self._mask_until(i, "*/", jsx.end() - i)
             elif text[i] in "\"'`" and _starts_js_string(text, i):
                 i = self._text_js_string(i)
+            elif text[i] == "/" and (end := self._regex_end(i)) is not None:
+                # `s.replace(/<!--/g, "")`: a regex literal is copied whole, so nothing in it opens a
+                # comment or a tag.
+                self.out.append(text[i:end])
+                i = end
             elif read_tags and (opener := TAG_NAME_RE.match(text, i)) is not None:
                 mark = len(self.out)
                 try:
@@ -314,9 +353,12 @@ class MarkupMasker:
                     read_tags = False
                     self.out.append("<")
                     i += 1
-            elif not read_tags and BUTTON_NAME_RE.match(text, i):
-                # Tags are off after an unclosed one: a button still ends at its first `>`.
-                self._flat_buttons(i, i + 1)
+            elif not read_tags and (opener := BUTTON_NAME_RE.match(text, i)) is not None:
+                # Tags are off after an unclosed one: a button still ends at its first `>`, or is not
+                # one if a `<` comes first. The search stops at that `<`, so nothing is read twice.
+                close = FLAT_TAG_END_RE.search(text, opener.end())
+                if close is not None and close.group(0) == ">":
+                    self.buttons.append((i, close.end()))
                 self.out.append("<")
                 i += 1
             else:
@@ -446,6 +488,11 @@ class MarkupMasker:
             if text.startswith("//", i):
                 i = self._mask_line(i)
                 continue
+            if char == "/" and (end := self._regex_end(i)) is not None:
+                # `/\{/.test(x)`: a brace in a regex literal is not an expression brace.
+                self.out.append(text[i:end])
+                i = end
+                continue
             self.out.append(char)
             i += 1
             if char == "{":
@@ -472,6 +519,60 @@ class MarkupMasker:
         return stop
 
 
+# What the CSS comment masker acts on: a comment opener or a string quote.
+CSS_STOP_RE = re.compile(r"/\*|[\"']")
+STYLE_OPEN_RE = re.compile(r"<style\b[^<>]*>", re.IGNORECASE)
+STYLE_CLOSE_RE = re.compile(r"</style", re.IGNORECASE)
+
+
+def mask_css_comments(text: str, start: int = 0, end: int | None = None) -> str:
+    """Blank `/* ... */` comments in CSS, keeping newlines, for `text[start:end]`; the rest is kept.
+
+    A quoted string (`content: "/*"`, `url('a/*b')`) is kept whole and opens no comment; as in CSS it
+    ends at its quote or at the end of its line. An unterminated comment runs to `end`. One pass.
+    """
+    end = len(text) if end is None else end
+    out = [text[:start]]
+    i = start
+    while i < end:
+        stop = CSS_STOP_RE.search(text, i, end)
+        if stop is None:
+            out.append(text[i:end])
+            break
+        out.append(text[i : stop.start()])
+        i = stop.start()
+        if text.startswith("/*", i):
+            close = text.find("*/", i + 2, end)
+            j = end if close == -1 else close + 2
+            out.append(_blank(text[i:j]))
+        else:
+            quote = text[i]
+            j = i + 1
+            while j < end and text[j] not in (quote, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            j = min(end, j + 1 if j < end and text[j] == quote else j)
+            out.append(text[i:j])
+        i = j
+    out.append(text[end:])
+    return "".join(out)
+
+
+def mask_style_elements(text: str) -> str:
+    """Blank CSS comments inside each `<style>` element of (already comment-masked) markup."""
+    pieces = []
+    cursor = 0
+    for opener in STYLE_OPEN_RE.finditer(text):
+        if opener.start() < cursor:
+            continue
+        closer = STYLE_CLOSE_RE.search(text, opener.end())
+        body_end = len(text) if closer is None else closer.start()
+        pieces.append(text[cursor : opener.end()])
+        pieces.append(mask_css_comments(text[opener.end() : body_end]))
+        cursor = body_end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def mask_markup_comments(content: str) -> str:
     """Blank commented-out markup, keeping every newline so line numbers and columns stay put.
 
@@ -481,13 +582,17 @@ def mask_markup_comments(content: str) -> str:
     Context                     Masked (blanked to spaces, newlines kept)        Kept verbatim
     ==========================  ===============================================  ==================
     Text outside a tag          `<!-- ... -->`; JSX `{/* ... */`; a `/* ... */`  everything else,
-                                or `// ...` that starts a line (after spaces     JS strings, and
-                                and tabs only: a mid-line `//` is usually a URL) mid-line `//`
-    JS string in text           nothing                                          all of it
+                                or `// ...` that starts a line (after spaces     JS strings, regex
+                                and tabs only: a mid-line `//` is usually a URL) literals, and
+                                                                                 mid-line `//`
+    JS string or regex literal  nothing                                          all of it
+    in text
     Inside a tag `<name ...>`   `/* ... */` between attributes; a `//` line      quoted values
                                                                                  `"..."`, `'...'`
     `{...}` in a tag (any       JS `/* ... */` and `// ...`                      JS strings
-    brace depth)                                                                 `"` `'` and `` ` ``
+    brace depth)                                                                 `"` `'` `` ` `` and
+                                                                                 regex literals
+    `<style>` element body      CSS `/* ... */` (after the passes above)         CSS strings
     ==========================  ===============================================  ==================
 
     Invariants:
@@ -502,6 +607,13 @@ def mask_markup_comments(content: str) -> str:
        or `return`, so `const marker = "<!--";` masks nothing while the apostrophe in
        `<p>Don't <!-- x --></p>` stays prose. A quoted string ends at its quote or its line, a
        template at its backtick or the end of the file.
+    3a. Regex literal versus division: a `/` that is not `/*` or `//` opens a regex literal only
+       where a quote would open a string (the same preceders, `=>` and `return`), so `a / b`,
+       `n) / 2` and `5/month` are division or prose. The body honours `\\` escapes and `[...]`
+       classes, where `/` does not close (`/[/{]/`, `/\\//`). Nothing in it counts: not a brace
+       (`/\\{/.test(x)` in an expression), not a comment opener (`s.replace(/<!--/g, "")`). A regex
+       must close on its line; one that does not is read as division, and no later `/` on that
+       line is tried as a regex again, so a line of `(/[` is scanned once.
     4. Every opening `<button>`/`<Button>` tag outside a comment is recorded in `buttons` with its
        `{...}` expressions read at any depth. Markup inside a JS string in text, and JSX inside an
        attribute expression, is read for buttons too, each ending at its first `>` (flat), except
@@ -509,8 +621,12 @@ def mask_markup_comments(content: str) -> str:
     5. Linear time: each character is read once, and a run with nothing to act on is copied whole.
        A tag that meets a `<` before its `>` ends there and that `<` is read next, so nothing is
        rescanned. The one exception is a quote, JS string or `{` in a tag that never closes: the
-       tag is dropped and the rest of the file is read again as text with tag reading off (a
-       button then ends at its first `>`), so that happens at most once.
+       tag is dropped and the rest of the file is read again as text with tag reading off, so that
+       happens at most once. Every later `<button>` is still recorded, ending at its first `>`
+       (none if a `<` comes first); the search stops at that `<`.
+    6. CSS comments are blanked in `<style>` bodies by `mask_css_comments`, the pass style sheets
+       get on their own; both CSS passes of `scan_file` (line by line, and declaration blocks over
+       the whole file) read that masked copy, so a rule inside an HTML or CSS comment is not one.
 
     Known limits: JSX nested in an attribute expression is not lexed as JSX. The apostrophe in
     `render={() => <p>Don't</p>}` opens a JS string that runs to the end of its line, and a button
@@ -538,11 +654,12 @@ def scan_file(path: Path) -> list[dict]:
     lines = read_lines(path)
     file_suffix = path.suffix.lower()
     content = "\n".join(lines)
-    # Markup and scripts are read from a masked copy, so commented-out markup never becomes a finding.
-    # Style sheets are not masked; their comment lines are skipped below instead.
+    # Every pass reads a comment-masked copy with the source's offsets, so commented-out markup or CSS
+    # never becomes a finding: markup and scripts through MarkupMasker (and the CSS comments of their
+    # <style> elements), style sheets through the CSS comment masker.
     markup = file_suffix in MARKUP_OR_SCRIPT
     masker = MarkupMasker(content) if markup else None
-    masked = masker.run() if masker else content
+    masked = mask_style_elements(masker.run()) if masker else mask_css_comments(content)
     masked_lines = masked.split("\n")
     newlines = [i for i, char in enumerate(content) if char == "\n"]
 
@@ -554,7 +671,7 @@ def scan_file(path: Path) -> list[dict]:
         # hides nothing after it. A line with no code left is skipped; so is one that still opens
         # with a comment marker (the rest of a block comment that began mid-line, which the
         # masker leaves alone), and a comment line in a style sheet.
-        line = masked_lines[number - 1] if markup else raw_line
+        line = masked_lines[number - 1]
         if not line.strip() or COMMENT_RE.match(line):
             continue
 
@@ -594,15 +711,6 @@ def scan_file(path: Path) -> list[dict]:
         if tiny_caps(line):
             record(findings, seen, "copy-07", path, number, line_evidence(raw_line))
 
-        # copy-05: a submit input's value. Buttons are read below, from the tags the masker found.
-        if markup:
-            for input_match in INPUT_TAG_RE.finditer(line):
-                attrs = {k.lower(): v for k, v in ATTR_RE.findall(input_match.group(0))}
-                if attrs.get("type", "").lower() == "submit":
-                    label = clean_text(attrs.get("value", ""))
-                    if v_button_match(label):
-                        record(findings, seen, "copy-05", path, number, f'input value "{label}"')
-
         # copy-*: only inspect display-like fragments.
         if markup:
             fragments = display_fragments(line, file_suffix)
@@ -627,12 +735,12 @@ def scan_file(path: Path) -> list[dict]:
                         include_zero_pad=True,
                     )
 
-    for selector_start, opened, closed in css_blocks(content):
-        declarations = content[opened + 1 : closed]
+    for selector_start, opened, closed in css_blocks(masked):
+        declarations = masked[opened + 1 : closed]
         # copy-07: CSS block with uppercase + letter-spacing (a styled eyebrow). The selector is the
         # last 120 characters before the brace, as far back as the previous block.
         if UPPERCASE_DECL_RE.search(declarations) and LETTER_SPACING_DECL_RE.search(declarations):
-            raw_selector = content[max(selector_start, opened - 120) : opened]
+            raw_selector = masked[max(selector_start, opened - 120) : opened]
             selector = clean_text(raw_selector)
             if raw_selector and not selector.startswith("@"):
                 # Count lines from the selector's first character, not the blank lines before it.
@@ -646,10 +754,18 @@ def scan_file(path: Path) -> list[dict]:
                     f"{selector} {{ {truncate(declarations, 120)} }}",
                 )
         # behavior-09: CSS rule hiding webkit scrollbars.
-        pseudo = SCROLLBAR_SELECTOR_RE.search(content, selector_start, opened)
+        pseudo = SCROLLBAR_SELECTOR_RE.search(masked, selector_start, opened)
         if pseudo and SCROLLBAR_HIDDEN_RE.search(declarations):
             line_no = line_of(pseudo.start())
-            record(findings, seen, "behavior-09", path, line_no, content[pseudo.start() : closed + 1])
+            record(findings, seen, "behavior-09", path, line_no, masked[pseudo.start() : closed + 1])
+
+    # copy-05: a submit input's value, on one line or across several. The finding is on the tag's first line.
+    for input_match in INPUT_TAG_RE.finditer(masked) if markup else []:
+        attrs = {k.lower(): v for k, v in ATTR_RE.findall(input_match.group(0))}
+        if attrs.get("type", "").lower() == "submit":
+            label = clean_text(attrs.get("value", ""))
+            if v_button_match(label):
+                record(findings, seen, "copy-05", path, line_of(input_match.start()), f'input value "{label}"')
 
     # copy-05: every opening <button>/<Button> tag, on one line or across several. The finding is on
     # the tag's first line.

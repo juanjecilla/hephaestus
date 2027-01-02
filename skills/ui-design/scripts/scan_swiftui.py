@@ -60,8 +60,10 @@ PULSE_RE = re.compile(
     r"\.symbolEffect\s*\([^)]{0,256}\.pulse\b|\.symbolEffect\s*\([^)]{0,256}options\s*:\s*\.repeating"
     r"|\brepeatForever\s*\(",
 )
-BUTTON_TEXT_RE = re.compile(r"\bButton\s*\(\s*\"([^\"]+)\"")
-TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*\"([^\"]+)\"")
+# Matched on the whole file, so the title may start on a later line than the call (`Button(\n"OK")`);
+# the literal itself is one line, as a Swift string is.
+BUTTON_TEXT_RE = re.compile(r"\bButton\s*\(\s*\"([^\"\n]+)\"")
+TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*\"([^\"\n]+)\"")
 # Tokens the label tracker walks. Strings and comments are blanked before this runs. `action:` and
 # `intent:` are read so `Button(action: save) { ... }` knows its trailing closure is the label.
 LABEL_TOKEN_RE = re.compile(r"[{}()]|\b(?:Button|Label|Text)\b|\b(?:action|intent)(?=\s*:)")
@@ -217,10 +219,27 @@ def scan_file(path: Path) -> list[dict]:
     for code in codes:
         starts.append(offset)
         offset += len(code) + 1
-    label_texts: dict[int, list[int]] = {}
-    for position in LabelTracker().feed("\n".join(codes)):
-        index = bisect.bisect_right(starts, position) - 1
-        label_texts.setdefault(index, []).append(position - starts[index])
+    source = "\n".join(lines)
+    whole_code = "\n".join(codes)
+    labels: dict[int, list[str]] = {}
+
+    def add_label(position: int, evidence: str) -> None:
+        labels.setdefault(bisect.bisect_right(starts, position) - 1, []).append(evidence)
+
+    # copy-05: a vague Button title, and the Text that is the label of a Button or Label. The call
+    # and its literal may be on different lines; the finding is on the call's line. A Button counts
+    # only where its name is live code, not in a comment or a string.
+    for match in BUTTON_TEXT_RE.finditer(source):
+        if whole_code.startswith("Button", match.start()):
+            label = clean_text(match.group(1))
+            if v_button_match(label):
+                add_label(match.start(), f'Button("{label}")')
+    for position in LabelTracker().feed(whole_code):
+        match = TEXT_CALL_RE.match(source, position)
+        if match:
+            label = clean_text(match.group(1))
+            if v_button_match(label):
+                add_label(position, f'Text("{label}")')
 
     for index, line in enumerate(lines):
         number = index + 1
@@ -237,20 +256,8 @@ def scan_file(path: Path) -> list[dict]:
         if live_search(PULSE_RE, line, code):
             record(findings, seen, "visual-03", path, number, line_evidence(line))
 
-        for match in BUTTON_TEXT_RE.finditer(line):
-            if not code.startswith("Button", match.start()):
-                continue  # inside a comment or a string
-            label = clean_text(match.group(1))
-            if v_button_match(label):
-                record(findings, seen, "copy-05", path, number, f'Button("{label}")')
-
-        # The label of a Button/Label: the Text source line is the finding's line.
-        for column in label_texts.get(index, []):
-            match = TEXT_CALL_RE.match(line, column)
-            if match:
-                label = clean_text(match.group(1))
-                if v_button_match(label):
-                    record(findings, seen, "copy-05", path, number, f'Text("{label}")')
+        for evidence in labels.get(index, []):
+            record(findings, seen, "copy-05", path, number, evidence)
 
         fragments = segments_in_quotes(text, '"')
         if '"""' in text:

@@ -12,6 +12,7 @@ Examples:
 
 from __future__ import annotations
 
+import bisect
 import re
 from pathlib import Path
 
@@ -59,22 +60,56 @@ GRADIENT_RE = re.compile(
 )
 PULSE_RE = re.compile(r"\brememberInfiniteTransition\s*\(|\binfiniteRepeatable\s*\(")
 TOAST_RE = re.compile(r"\bToast\.makeText\s*\(")
-# The literal may follow `Text(` or a named `text =` argument; resources stay out of this check.
-TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*(?:text\s*=\s*)?\"([^\"]+)\"")
-CONTENT_DESC_RE = re.compile(r"\bcontentDescription\s*=\s*\"([^\"]+)\"")
+# The literal may follow `Text(` or a named `text =` argument; resources stay out of this check. Both
+# are matched on the whole file, so the literal may start on a later line than the call (`Text(\n
+# text = "Submit"\n)`); the literal itself is one line, as a Kotlin string is.
+TEXT_CALL_RE = re.compile(r"\bText\s*\(\s*(?:text\s*=\s*)?\"([^\"\n]+)\"")
+CONTENT_DESC_RE = re.compile(r"\bcontentDescription\s*=\s*\"([^\"\n]+)\"")
 
 
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
     masker = CodeMasker("kotlin")
+    lines = read_lines(path)
+    # Every line is masked in order, so a block comment's state carries on. `code` blanks comments
+    # and strings; `text` blanks comments only. Masking keeps each line's length, so an offset in
+    # the joined copies is an offset in the joined source.
+    codes: list[str] = []
+    texts: list[str] = []
+    for line in lines:
+        codes.append(masker.mask(line))
+        texts.append(masker.uncommented)
+    source = "\n".join(lines)
+    whole_code = "\n".join(codes)
+    starts: list[int] = []
+    offset = 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line) + 1
 
-    for number, line in enumerate(read_lines(path), 1):
-        # `code` blanks comments and strings; `text` blanks comments only. A line left empty by
-        # that (blank, a comment, or inside a block comment) has nothing to report, but a line whose
-        # comment closes before live code, `/* disabled */ Text("OK")`, is read like any other.
-        code = masker.mask(line)
-        text = masker.uncommented
+    # copy-05: vague Text/contentDescription labels, the call and its literal on one line or several.
+    # Text("OK") is often a button label in Compose, so report it as a candidate. A call counts only
+    # where its name is live code (not in a comment or a string); the finding is on the name's line.
+    labels: dict[int, list[str]] = {}
+    for pattern, name, evidence in (
+        (TEXT_CALL_RE, "Text", 'Text("{}")'),
+        (CONTENT_DESC_RE, "contentDescription", 'contentDescription="{}"'),
+    ):
+        for match in pattern.finditer(source):
+            if not whole_code.startswith(name, match.start()):
+                continue
+            label = clean_text(match.group(1))
+            if v_button_match(label):
+                index = bisect.bisect_right(starts, match.start()) - 1
+                labels.setdefault(index, []).append(evidence.format(label))
+
+    for index, line in enumerate(lines):
+        number = index + 1
+        code, text = codes[index], texts[index]
+        # A line left empty by masking (blank, a comment, or inside a block comment) has nothing to
+        # report, but a line whose comment closes before live code, `/* disabled */ Text("OK")`, is
+        # read like any other.
         if not text.strip():
             continue
 
@@ -88,20 +123,8 @@ def scan_file(path: Path) -> list[dict]:
         if live_search(TOAST_RE, line, code):
             record(findings, seen, "behavior-06", path, number, line_evidence(line))
 
-        # copy-05: vague Text/contentDescription labels. Text("OK") is often a
-        # button label in Compose, so report it as a candidate.
-        for match in TEXT_CALL_RE.finditer(line):
-            if not code.startswith("Text", match.start()):
-                continue  # inside a comment or a string
-            label = clean_text(match.group(1))
-            if v_button_match(label):
-                record(findings, seen, "copy-05", path, number, f'Text("{label}")')
-        for match in CONTENT_DESC_RE.finditer(line):
-            if not code.startswith("contentDescription", match.start()):
-                continue
-            label = clean_text(match.group(1))
-            if v_button_match(label):
-                record(findings, seen, "copy-05", path, number, f'contentDescription="{label}"')
+        for evidence in labels.get(index, []):
+            record(findings, seen, "copy-05", path, number, evidence)
 
         fragments = segments_in_quotes(text, '"')
         if '"""' in text:
