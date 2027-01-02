@@ -28,6 +28,7 @@
     "./skills/device-toggles",
     "./skills/talkback-speak",
     "./skills/contrast-check",
+    "./skills/release-train-check",
     "./skills/coderabbit-merge-queue"
   ]
 }

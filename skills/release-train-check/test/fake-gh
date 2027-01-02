@@ -1,0 +1,81 @@
+#!/bin/bash
+# A stand-in for `gh` for scripts/collect.sh, driven by fixture files in $FAKE_DIR. Every call is
+# logged to $FAKE_DIR/log. A query is keyed by what it asks for, with "/" written as "_":
+#   run-<workflow>     gh run list --workflow <workflow>
+#   ci-<branch>        gh run list --branch <branch>
+#   issue-search       gh issue list --search …
+#   issue-label-<l>    gh issue list --label <l>
+#   pr-label-<l>       gh pr list --label <l>
+#   base-<branch>      gh pr list --base <branch>
+#   pr-search          gh pr list --search …
+#   release-list       gh release list
+# out-<key> is the answer: a JSON array cut to the limit, then projected to the --json fields, then
+# filtered by --jq when given; a missing file means []. fail-<key> holds stderr lines, and the call
+# exits 1.
+#
+# The fake answers as the real gh does on the points the collector relies on (checked against
+# `gh <cmd> --help` for gh 2.102; a fake more generous than gh hides a query that would truncate):
+#   - no --limit: run list returns 20, issue list, pr list and release list return 30;
+#   - --json F,G: each object holds only F and G (a field gh does not list for the command exits 1);
+#   - gh api is not modelled: the collector makes no API call (see the limits note in collect.sh).
+set -u
+echo "$*" >>"$FAKE_DIR/log"
+cmd="${1:-} ${2:-}"
+filter=''; limit=''; wf=''; br=''; base=''; label=''; json=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q|--jq) filter="$2"; shift 2 ;;
+    --limit) limit="$2"; shift 2 ;;
+    --workflow) wf="$2"; shift 2 ;;
+    --branch) br="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
+    --label) label="$2"; shift 2 ;;
+    --json) json="$2"; shift 2 ;;
+    --search|--repo|-R|--state) shift 2 ;;
+    *) shift ;;
+  esac
+done
+# the JSON fields each command lists under `gh <cmd> --help` ("JSON FIELDS"), and gh's default --limit
+case "$cmd" in
+  "run list")
+    if [ -n "$wf" ]; then key="run-$wf"; else key="ci-$br"; fi
+    fields=" attempt conclusion createdAt databaseId displayTitle event headBranch headSha name number startedAt status updatedAt url workflowDatabaseId workflowName "
+    default_limit=20 ;;
+  "issue list")
+    if [ -n "$label" ]; then key="issue-label-$label"; else key="issue-search"; fi
+    fields=" assignees author blockedBy blocking body closed closedAt closedByPullRequestsReferences comments createdAt id isPinned issueType labels milestone number parent projectCards projectItems reactionGroups state stateReason subIssues subIssuesSummary title updatedAt url "
+    default_limit=30 ;;
+  "pr list")
+    if [ -n "$label" ]; then key="pr-label-$label"; elif [ -n "$base" ]; then key="base-$base"; else key="pr-search"; fi
+    fields=" additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url "
+    default_limit=30 ;;
+  "release list")
+    key="release-list"
+    fields=" createdAt isDraft isImmutable isLatest isPrerelease name publishedAt tagName "
+    default_limit=30 ;;
+  *) echo "fake-gh: unexpected call: $cmd" >&2; exit 2 ;;
+esac
+key="$(tr / _ <<<"$key")"
+if [ -e "$FAKE_DIR/fail-$key" ]; then cat "$FAKE_DIR/fail-$key" >&2; exit 1; fi
+# --json: every named field must be one this command lists, as gh rejects an unknown one
+if [ -n "$json" ]; then
+  for f in ${json//,/ }; do
+    case "$fields" in
+      *" $f "*) ;;
+      *) echo "Unknown JSON field: \"$f\"" >&2; exit 1 ;;
+    esac
+  done
+fi
+data="$(cat "$FAKE_DIR/out-$key" 2>/dev/null || echo '[]')"
+limit="${limit:-$default_limit}"
+if jq -e 'type == "array"' <<<"$data" >/dev/null 2>&1; then
+  data="$(jq -c --argjson l "$limit" '.[:$l]' <<<"$data")"
+  if [ -n "$json" ]; then
+    # gh writes each requested field, null when the object lacks it, and no other field
+    if projected="$(jq -c --arg f "$json" '($f | split(",")) as $fs
+        | map(. as $o | reduce $fs[] as $k ({}; .[$k] = $o[$k]))' <<<"$data")"; then
+      data="$projected"
+    fi
+  fi
+fi
+if [ -n "$filter" ]; then jq -r "$filter" <<<"$data"; else printf '%s\n' "$data"; fi
