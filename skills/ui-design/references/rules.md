@@ -19,7 +19,7 @@ The **Check** column names deterministic helpers. Everything else is an agent ch
 | ID | Rule and fix | Exceptions | Sources | Check |
 | --- | --- | --- | --- | --- |
 | copy-01 | Delete text the user does not need in order to act. Remove helper lines, repeated labels, low-value counts, timestamps, KPI tiles, and share bars unless someone can act on them. | Keep prices, limits, deadlines, consequences, legal/safety information, and format hints people genuinely get wrong. | S1-P1-02, S1-P1-05, GW-01, GW-12, GW-13, S9-P01 | agent |
-| copy-02 | Say each fact once. Do not repeat a heading as a subtitle or a label as a helper line. | Legal or safety repetition may be required; a receipt or summary may need to repeat a value out of context. | GW-03, GW-04, GW-05 | agent |
+| copy-02 | Say each fact once. Do not repeat a heading as a subtitle or a label as a helper line. | Legal or safety repetition may be required; a receipt or summary may need to repeat a value out of context. | GW-04 | agent |
 | copy-03 | Write plain, literal copy. Name the thing or action; no slogans, cute headings, or "X, not Y" phrasing. | Marketing headlines are allowed to sell, but still write them plainly. | S1-P1-04, GW-06 | agent |
 | copy-04 | Use the user's words, with one term per concept across every surface. Do not leak codebase names, device IDs, or internal jargon unless the audience is expert users who use those terms. | Domain terms the audience genuinely uses. | S4-P4-06, GW-02 | agent |
 | copy-05 | Button labels name the exact action ("Create invoice", "Send invite", not "Submit", "OK", or "Confirm"). | Cancel, Close, and Back already say what they do. | S2-P2-06, GW-07 | script: scan_web, scan_compose_ui, scan_swiftui, audit_browser |

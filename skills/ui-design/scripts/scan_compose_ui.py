@@ -20,6 +20,7 @@ from _common import (
     check_copy_patterns,
     clean_text,
     line_evidence,
+    live_search,
     read_lines,
     record,
     run_scan,
@@ -43,11 +44,13 @@ RULES = {
     "visual-05",
 }
 
-COMMENT_RE = re.compile(r"^\s*(?://|/\*|\*)")
+# Gaps are bounded or run only over characters the next token cannot start with, so a long run of
+# `Icons.` or `painterResource(` is not rescanned from each occurrence. `Icons.Filled.AutoAwesome`
+# still matches: the icon name is found on its own.
 SPARKLE_RE = re.compile(
-    r"\b(?:Icons\.[A-Za-z0-9_.]*?)?(?:AutoAwesome|Sparkles?)\b"
-    r"|\bR\.drawable\.[a-z0-9_]*sparkle[a-z0-9_]*"
-    r"|painterResource\s*\([^)]*sparkle",
+    r"\b(?:AutoAwesome|Sparkles?)\b"
+    r"|\bR\.drawable\.[a-z0-9_]{0,128}sparkle"
+    r"|painterResource\s*\([^)]{0,256}sparkle",
     re.IGNORECASE,
 )
 GRADIENT_RE = re.compile(
@@ -64,21 +67,25 @@ CONTENT_DESC_RE = re.compile(r"\bcontentDescription\s*=\s*\"([^\"]+)\"")
 def scan_file(path: Path) -> list[dict]:
     findings: list[dict] = []
     seen: set[tuple] = set()
-    masker = CodeMasker()
+    masker = CodeMasker("kotlin")
 
     for number, line in enumerate(read_lines(path), 1):
-        # Comments and string contents are blanked for the candidate checks that read code.
+        # `code` blanks comments and strings; `text` blanks comments only. A line left empty by
+        # that (blank, a comment, or inside a block comment) has nothing to report, but a line whose
+        # comment closes before live code, `/* disabled */ Text("OK")`, is read like any other.
         code = masker.mask(line)
-        if not line.strip() or COMMENT_RE.match(line):
+        text = masker.uncommented
+        if not text.strip():
             continue
 
-        if SPARKLE_RE.search(line):
+        # A pattern counts only where it starts in live code, never inside a comment or a string.
+        if live_search(SPARKLE_RE, line, code):
             record(findings, seen, "visual-05", path, number, line_evidence(line))
-        if GRADIENT_RE.search(line):
+        if live_search(GRADIENT_RE, line, code):
             record(findings, seen, "visual-02", path, number, line_evidence(line))
-        if PULSE_RE.search(line):
+        if live_search(PULSE_RE, line, code):
             record(findings, seen, "visual-03", path, number, line_evidence(line))
-        if TOAST_RE.search(line):
+        if live_search(TOAST_RE, line, code):
             record(findings, seen, "behavior-06", path, number, line_evidence(line))
 
         # copy-05: vague Text/contentDescription labels. Text("OK") is often a
@@ -96,10 +103,10 @@ def scan_file(path: Path) -> list[dict]:
             if v_button_match(label):
                 record(findings, seen, "copy-05", path, number, f'contentDescription="{label}"')
 
-        fragments = segments_in_quotes(line, '"')
-        if '"""' in line:
+        fragments = segments_in_quotes(text, '"')
+        if '"""' in text:
             # Keep raw string contents as a simple fallback for single-line strings.
-            for raw in re.findall(r'"""([\s\S]*?)"""', line):
+            for raw in re.findall(r'"""([\s\S]*?)"""', text):
                 fragments.append(raw)
         for fragment in fragments:
             if not fragment.strip():

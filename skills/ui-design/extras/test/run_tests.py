@@ -7,8 +7,11 @@ Usage:
 Covers:
 - static scanner positive/negative fixtures for web, Compose, SwiftUI;
 - JSON output, --only filtering, --strict exit codes, invalid flags/paths;
-- audit_browser.js in headless Chrome on positive/negative fixtures;
-- validate_kb.py, including a broken-source-map negative test.
+- audit_browser.js in headless Chrome on positive/negative fixtures (skipped without Chrome),
+  and its pure parts (copy patterns, CLS session windows) in Node (skipped without Node);
+- comment and string masking for web, Kotlin and Swift, as invariant tables;
+- a runtime bound on adversarial inputs for every scanner;
+- validate_kb.py, with negative tests that each mutate a copy of the KB.
 """
 
 from __future__ import annotations
@@ -146,6 +149,50 @@ def assert_findings_match_summary(payload: dict, label: str) -> None:
     assert per_rule == summary["byRule"], (
         f"{label}: findings per rule {per_rule} differ from summary.byRule {summary['byRule']}"
     )
+
+
+BROWSER_DISPLAY_CAP = 30  # audit_browser.js MAX_PER_RULE
+
+
+def assert_browser_findings_match_summary(report: dict, label: str) -> None:
+    """Each rule's listed findings must be what its summary count allows: all of them, up to the cap.
+
+    Comparing totals alone lets a finding carry the wrong rule: relabel a copy-05 finding as copy-07
+    and the totals are unchanged.
+    """
+    summary = report["summary"]
+    listed: dict[str, int] = {}
+    for item in report["findings"]:
+        listed[item["rule"]] = listed.get(item["rule"], 0) + 1
+    expected = {rule: min(count, BROWSER_DISPLAY_CAP) for rule, count in summary["byRule"].items() if count}
+    assert listed == expected, f"{label}: listed per rule {listed}, summary allows {expected}"
+    assert summary["displayed"] == len(report["findings"]), label
+    assert summary["total"] == sum(summary["byRule"].values()), f"{label}: total must count every candidate"
+    over = sorted(rule for rule, count in summary["byRule"].items() if count > BROWSER_DISPLAY_CAP)
+    assert sorted(summary["rulesWithMoreCandidates"]) == over, f"{label}: {summary['rulesWithMoreCandidates']} vs {over}"
+
+
+def test_browser_summary_check_catches_relabelled_findings() -> None:
+    # A synthetic report, so the check itself is pinned even where no browser is installed.
+    report = {
+        "summary": {"total": 33, "displayed": 32, "byRule": {"copy-05": 2, "layout-07": 31}, "rulesWithMoreCandidates": ["layout-07"]},
+        "findings": [{"rule": "copy-05"}, {"rule": "copy-05"}] + [{"rule": "layout-07"}] * 30,
+    }
+    assert_browser_findings_match_summary(report, "valid")
+    broken = [
+        ("relabelled copy-05 as copy-07", lambda r: r["findings"].__setitem__(0, {"rule": "copy-07"})),
+        ("a capped rule lists fewer than the cap", lambda r: r["findings"].pop()),
+        ("a finding dropped from an uncapped rule", lambda r: r["findings"].pop(0)),
+        ("a capped rule not reported as capped", lambda r: r["summary"].__setitem__("rulesWithMoreCandidates", [])),
+    ]
+    for name, mutate in broken:
+        mutated = json.loads(json.dumps(report))
+        mutate(mutated)
+        try:
+            assert_browser_findings_match_summary(mutated, name)
+        except AssertionError:
+            continue
+        raise AssertionError(f"summary check passed a broken report: {name}")
 
 
 def scan_target(scanner: str, target: Path | str, extra: list[str] | None = None, cwd: Path | None = None):
@@ -323,13 +370,7 @@ def test_browser_audit() -> None:
         f"browser positive missed {sorted(BROWSER_RULES - found)}, "
         f"extra {sorted(found - BROWSER_RULES)}"
     )
-    summary = positive["summary"]
-    assert summary["total"] == sum(summary["byRule"].values()), "total must count every candidate, capped or not"
-    assert summary["displayed"] == len(positive["findings"])
-    if summary["rulesWithMoreCandidates"]:
-        assert summary["total"] > summary["displayed"]
-    else:
-        assert summary["total"] == summary["displayed"]
+    assert_browser_findings_match_summary(positive, "browser positive")
     for item in positive["findings"]:
         assert set(item) == {"rule", "selector", "evidence"}, f"bad browser finding shape: {item}"
         assert item["rule"] in BROWSER_RULES
@@ -349,6 +390,7 @@ def test_browser_audit() -> None:
         )
         capped_html.write_text(f"<!doctype html><html><body>{boxes}</body></html>", encoding="utf-8")
         capped = run_browser_audit(chrome, str(capped_html))
+    assert_browser_findings_match_summary(capped, "browser capped")
     capped_summary = capped["summary"]
     assert capped_summary["byRule"]["visual-02"] == 35, capped_summary
     assert "visual-02" in capped_summary["rulesWithMoreCandidates"]
@@ -369,6 +411,7 @@ def test_browser_audit() -> None:
             encoding="utf-8",
         )
         table = run_browser_audit(chrome, str(table_html))
+    assert_browser_findings_match_summary(table, "browser row-header table")
     assert table["summary"]["byRule"].get("layout-12", 0) >= 1, table["summary"]
 
     # A saturated oklch() glow is a coloured shadow like an rgb() one. The browser hands the
@@ -383,7 +426,9 @@ def test_browser_audit() -> None:
         claims_html = Path(tmp) / "claims.html"
         claims = "".join(f"<p>Trusted by {n} teams</p>" for n in range(1, 36))
         claims_html.write_text(f"<!doctype html><html><body>{claims}</body></html>", encoding="utf-8")
-        claims = run_browser_audit(chrome, str(claims_html))["summary"]
+        claims_report = run_browser_audit(chrome, str(claims_html))
+    assert_browser_findings_match_summary(claims_report, "browser claims")
+    claims = claims_report["summary"]
     assert claims["byRule"]["copy-11"] == 35, claims
     assert claims["displayed"] == 30 and claims["total"] == sum(claims["byRule"].values()), claims
     assert "copy-11" in claims["rulesWithMoreCandidates"], claims
@@ -401,7 +446,9 @@ def test_browser_audit() -> None:
             "<!doctype html><html><body style=\"margin:0\">" + "".join(parts) + "</body></html>",
             encoding="utf-8",
         )
-        pairs = run_browser_audit(chrome, str(pairs_html))["summary"]
+        pairs_report = run_browser_audit(chrome, str(pairs_html))
+    assert_browser_findings_match_summary(pairs_report, "browser pairs")
+    pairs = pairs_report["summary"]
     assert pairs["byRule"].get("layout-07", 0) > 30, pairs
     assert "layout-07" in pairs["rulesWithMoreCandidates"], pairs
 
@@ -418,11 +465,13 @@ def test_browser_audit() -> None:
             encoding="utf-8",
         )
         rows = run_browser_audit(chrome, str(rows_html))
+    assert_browser_findings_match_summary(rows, "browser rows")
     wrapped = [f["evidence"] for f in rows["findings"] if f["rule"] == "layout-09"]
     assert not any('"Ready"' in text or '"Short"' in text for text in wrapped), wrapped
     assert any('"Wraps across lines"' in text for text in wrapped), wrapped
 
     negative = run_browser_audit(chrome, "browser-negative.html")
+    assert_browser_findings_match_summary(negative, "browser negative")
     assert negative["summary"]["total"] == 0, (
         f"browser negative fixture produced findings: {negative['findings']}"
     )
@@ -564,13 +613,18 @@ def test_web_button_labels() -> None:
         page = Path(tmp) / "buttons.jsx"
         page.write_text(
             '<button aria-label="Confirm"><svg /></button>\n'
-            '<button onClick={() => save()}>Submit</button>\n',
+            '<button onClick={() => save()}>Submit</button>\n'
+            # A handler with blocks nested to any depth still ends where its braces balance.
+            '<button onClick={() => { if (a) { b() } }}>Submit</button>\n'
+            '<button aria-label="Confirm" onClick={() => { if (a) { if (b) { c() } } }}><svg /></button>\n',
             encoding="utf-8",
         )
         _, payload = scan_target("scan_web.py", page)
     hits = {(f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05"}
     assert (1, 'aria-label "Confirm"') in hits, hits
     assert (2, 'button label "Submit"') in hits, hits
+    assert (3, 'button label "Submit"') in hits, hits
+    assert (4, 'aria-label "Confirm"') in hits, hits
 
 
 def test_web_multiline_button_tags() -> None:
@@ -596,10 +650,22 @@ def test_web_multiline_button_tags() -> None:
 
 def test_button_tag_pattern_is_linear() -> None:
     scan_web = load_script("scan_web")
-    started = time.monotonic()
-    assert scan_web.BUTTON_TEXT_RE.search("<button " + "{" * 10000) is None
-    assert scan_web.BUTTON_TEXT_RE.search("<button x=\"" + "a" * 10000) is None
-    assert time.monotonic() - started < 1.0, "button tag pattern backtracks"
+    cases = {
+        "unclosed braces": "<button " + "{" * 10000,
+        "unclosed quote": "<button x=\"" + "a" * 10000,
+        "unclosed brace per opener": "<button {" * 8000,
+        "nested braces per opener": "<button {" * 5000 + "}" * 5000 + ">x<",
+        "openers with no >": "<button " * 8000,
+        "quoted > per opener": '<button title=">' * 8000,
+        "buttons in a prop expression": "<a x={" + "<button " * 8000 + "}>",
+    }
+    for name, source in cases.items():
+        started = time.monotonic()
+        scan_web.button_labels(source)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{name}: button tag scan is superlinear ({elapsed:.2f}s)"
+    assert scan_web.button_labels(cases["unclosed braces"]) == []
+    assert scan_web.button_labels(cases["unclosed quote"]) == []
 
 
 def test_web_commented_out_buttons() -> None:
@@ -625,12 +691,12 @@ def test_button_text_pattern_is_linear_on_whitespace() -> None:
     # A run of blank lines before a JSX expression: the old overlapping-whitespace form took seconds here.
     worst = "<button>\n" + " \n" * 800 + "{label}</button>\n"
     started = time.monotonic()
-    assert scan_web.BUTTON_TEXT_RE.search(worst) is None
+    assert scan_web.button_labels(worst) == []
     elapsed = time.monotonic() - started
     assert elapsed < 1.0, f"button text pattern backtracks: {elapsed:.2f}s on 800 blank lines"
     # The capture still holds the label without its surrounding whitespace.
-    match = scan_web.BUTTON_TEXT_RE.search("<button>\n   Submit  \n</button>")
-    assert match and match.group(1) == "Submit", match and match.group(1)
+    labels = scan_web.button_labels("<button>\n   Submit  \n</button>")
+    assert labels == ["Submit"], labels
 
 
 def test_web_comment_markers_in_attribute_values() -> None:
@@ -731,7 +797,7 @@ WEB_MASKING_CASES = [
         "indented block comment keeps the code after it",
         "\t  /* <button>Submit</button> */ <button>Submit</button>\n",
         "\t  " + B("/* <button>Submit</button> */") + " <button>Submit</button>\n",
-        [],  # the line loop skips a line that opens with a comment, so only the masked copy is pinned
+        [(1, 'button label "Submit"')],  # a closed leading comment hides nothing after it
     ),
     (
         "line comment at a line start",
@@ -824,10 +890,70 @@ WEB_MASKING_CASES = [
         [],
     ),
     (
-        "a comparison is not a tag, so its string is read as text",
+        "a comparison is not a tag, and a JS string after it stays a string",
         'if (a <b) s = "<!-- <button>Submit</button> -->";\n',
-        'if (a <b) s = "' + B("<!-- <button>Submit</button> -->") + '";\n',
+        'if (a <b) s = "<!-- <button>Submit</button> -->";\n',
+        [],  # the button is in an HTML comment inside the string, so it is not live markup either
+    ),
+    (
+        "a comment opener in a JS string does not mask the markup after it",
+        'const marker = "<!--";\nexport const F = () => <button>Submit</button>;\n',
+        'const marker = "<!--";\nexport const F = () => <button>Submit</button>;\n',
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "a block comment opener in a JS string, then a button on the same line",
+        "const a = '/*', b = `<!--`; <button>Submit</button>\n",
+        "const a = '/*', b = `<!--`; <button>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "a string after return or => is a string",
+        'function f() { return "<!--" }\nconst g = () => "<!--";\n<button>OK</button>\n',
+        'function f() { return "<!--" }\nconst g = () => "<!--";\n<button>OK</button>\n',
+        [(3, 'button label "OK"')],
+    ),
+    (
+        "markup inside a JS string is still read for buttons",
+        "el.innerHTML = '<button aria-label=\"Confirm\"><svg/></button><button>Submit</button>';\n",
+        "el.innerHTML = '<button aria-label=\"Confirm\"><svg/></button><button>Submit</button>';\n",
+        [(1, 'aria-label "Confirm"'), (1, 'button label "Submit"')],
+    ),
+    (
+        "an apostrophe in prose is not a string opener",
+        "<p>Don't <!-- <button>Submit</button> --></p>\n",
+        "<p>Don't " + B("<!-- <button>Submit</button> -->") + "</p>\n",
         [],
+    ),
+    (
+        "nested braces in a button handler do not hide its label",
+        '<button onClick={() => { if (a) { b() } }} aria-label="Confirm">Submit</button>\n',
+        '<button onClick={() => { if (a) { b() } }} aria-label="Confirm">Submit</button>\n',
+        [(1, 'aria-label "Confirm"'), (1, 'button label "Submit"')],
+    ),
+    (
+        "a button passed as a JSX prop is read",
+        "<Dialog footer={<button>Submit</button>} />\n<List render={() => <button>OK</button>} />\n",
+        "<Dialog footer={<button>Submit</button>} />\n<List render={() => <button>OK</button>} />\n",
+        [(1, 'button label "Submit"'), (2, 'button label "OK"')],
+    ),
+    (
+        "a commented-out button in a JSX prop is not",
+        "<Dialog footer={/* <button>Submit</button> */ null} />\n",
+        "<Dialog footer={" + B("/* <button>Submit</button> */") + " null} />\n",
+        [],
+    ),
+    (
+        "a closed leading comment hides nothing after it",
+        "/* disabled */ <button>Submit</button>\n",
+        B("/* disabled */") + " <button>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "a commented-out gradient before live markup is not a finding",
+        '<!-- <div class="bg-gradient-to-r"> --> <button>OK</button>\n',
+        B('<!-- <div class="bg-gradient-to-r"> -->') + " <button>OK</button>\n",
+        [(1, 'button label "OK"')],
     ),
     (
         "blank lines are left alone",
@@ -872,7 +998,7 @@ def test_web_comment_masking_is_linear_on_openers() -> None:
     for name, source in cases.items():
         started = time.monotonic()
         masked = scan_web.mask_markup_comments(source)
-        list(scan_web.BUTTON_TEXT_RE.finditer(masked))
+        scan_web.button_labels(source)
         elapsed = time.monotonic() - started
         assert elapsed < 1.0, f"{name}: comment masking backtracks ({elapsed:.2f}s)"
         assert len(masked) == len(source), name
@@ -892,6 +1018,88 @@ def test_swift_argument_braces_are_linear() -> None:
     elapsed = time.monotonic() - started
     assert elapsed < 1.0, f"swift label tracking is quadratic ({elapsed:.2f}s)"
     assert hits == [(1, 'Text("Submit")')], hits
+
+
+def test_layout_shift_reports_the_largest_session_window() -> None:
+    # watchLayoutShift under a fake PerformanceObserver: the browser's own CLS timing is not needed.
+    script = r"""
+globalThis.window = globalThis;
+let callback = null;
+class FakeObserver {
+  constructor(cb) { callback = cb; }
+  observe() {}
+  disconnect() {}
+}
+FakeObserver.supportedEntryTypes = ["layout-shift"];
+globalThis.PerformanceObserver = FakeObserver;
+require(process.argv[1]);
+const audit = globalThis.__uiAudit;
+const cases = JSON.parse(process.argv[2]);
+(async () => {
+  const out = [];
+  for (const shifts of cases) {
+    const pending = audit.watchLayoutShift(5);
+    callback({ getEntries: () => shifts.map(([startTime, value, input]) => ({ startTime, value, hadRecentInput: !!input })) });
+    out.push((await pending).cls);
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+    cases = [
+        ([[100, 0.1], [2100, 0.1]], 0.1),  # a 2 s gap: two windows, the largest is 0.1 (the sum was 0.2)
+        ([[100, 0.1], [900, 0.1]], 0.2),  # under 1 s apart: one window
+        ([[0, 0.1], [900, 0.1], [1800, 0.1], [2700, 0.1], [3600, 0.1], [4500, 0.1], [5400, 0.1]], 0.6),  # 5 s cap
+        ([[100, 0.05], [2000, 0.2], [2500, 0.1], [4000, 0.3]], 0.3),  # the largest window, not the last
+        ([[100, 0.1, True], [200, 0.05]], 0.05),  # a shift after input is not counted
+        ([], 0),
+    ]
+    proc = run_cmd([_node(), "-e", script, str(SCRIPTS / "audit_browser.js"), json.dumps([c for c, _ in cases])])
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout)
+    assert got == [expected for _, expected in cases], got
+
+
+PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+
+def test_browser_aspect_ratio_and_rtl_alignment() -> None:
+    chrome = find_chrome()
+    if not chrome:
+        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "ratio.html"
+        cell = "<td class='{cls}'>{n}</td>"
+        rows = "".join(
+            "<tr>" + cell.format(cls="start", n=f"1,20{i}.50") + cell.format(cls="end", n=f"3.0{i}") + "</tr>"
+            for i in range(4)
+        )
+        page.write_text(
+            "<!doctype html><html><head><style>"
+            "img{display:block;width:40px} .css-auto{aspect-ratio:auto} .css-both{aspect-ratio:auto 16 / 9}"
+            " td{font-variant-numeric:tabular-nums} td.start{text-align:start} td.end{text-align:end}"
+            "</style></head><body>"
+            + "".join(
+                f'<img id="{name}" {attrs} src="{PIXEL}" alt="">'
+                for name, attrs in (
+                    ("inline-auto", 'style="aspect-ratio:auto"'),
+                    ("inline-both", 'style="aspect-ratio:auto 16 / 9"'),
+                    ("css-auto", 'class="css-auto"'),
+                    ("css-both", 'class="css-both"'),
+                    ("inline-ratio", 'style="aspect-ratio:4/3"'),
+                )
+            )
+            + f'<table dir="rtl"><thead><tr><th>A</th><th>B</th></tr></thead><tbody>{rows}</tbody></table>'
+            "</body></html>",
+            encoding="utf-8",
+        )
+        report = run_browser_audit(chrome, str(page))
+    assert_browser_findings_match_summary(report, "ratio page")
+    missing = sorted(f["selector"] for f in report["findings"] if f["rule"] == "layout-10")
+    # `auto` alone reserves nothing, inline or in a stylesheet; a ratio does, with or without `auto`.
+    assert missing == ["#css-auto", "#inline-auto"], missing
+    # In a right-to-left table, `start` is the right edge and `end` the left one: only column 1 is reported.
+    numeric = [f["evidence"] for f in report["findings"] if f["rule"] == "layout-12"]
+    assert len(numeric) == 1 and numeric[0].startswith("numeric column 1:"), numeric
 
 
 def test_browser_scrollbar_zero_dimension() -> None:
@@ -1030,6 +1238,272 @@ def test_swift_label_call_does_not_leak_into_siblings() -> None:
     assert swift_copy05_hits(later) == [], swift_copy05_hits(later)
 
 
+def compose_copy05_hits(source: str) -> list[tuple[int, str]]:
+    with tempfile.TemporaryDirectory() as tmp:
+        screen = Path(tmp) / "Screen.kt"
+        screen.write_text(source, encoding="utf-8")
+        _, payload = scan_target("scan_compose_ui.py", screen)
+    return sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+
+
+# (language, name, source lines, expected masked lines) for _common.CodeMasker, shared by the Kotlin
+# and Swift scanners. Each row pins one invariant of its docstring.
+CODE_MASKING_CASES = [
+    ("kotlin", "nested block comment stays masked to its own close",
+     ["/* outer", "/* inner */", 'Text("Submit")', "*/", 'Text("OK")'],
+     ["        ", "           ", "              ", "  ", "Text(    )"]),
+    ("swift", "nested block comment stays masked to its own close",
+     ['/* a /* b */ Button("Submit") {} */ x'],
+     [" " * len('/* a /* b */ Button("Submit") {} */ ') + "x"]),
+    ("kotlin", "a raw-string quote inside a nested comment opens nothing",
+     ['/* a /* b */ """ */', 'Text("OK")'],
+     ["                   ", "Text(    )"]),
+    ("kotlin", "a string inside interpolation does not end the outer string",
+     ['val s = "${format("/*")}"; Text("OK")'],
+     ["val s =                  ; Text(    )"]),
+    ("kotlin", "braces inside interpolation are counted",
+     ['val s = "${mapOf(1 to "}").size}" + x'],
+     ["val s =                           + x"]),
+    ("kotlin", "an escaped dollar is not interpolation",
+     ['val s = "\\${"; Text("OK")'],
+     ["val s =      ; Text(    )"]),
+    ("kotlin", "interpolation inside a raw string, a brace in its nested string",
+     ['val s = """a ${"}"} b""" + x'],
+     ["val s = " + " " * len('"""a ${"}"} b"""') + " + x"]),
+    ("kotlin", "a raw string ends at the last quote of its run",
+     ['val s = """x""""; Text("OK")'],
+     ["val s =         ; Text(    )"]),
+    ("swift", "a string inside interpolation does not end the outer string",
+     ['let s = "\\(format("/*"))"; Text("OK")'],
+     ["let s =                  ; Text(    )"]),
+    ("swift", "an escaped backslash before ( is not interpolation",
+     ['let s = "\\\\("; Text("OK")'],
+     ["let s =      ; Text(    )"]),
+    ("swift", "${ is plain text in Swift",
+     ['let s = "${"; Text("OK")'],
+     ["let s =     ; Text(    )"]),
+    ("kotlin", "a one-line string closes at its line end, with what it opened",
+     ['val s = "${a', 'Text("OK")'],
+     ["val s =     ", "Text(    )"]),
+    ("kotlin", "a char literal holding a quote opens no string",
+     ["val c = '\"'; Text(\"OK\")"],
+     ["val c =    ; Text(    )"]),
+]
+
+
+def test_code_masking_table() -> None:
+    common = load_common()
+    for language, name, lines, expected in CODE_MASKING_CASES:
+        masker = common.CodeMasker(language)
+        masked = [masker.mask(line) for line in lines]
+        assert masked == expected, f"{language} {name}: masked {masked!r}, expected {expected!r}"
+        assert [len(m) for m in masked] == [len(line) for line in lines], f"{language} {name}: lengths"
+    # Linear on a long nested comment and a long interpolation chain.
+    for language, line in (
+        ("kotlin", "/* " * 20000 + "*/ " * 20000),
+        ("kotlin", '"${"' * 10000),
+        ("swift", '"\\("' * 10000),
+    ):
+        started = time.monotonic()
+        common.CodeMasker(language).mask(line)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{language}: masking is superlinear ({elapsed:.2f}s)"
+
+
+def test_native_comments_and_interpolation_end_to_end() -> None:
+    # Commented-out code stays out; a string with a comment opener in it hides nothing after it.
+    nested = '/* outer\n/* inner */\nText("Submit")\n*/\nText("OK")\n'
+    assert compose_copy05_hits(nested) == [(5, 'Text("OK")')], compose_copy05_hits(nested)
+    swift_nested = '/* outer\n/* inner */\nButton("Submit") {}\n*/\nButton("OK") {}\n'
+    assert swift_copy05_hits(swift_nested) == [(5, 'Button("OK")')], swift_copy05_hits(swift_nested)
+    interp = 'val s = "${format("/*")}"\nText("Submit")\n'
+    assert compose_copy05_hits(interp) == [(2, 'Text("Submit")')], compose_copy05_hits(interp)
+    swift_interp = 'let s = "\\(format("/*"))"\nButton("Submit") {}\n'
+    assert swift_copy05_hits(swift_interp) == [(2, 'Button("Submit")')], swift_copy05_hits(swift_interp)
+    # A closed leading comment hides nothing after it, and its own text is never a finding.
+    assert compose_copy05_hits('/* disabled */ Text("Submit")\n') == [(1, 'Text("Submit")')]
+    assert swift_copy05_hits('/* disabled */ Button("Submit") {}\n') == [(1, 'Button("Submit")')]
+    with tempfile.TemporaryDirectory() as tmp:
+        kt = Path(tmp) / "A.kt"
+        kt.write_text('/* Icons.AutoAwesome Brush.linearGradient( */ Text("x")\n', encoding="utf-8")
+        swift = Path(tmp) / "A.swift"
+        swift.write_text('/* LinearGradient( .repeatForever( */ Text("x")\n', encoding="utf-8")
+        for target in (kt, swift):
+            scanner = "scan_compose_ui.py" if target.suffix == ".kt" else "scan_swiftui.py"
+            _, payload = scan_target(scanner, target)
+            assert payload["summary"]["total"] == 0, payload["findings"]
+        web = Path(tmp) / "A.tsx"
+        web.write_text(
+            '<!-- <div className="bg-gradient-to-r animate-pulse"> --> <p>x</p>\n'
+            '/* off */ <div className="bg-gradient-to-r">x</div>\n',
+            encoding="utf-8",
+        )
+        _, payload = scan_target("scan_web.py", web)
+        lines = sorted((f["rule"], f["line"]) for f in payload["findings"])
+        assert lines == [("visual-02", 2)], lines
+
+
+# (name, source, expected copy-05 hits) for the Swift label tracker.
+SWIFT_LABEL_CASES = [
+    ("a Text in the action closure is not the label",
+     'Button {\n    let _ = Text("Submit")\n} label: {\n    Text("OK")\n}\n', [(4, 'Text("OK")')]),
+    ("Button(role:) keeps its action closure out of the label",
+     'Button(role: .destructive) {\n    let _ = Text("Submit")\n} label: {\n    Text("OK")\n}\n', [(4, 'Text("OK")')]),
+    ("label: on the line after the action closure",
+     'Button {\n    save()\n}\nlabel: {\n    Text("Submit")\n}\n', [(5, 'Text("Submit")')]),
+    ("label: and its brace on separate lines",
+     'Button {\n    save()\n} label:\n{\n    Text("Submit")\n}\n', [(5, 'Text("Submit")')]),
+    ("the trailing closure of Button(action:) is the label",
+     'Button(action: save) {\n    Text("Submit")\n}\n', [(2, 'Text("Submit")')]),
+    ("the trailing closure of Button(action:) opens on the next line",
+     'Button(action: save)\n{\n    Text("Submit")\n}\n', [(3, 'Text("Submit")')]),
+    ("the trailing closure of Button(intent:) is the label",
+     'Button(intent: SaveIntent()) { Text("Submit") }\n', [(1, 'Text("Submit")')]),
+    ("the trailing closure of Button(\"Title\") is the action",
+     'Button("Save") {\n    let _ = Text("Submit")\n}\n', []),
+    ("a sibling after the action closure is not a label",
+     'Button {\n    save()\n}\nText("Submit")\n', []),
+    ("a sibling after the trailing label is not a label",
+     'VStack {\n    Button(action: save) { Text("OK") }\n    Text("Submit")\n}\n', [(2, 'Text("OK")')]),
+    ("Label's first trailing closure is its title",
+     'Label {\n    Text("Submit")\n} icon: {\n    Image(systemName: "xmark")\n}\n', [(2, 'Text("Submit")')]),
+]
+
+
+def test_swift_label_closures_table() -> None:
+    for name, source, expected in SWIFT_LABEL_CASES:
+        hits = swift_copy05_hits(source)
+        assert hits == expected, f"{name}: {hits}"
+    # The lookahead across lines stays linear: many closures, each followed by blank lines.
+    source = ("Button {\n" + "\n" * 20 + "}\n") * 3000 + 'Button(action: save)\n{ Text("Submit") }\n'
+    started = time.monotonic()
+    hits = swift_copy05_hits(source)
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"swift label lookahead is superlinear ({elapsed:.2f}s)"
+    assert hits == [(source.count("\n"), 'Text("Submit")')], hits
+
+
+# (scanner, file name, adversarial source) for the runtime bound. Each row is a shape that was quadratic
+# or worse in one of the scanners' patterns, sized so the old pattern took 3 s or more (most over 10 s),
+# or guards a scan added since (button tags, JS strings in text, the Swift label lookahead, brackets).
+# Each must scan in well under a second.
+_SPAN = '<span class="uppercase tracking-wide">Label</span>'
+RUNTIME_BOUND_CASES = [
+    ("scan_web.py", "stats.tsx", 'const s = "' + "1," * 16000 + '";\n'),
+    ("scan_web.py", "stats-double.tsx", 'const s = "' + "1,," * 11000 + '";\n'),
+    ("scan_compose_ui.py", "Stats.kt", 'val s = "' + "1," * 16000 + '"\n'),
+    ("scan_swiftui.py", "Stats.swift", 'let s = "' + "1," * 16000 + '"\n'),
+    ("scan_web.py", "caps.html", "<div>" + _SPAN * 1000 + "</div>\n"),
+    ("scan_web.py", "caps-one-tag.html", '<span class="' + "uppercase tracking-wide " * 2000 + '">x</span>\n'),
+    ("scan_web.py", "caps-brackets.html", '<span class="uppercase ' + "tracking-[" * 30000 + '">x</span>\n'),
+    ("scan_web.py", "ssr.tsx", "const s = {" + " textTransform: 'uppercase'," * 6000 + "};\n"),
+    ("scan_web.py", "scrollbar.css",
+     ", ".join(f".list{i}::-webkit-scrollbar" for i in range(6000)) + " { width: 4px; }\n"),
+    ("scan_web.py", "unclosed.css", ".a::-webkit-scrollbar " * 6000 + "{ width: 4px;\n"),
+    ("scan_web.py", "eyebrow.css", "a " * 20000 + "{ color: red; }\n"),
+    ("scan_web.py", "attrs.html", '<input type="submit" ' + "a-" * 16000 + ">\n"),
+    ("scan_web.py", "inputs.html", "<input " * 32000 + "\n"),
+    ("scan_web.py", "anim.css", ".a { " + "animation: " * 4000 + "}\n"),
+    ("scan_web.py", "bg.css", ".a { " + "background: " * 8000 + "}\n"),
+    ("scan_web.py", "buttons.tsx", "<button {" * 8000 + "\n"),
+    ("scan_web.py", "strings.tsx", 'x = "' * 8000 + "\n"),
+    ("scan_web.py", "lucide.html", '<i class="' + "lucide-" * 8000 + '"></i>\n'),
+    ("scan_web.py", "brackets.md.html", "<p>" + "[" * 30000 + "</p>\n"),
+    ("scan_swiftui.py", "Closures.swift", "Button {\n}\n" * 6000),
+    ("scan_swiftui.py", "Shadow.swift", ".shadow(" * 8000 + "\n"),
+    ("scan_compose_ui.py", "Icons.kt", "Icons." * 8000 + "\n"),
+    ("scan_compose_ui.py", "Painter.kt", "painterResource(" * 8000 + "\n"),
+]
+
+
+def test_scanners_have_a_runtime_bound() -> None:
+    for scanner, name, source in RUNTIME_BOUND_CASES:
+        module = load_script(scanner.removesuffix(".py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / name
+            target.write_text(source, encoding="utf-8")
+            started = time.monotonic()
+            module.scan_file(target)
+            elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{scanner} {name}: {elapsed:.2f}s on {len(source)} bytes"
+
+
+def test_bounded_patterns_still_match() -> None:
+    common = load_common()
+    claims = [
+        m.group(0)
+        for text in ("10,000+ happy customers", "1,200 five-star reviews", "Trusted by 1,000", "2.5x faster")
+        for m in [common.STATS_RE.search(text)]
+        if m
+    ]
+    assert claims == ["10,000+ happy customers", "1,200 five-star reviews", "Trusted by 1,000", "2.5x faster"], claims
+    assert common.STATS_RE.search("1," * 16000) is None
+    scan_web = load_script("scan_web")
+    # One element's classes, in any order and split across cn() arguments, are a candidate;
+    # classes of two different elements never combine.
+    assert scan_web.tiny_caps('<p className={cn("uppercase tracking-wide", "text-xs")}>x</p>')
+    assert scan_web.tiny_caps('<p class="text-[11px] tracking-[0.2em] uppercase">x</p>')
+    assert not scan_web.tiny_caps('<p class="uppercase tracking-wide">a</p><p class="text-xs">b</p>')
+    assert scan_web.tiny_caps("<p style={{ textTransform: 'uppercase', letterSpacing: 2 }}>x</p>")
+    assert not scan_web.tiny_caps(_SPAN * 50)
+    with tempfile.TemporaryDirectory() as tmp:
+        css = Path(tmp) / "bars.css"
+        css.write_text(
+            ".a::-webkit-scrollbar, .b::-webkit-scrollbar { width: 0; }\n"
+            ".c::-webkit-scrollbar { width: 4px; }\n"
+            ".d::-webkit-scrollbar { display: none }\n",
+            encoding="utf-8",
+        )
+        hidden = sorted(f["line"] for f in scan_web.scan_file(css) if f["rule"] == "behavior-09")
+    assert hidden == [1, 3], hidden
+    assert scan_web.ATTR_RE.findall('<input type="submit" value="Go">') == [("type", "submit"), ("value", "Go")]
+
+
+def _node() -> str:
+    node = shutil.which("node")
+    if not node:
+        raise SkipTest("node not found; the audit_browser.js unit checks need it")
+    return node
+
+
+def _audit_copy_patterns() -> dict[str, tuple[str, str]]:
+    source = (SCRIPTS / "audit_browser.js").read_text(encoding="utf-8")
+    found = {}
+    for rule in ("copy-11", "copy-12", "copy-13", "copy-14"):
+        match = re.search(r'pageMatches\(\s*"%s",\s*/(.*?)/([a-z]*)\s*\)' % rule, source, re.S)
+        assert match, f"audit_browser.js has no pageMatches for {rule}"
+        found[rule] = (match.group(1), match.group(2))
+    return found
+
+
+def test_browser_copy_patterns_match_the_scanners() -> None:
+    # The browser audit keeps its own copy of the copy-11..14 expressions; they must not drift.
+    common = load_common()
+    expected = {
+        "copy-11": common.STATS_RE, "copy-12": common.HYPE_RE,
+        "copy-13": common.VAGUE_ERROR_RE, "copy-14": common.GREETING_RE,
+    }
+    for rule, (body, flags) in _audit_copy_patterns().items():
+        assert body == expected[rule].pattern, f"{rule}: audit_browser.js differs from _common.py"
+        assert flags == "i", (rule, flags)
+    # And in the engine that runs them, the bounded copy-11 stays linear and still counts claims.
+    body, _ = _audit_copy_patterns()["copy-11"]
+    script = (
+        "const re = new RegExp(process.argv[1], 'gi');"
+        "function count(text) { re.lastIndex = 0; let n = 0, m;"
+        "  while ((m = re.exec(text)) !== null) { n++; if (m.index === re.lastIndex) re.lastIndex++; } return n; }"
+        "const t0 = performance.now();"
+        "const slow = count('1,'.repeat(16000)) + count('1,,'.repeat(11000));"
+        "const ms = performance.now() - t0;"
+        "console.log(JSON.stringify({ms, slow, claims: count('10,000+ happy customers and 1,200 five-star reviews')}));"
+    )
+    proc = run_cmd([_node(), "-e", script, body])
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["slow"] == 0 and result["claims"] == 2, result
+    assert result["ms"] < 500, f"copy-11 in JS took {result['ms']:.0f} ms on 32 KB"
+
+
 def test_compose_named_text_argument() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         screen = Path(tmp) / "Screen.kt"
@@ -1072,6 +1546,116 @@ def test_validate_kb_checks_skill_links() -> None:
         assert "SKILL.md" in bad.stderr and "missing-rules.md" in bad.stderr, bad.stderr
 
 
+def _kb_copy(tmp: str) -> Path:
+    """A copy of the skill (and the companion it links to) that validates clean before any mutation."""
+    skills = Path(tmp) / "skills"
+    dest = skills / "ui-design"
+    shutil.copytree(SKILL_ROOT, dest, ignore=shutil.ignore_patterns("__pycache__", "extras"))
+    shutil.copytree(SKILL_ROOT.parent / "a11y-audit", skills / "a11y-audit")
+    control = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+    assert control.returncode == 0, f"unmutated KB copy must validate: {control.stderr}"
+    return dest
+
+
+def _replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert text.count(old) == 1, f"{path.name}: expected one {old!r}"
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _append(path: Path, extra: str) -> None:
+    path.write_text(path.read_text(encoding="utf-8") + extra, encoding="utf-8")
+
+
+def _rule_row(dest: Path, rule: str) -> str:
+    return next(
+        line for line in (dest / "references" / "rules.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith(f"| {rule} |")
+    )
+
+
+# (name, mutation of a KB copy, text the error must contain). Each row is a KB defect that a filter
+# ahead of the check used to drop unseen; the validator must exit 1 and name it.
+KB_NEGATIVE_CASES = [
+    *(
+        (
+            f"committed {suffix} media",
+            lambda dest, suffix=suffix: (dest / "references" / f"asset{suffix}").write_bytes(b"x"),
+            f"asset{suffix}: media files must not be committed",
+        )
+        for suffix in (".svg", ".avif", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov", ".SVG")
+    ),
+    (
+        "malformed ID row inside the canonical table",
+        lambda dest: _replace_once(
+            dest / "references" / "rules.md",
+            _rule_row(dest, "copy-14"),
+            _rule_row(dest, "copy-14") + "\n| copy-001 | Extra rule | None | S1-P1-01 | agent |",
+        ),
+        "invalid rule ID 'copy-001'",
+    ),
+    (
+        "well-formed but unknown rule ID declared by a scanner",
+        lambda dest: _replace_once(dest / "scripts" / "scan_web.py", '    "copy-05",\n', '    "copy-05",\n    "copy-99",\n'),
+        "scan_web: implements unknown rule copy-99",
+    ),
+    *(
+        (
+            f"malformed rule ID {bad!r} declared by a scanner",
+            lambda dest, bad=bad: _replace_once(
+                dest / "scripts" / "scan_web.py", '    "copy-05",\n', f'    "copy-05",\n    "{bad}",\n'
+            ),
+            f"scan_web: malformed rule ID {bad!r}",
+        )
+        for bad in ("copy-999", "copy-1", "Copy-05")
+    ),
+    (
+        "unknown rule ID declared by the browser audit",
+        lambda dest: _replace_once(dest / "scripts" / "audit_browser.js", '\n    "copy-05",\n', '\n    "copy-05",\n    "copy-999",\n'),
+        "audit_browser: malformed rule ID 'copy-999'",
+    ),
+    (
+        "link fragment with no heading in its target",
+        lambda dest: _replace_once(
+            dest / "SKILL.md",
+            "3. Read [references/rules.md](references/rules.md)",
+            "3. Read [references/rules.md](references/rules.md#missing-rule-section)",
+        ),
+        "references/rules.md#missing-rule-section",
+    ),
+    (
+        "fragment-only link with no heading in the same file",
+        lambda dest: _append(dest / "references" / "catalog.md", "\nSee [below](#no-such-heading).\n"),
+        "'#no-such-heading' names no heading or anchor in catalog.md",
+    ),
+    (
+        "a rule cites a source whose map row names another rule",
+        lambda dest: _replace_once(dest / "references" / "rules.md", "| GW-04 | agent |", "| GW-03, GW-04 | agent |"),
+        "copy-02 cites GW-03, but sources.md maps GW-03 only to copy-06",
+    ),
+]
+
+
+def test_validate_kb_rejects_filtered_defects() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = _kb_copy(tmp)
+        # Fragments that do resolve pass: a heading slug, a fragment-only link and an explicit anchor.
+        _append(
+            dest / "references" / "catalog.md",
+            "\n[rules](rules.md#copy-and-content) [top](#source-snapshot-checked-2026-12-29)"
+            ' <a id="pinned"></a>[pinned](#pinned)\n',
+        )
+        ok = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+        assert ok.returncode == 0, f"resolvable fragments were rejected: {ok.stderr}"
+    for name, mutate, expected in KB_NEGATIVE_CASES:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = _kb_copy(tmp)
+            mutate(dest)
+            bad = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
+            assert bad.returncode == 1, f"{name}: expected exit 1, got {bad.returncode}\n{bad.stdout}"
+            assert expected in bad.stderr, f"{name}: {expected!r} not in {bad.stderr}"
+
+
 class SkipTest(Exception):
     pass
 
@@ -1111,6 +1695,7 @@ TESTS = [
     ("compose scanner fixtures/flags", test_compose_scanner),
     ("swift scanner fixtures/flags", test_swift_scanner),
     ("browser audit (headless Chrome)", test_browser_audit),
+    ("browser summary check catches relabelled findings", test_browser_summary_check_catches_relabelled_findings),
     ("KB validator positive/negative", test_validate_kb),
     ("scanner edge cases", test_scanner_edge_cases),
     ("findings match summary", test_findings_match_summary),
@@ -1123,6 +1708,8 @@ TESTS = [
     ("web commented-out buttons are not candidates", test_web_commented_out_buttons),
     ("web button text pattern is linear on whitespace", test_button_text_pattern_is_linear_on_whitespace),
     ("browser scrollbar zero dimension (0, 0px, 0.0 vs 0.5em)", test_browser_scrollbar_zero_dimension),
+    ("layout shift reports the largest session window, not the sum", test_layout_shift_reports_the_largest_session_window),
+    ("browser aspect-ratio and RTL alignment", test_browser_aspect_ratio_and_rtl_alignment),
     ("swift named label closures in the argument list", test_swift_named_label_closures_in_argument_list),
     ("web comment markers in attribute values stay intact", test_web_comment_markers_in_attribute_values),
     ("web JSX comment stops at its first block close", test_web_jsx_comment_stops_at_first_block_close),
@@ -1135,6 +1722,13 @@ TESTS = [
     ("swift Label(...) call does not leak into siblings", test_swift_label_call_does_not_leak_into_siblings),
     ("compose commented-out labels are not candidates", test_compose_commented_out_labels_are_not_candidates),
     ("KB validator checks SKILL.md links", test_validate_kb_checks_skill_links),
+    ("code masking table (Kotlin and Swift: nesting, interpolation)", test_code_masking_table),
+    ("native comments and interpolation end to end", test_native_comments_and_interpolation_end_to_end),
+    ("swift label closures table (action vs label, next-line braces)", test_swift_label_closures_table),
+    ("scanners have a runtime bound on adversarial inputs", test_scanners_have_a_runtime_bound),
+    ("bounded patterns still match what they should", test_bounded_patterns_still_match),
+    ("browser copy patterns match the scanners (and are linear in JS)", test_browser_copy_patterns_match_the_scanners),
+    ("KB validator rejects defects a filter used to hide", test_validate_kb_rejects_filtered_defects),
 ]
 
 

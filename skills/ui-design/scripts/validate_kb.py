@@ -4,10 +4,11 @@
 Checks:
 - canonical rule table shape, unique IDs, expected category counts, and source codes;
 - all 50 video tips and 53 gwevans bullets are mapped once to existing rules;
-- every mapped rule cites its source code, and every cited code is in a map;
+- every mapped rule cites its source code, every cited code is in a map, and the map
+  row of every cited video or gwevans code lists the rule that cites it;
 - profile tip references exist;
-- each script's implemented rule IDs exist and match the rules.md Check column;
-- local Markdown links resolve;
+- each script's declared rule IDs are well formed, exist and match the rules.md Check column;
+- local Markdown links resolve, fragments included (a heading or an explicit anchor);
 - no video/image media was committed with the skill.
 
 Exit 0 when valid, 1 with errors otherwise.
@@ -38,18 +39,40 @@ SCRIPT_FILES = {
     "scan_swiftui.py": "scan_swiftui",
     "audit_browser.js": "audit_browser",
 }
-MEDIA_SUFFIXES = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
+# Video and image formats, vector ones included: the skill links to its sources, it never ships them.
+MEDIA_SUFFIXES = {
+    # video
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".flv", ".ogv", ".mpg", ".mpeg", ".3gp",
+    # raster and vector images
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".apng", ".svg", ".svgz", ".bmp", ".ico",
+    ".tif", ".tiff", ".heic", ".heif", ".jxl",
+}
+# A data row of a canonical rule table: everything between the pipes of a `| ... |` line.
+TABLE_ROW_RE = re.compile(r"^\|(.*)\|\s*$")
+RULE_TABLE_HEADER = ["ID", "Rule and fix", "Exceptions", "Sources", "Check"]
 
 
 def parse_rules(errors: list[str]) -> dict[str, dict[str, str]]:
     text = (REFS / "rules.md").read_text(encoding="utf-8")
     rules: dict[str, dict[str, str]] = {}
+    # Every row of every canonical table is read first, whatever its first cell holds, and only
+    # then is its ID checked: a pattern that picked the rows would drop a malformed one unseen.
+    in_table = False
     for lineno, line in enumerate(text.splitlines(), 1):
-        match = re.match(r"^\|\s*([a-z]+-\d{2})\s*\|", line)
-        if not match:
+        row = TABLE_ROW_RE.match(line.strip())
+        if not row:
+            in_table = False
             continue
-        rule_id = match.group(1)
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        cells = [c.strip() for c in row.group(1).split("|")]
+        if cells == RULE_TABLE_HEADER:
+            in_table = True
+            continue
+        if not in_table or all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            continue
+        rule_id = cells[0]
+        if not RULE_RE.match(rule_id):
+            errors.append(f"rules.md:{lineno}: invalid rule ID {rule_id!r} in the canonical table")
+            continue
         if len(cells) != 5:
             errors.append(f"rules.md:{lineno}: {rule_id} has {len(cells)} table cells, expected 5")
             continue
@@ -68,8 +91,6 @@ def parse_rules(errors: list[str]) -> dict[str, dict[str, str]]:
         if actual != expected:
             errors.append(f"rules.md: category {category} has {actual} rules, expected {expected}")
     for rid, row in rules.items():
-        if not RULE_RE.match(rid):
-            errors.append(f"rules.md: invalid rule ID {rid}")
         for field in ("rule", "exceptions", "sources", "check"):
             if not row[field]:
                 errors.append(f"rules.md: {rid} has an empty {field} column")
@@ -161,6 +182,14 @@ def parse_source_maps(errors: list[str], rules: dict[str, dict[str, str]]) -> tu
             f"(missing={sorted(expected_profile - profile_ids)})"
         )
 
+    # The other direction: a rule may cite a video tip or a gwevans bullet only if that source's
+    # map row lists the rule, so a reader can trace every citation back through the map.
+    source_maps = {**video_map, **gwevans_map}
+    for rid, row in rules.items():
+        for code in [c.strip() for c in row["sources"].split(",") if c.strip()]:
+            if code in source_maps and rid not in source_maps[code]:
+                errors.append(f"rules.md: {rid} cites {code}, but sources.md maps {code} only to {', '.join(source_maps[code])}")
+
     allowed_source_re = re.compile(r"^(?:S[1-5]-P[1-5]-\d{2}|GW-\d{2}|S9-P\d{2})$")
     for rid, row in rules.items():
         codes = [c.strip() for c in row["sources"].split(",") if c.strip()]
@@ -192,8 +221,9 @@ def parse_script_rules() -> dict[str, set[str]]:
         else:
             block_match = re.search(r"RULE_IDS\s*=\s*\[(.*?)\]", text, re.S)
             block = block_match.group(1) if block_match else ""
-        rule_ids = set(re.findall(r"""["']((?:copy|visual|hierarchy|layout|behavior|consistency|process)-\d{2})["']""", block))
-        implemented[short_name] = rule_ids
+        # Every quoted entry is read, not only the ones shaped like a rule ID: a filter here would
+        # drop `"copy-999"` or `"copy-1"` before the checks below could reject it.
+        implemented[short_name] = set(re.findall(r"""["']([^"'\n]*)["']""", block))
     return implemented
 
 
@@ -201,7 +231,9 @@ def check_script_coverage(errors: list[str], rules: dict[str, dict[str, str]]) -
     implemented = parse_script_rules()
     for script_name, ids in implemented.items():
         for rid in sorted(ids):
-            if rid not in rules:
+            if not RULE_RE.match(rid):
+                errors.append(f"{script_name}: malformed rule ID {rid!r}")
+            elif rid not in rules:
                 errors.append(f"{script_name}: implements unknown rule {rid}")
         for rid, row in rules.items():
             mentions = script_name in row["check"]
@@ -257,23 +289,67 @@ def check_skill_and_links(errors: list[str]) -> None:
 
     # SKILL.md links into references/ too, so a broken workflow link must fail as well.
     linked_docs = ([skill] if skill.exists() else []) + sorted(REFS.glob("*.md"))
+    anchor_cache: dict[Path, set[str]] = {}
     for md in linked_docs:
         text = md.read_text(encoding="utf-8")
-        for target in re.findall(r"!?\[[^\]]*\]\(([^)]+)\)", text):
-            if target.startswith(("http://", "https://", "mailto:", "#")):
+        # Link text holds no bracket, so a run of `[` is not rescanned from each one.
+        for target in re.findall(r"!?\[[^\][]*\]\(([^()\s]+)(?:\s+\"[^\"]*\")?\)", text):
+            if target.startswith(("http://", "https://", "mailto:")):
                 continue
-            path_part = target.split("#", 1)[0]
-            if not path_part:
-                continue
-            resolved = (md.parent / path_part).resolve()
+            path_part, _, fragment = target.partition("#")
+            # A fragment-only link points into the document it is written in.
+            resolved = (md.parent / path_part).resolve() if path_part else md.resolve()
             if not resolved.exists():
                 errors.append(f"{md.relative_to(ROOT)}: broken local link target {target!r}")
+                continue
+            if fragment and resolved.suffix.lower() == ".md":
+                if resolved not in anchor_cache:
+                    anchor_cache[resolved] = markdown_anchors(resolved.read_text(encoding="utf-8"))
+                if fragment not in anchor_cache[resolved]:
+                    errors.append(
+                        f"{md.relative_to(ROOT)}: link {target!r} names no heading or anchor in {resolved.name}"
+                    )
     catalog_text = (REFS / "catalog.md").read_text(encoding="utf-8")
     if "**68 canonical rules**" not in catalog_text:
         errors.append("catalog.md: expected '**68 canonical rules**' summary")
     for word in ("Source snapshot", "Thread resources", "Primary standards", "Known limits"):
         if word not in catalog_text:
             errors.append(f"catalog.md: missing section/content {word!r}")
+
+
+def heading_slug(heading: str) -> str:
+    """GitHub's anchor for a heading: lower case, punctuation dropped, each space a hyphen."""
+    text = re.sub(r"<[^<>]+>", "", heading)  # inline HTML
+    text = re.sub(r"!?\[([^\][]*)\]\([^()]*\)", r"\1", text)  # a link keeps its text
+    text = text.replace("`", "").strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+def markdown_anchors(text: str) -> set[str]:
+    """Every fragment a Markdown file answers to: heading slugs (`-1`, `-2` for repeats) and HTML ids."""
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading = re.match(r" {0,3}#{1,6}(?:[ \t]|$)", line)
+        if heading:
+            title = line[heading.end() :].rstrip()
+            # An optional closing run of `#` goes, but only after a space (`C#` keeps its hash).
+            unhashed = title.rstrip("#")
+            if unhashed != title and (not unhashed or unhashed[-1] in " \t"):
+                title = unhashed
+            slug = heading_slug(title)
+            seen = counts.get(slug, 0)
+            counts[slug] = seen + 1
+            anchors.add(slug if seen == 0 else f"{slug}-{seen}")
+    anchors.update(re.findall(r"""<a\s[^<>]*?\b(?:id|name)\s*=\s*["']([^"'<>]+)["']""", text, re.I))
+    return anchors
 
 
 def check_no_media(errors: list[str]) -> None:

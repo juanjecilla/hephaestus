@@ -32,13 +32,17 @@ RULE_ID_RE = re.compile(r"^(?:copy|visual|hierarchy|layout|behavior|consistency|
 
 VAGUE_BUTTONS = {"submit", "ok", "okay", "confirm", "go", "proceed"}
 
+# A number such as `10,000` is read from its first digit (`(?<!\d[,.])` stops a match from starting
+# again after each separator) and for at most 32 characters: an unbounded `[\d,.]*` rescanned the rest
+# of a long `1,1,1,...` or `1,,1,,...` run from every digit in it (quadratic: seconds at 8 KB).
+# audit_browser.js carries the same expression; run_tests.py fails if the two drift apart.
 STATS_RE = re.compile(
     r"\b(?:"
-    r"\d[\d,.]*\+?\s*(?:happy\s+)?(?:customers|users|teams|businesses|companies|countries|reviews|ratings?)"
+    r"(?<!\d[,.])\d[\d,.]{0,31}\+?\s*(?:happy\s+)?(?:customers|users|teams|businesses|companies|countries|reviews|ratings?)"
     r"|\d+(?:\.\d+)?x\s+(?:faster|better|more\s+productive|cheaper|higher|lower)"
-    r"|(?:trusted|loved)\s+by\s+\d[\d,.]*\+?"
+    r"|(?:trusted|loved)\s+by\s+\d[\d,.]{0,31}\+?"
     r"|\d+(?:\.\d+)?\s*%\s+(?:faster|uptime|satisfaction|less\s+churn)"
-    r"|\d[\d,.]*\+?\s+(?:five|5)[- ]star\s+reviews"
+    r"|(?<!\d[,.])\d[\d,.]{0,31}\+?\s+(?:five|5)[- ]star\s+reviews"
     r")\b",
     re.IGNORECASE,
 )
@@ -303,61 +307,154 @@ def run_scan(
     return 0
 
 
-class CodeMasker:
-    """Blanks comments and string contents to spaces, keeping every line the same length.
+BLOCK_COMMENT_TOKEN_RE = re.compile(r"/\*|\*/")
 
-    A block comment or a multi-line string carries over to the following lines, so the
-    masker is fed each line of a file in order.
+
+class CodeMasker:
+    r"""Blanks comments and string contents to spaces, keeping every line the same length.
+
+    Shared by the Kotlin (`language="kotlin"`) and Swift (`language="swift"`) scanners. A block
+    comment or a multi-line string carries over to the following lines, so the masker is fed each
+    line of a file in order. It keeps a stack of contexts; the top one decides what a character is:
+
+    ===================  ==============================================  ===========================
+    Context              Opens                                           Ends
+    ===================  ==============================================  ===========================
+    code                 (the file)                                      (the file)
+    block comment        `/*` in code or interpolation                   the `*/` that matches it:
+                                                                         `/* a /* b */ c */` is one
+                                                                         comment (both languages nest)
+    string `"..."`       `"` in code or interpolation                    its closing `"`, or the end of
+                                                                         the line (then everything
+                                                                         opened inside it closes too)
+    raw string           three `"` in code or interpolation              the next run of three or more
+                                                                         `"`
+    interpolation        Kotlin `${` (brace depth) or Swift `\(`         the `}` or `)` that matches it
+                         (paren depth), inside either string
+    char literal         `'` in code or interpolation                    its closing `'` on that line
+    line comment         `//` in code or interpolation                   the end of the line
+    ===================  ==============================================  ===========================
+
+    Invariants:
+
+    1. Each output line has its input line's length, so a column in the masked copy is a column
+       in the source.
+    2. Everything but code is blanked, interpolation included: it sits inside a string.
+    3. Nothing inside a comment is lexed except the comment delimiters, and nothing inside a
+       string changes the file's comment state: `"${format("/*")}"` and `"\(format("/*"))"` are
+       strings from the first quote to the last, and `/* a /* b */ Text("x") */` is one comment.
+    4. Escapes are read before interpolation: Kotlin's `\$` and Swift's `\\(` stay literal.
+       Kotlin raw strings have no escapes; Swift multi-line strings do. Swift's `${` and Kotlin's
+       `\(` are plain text.
+    5. Linear time: each character is visited once.
+
+    Known limit: Swift extended delimiters (`#"..."#`) are read as ordinary strings.
     """
 
-    def __init__(self) -> None:
-        self.in_block = False
-        self.in_multiline = False
+    def __init__(self, language: str = "kotlin") -> None:
+        if language not in ("kotlin", "swift"):
+            raise ValueError(f"unknown language {language!r}")
+        self.swift = language == "swift"
+        # Frames: ["block", depth], ["str"], ["raw"], ["interp", depth].
+        self.stack: list[list] = []
+        # The last line fed, with only its comments blanked (strings kept): what the copy checks read.
+        self.uncommented = ""
+        self._line = ""
+        self._code: list[str] = []
+        self._kept: list[str] = []
 
     def mask(self, line: str) -> str:
-        out: list[str] = []
+        """Mask one line; also sets `uncommented` for it."""
+        self._line, self._code, self._kept = line, [], []
         i = 0
         n = len(line)
+        stack = self.stack
         while i < n:
-            if self.in_block:
-                end = line.find("*/", i)
-                stop = n if end == -1 else end + 2
-                self.in_block = end == -1
-                out.append(" " * (stop - i))
-                i = stop
-            elif self.in_multiline:
-                end = line.find('"""', i)
-                stop = n if end == -1 else end + 3
-                self.in_multiline = end == -1
-                out.append(" " * (stop - i))
-                i = stop
-            elif line.startswith("//", i):
-                out.append(" " * (n - i))
-                break
-            elif line.startswith("/*", i):
-                self.in_block = True
-                out.append("  ")
-                i += 2
-            elif line.startswith('"""', i):
-                self.in_multiline = True
-                out.append("   ")
-                i += 3
-            elif line[i] == "'":
-                # A Kotlin char literal such as '"' must not open a string.
-                j = i + 1
-                while j < n and line[j] != "'":
-                    j += 2 if line[j] == "\\" else 1
-                stop = min(j + 1, n)
-                out.append(" " * (stop - i))
-                i = stop
-            elif line[i] == '"':
-                j = i + 1
-                while j < n and line[j] != '"':
-                    j += 2 if line[j] == "\\" else 1
-                stop = min(j + 1, n)
-                out.append(" " * (stop - i))
-                i = stop
+            top = stack[-1][0] if stack else "code"
+            if top == "block":
+                token = BLOCK_COMMENT_TOKEN_RE.search(line, i)
+                if token is None:
+                    i = self._emit(i, n, "comment")
+                    break
+                stack[-1][1] += 1 if token.group(0) == "/*" else -1
+                if stack[-1][1] == 0:
+                    stack.pop()
+                i = self._emit(i, token.end(), "comment")
+            elif top in ("str", "raw"):
+                i = self._string(line, i)
             else:
-                out.append(line[i])
-                i += 1
-        return "".join(out)
+                i = self._code_char(line, i, interp=top == "interp")
+        # A one-line string cannot pass the end of its line, nor can anything opened inside it.
+        for index, frame in enumerate(stack):
+            if frame[0] == "str":
+                del stack[index:]
+                break
+        self.uncommented = "".join(self._kept)
+        return "".join(self._code)
+
+    def _emit(self, start: int, end: int, kind: str) -> int:
+        """Append `line[start:end]`: code is kept in both copies, a string only in `uncommented`."""
+        text = self._line[start:end]
+        blank = " " * (end - start)
+        self._code.append(text if kind == "code" else blank)
+        self._kept.append(blank if kind == "comment" else text)
+        return end
+
+    def _opens_interpolation(self, line: str, i: int) -> bool:
+        return line.startswith("\\(" if self.swift else "${", i)
+
+    def _string(self, line: str, i: int) -> int:
+        stack = self.stack
+        raw = stack[-1][0] == "raw"
+        if self._opens_interpolation(line, i):
+            stack.append(["interp", 1])
+            return self._emit(i, i + 2, "string")
+        char = line[i]
+        if char == "\\" and (self.swift or not raw):
+            return self._emit(i, min(i + 2, len(line)), "string")
+        if raw and line.startswith('"' * 3, i):
+            j = i + 3
+            while j < len(line) and line[j] == '"':
+                j += 1
+            stack.pop()
+            return self._emit(i, j, "string")
+        if not raw and char == '"':
+            stack.pop()
+        return self._emit(i, i + 1, "string")
+
+    def _code_char(self, line: str, i: int, *, interp: bool) -> int:
+        stack = self.stack
+        n = len(line)
+        char = line[i]
+        if line.startswith("//", i):
+            return self._emit(i, n, "comment")
+        if line.startswith("/*", i):
+            stack.append(["block", 1])
+            return self._emit(i, i + 2, "comment")
+        if line.startswith('"' * 3, i):
+            stack.append(["raw"])
+            return self._emit(i, i + 3, "string")
+        if char == '"':
+            stack.append(["str"])
+            return self._emit(i, i + 1, "string")
+        if char == "'":
+            # A Kotlin char literal such as '"' must not open a string.
+            j = i + 1
+            while j < n and line[j] != "'":
+                j += 2 if line[j] == "\\" else 1
+            return self._emit(i, min(j + 1, n), "string")
+        if interp:
+            opener, closer = ("(", ")") if self.swift else ("{", "}")
+            if char == opener:
+                stack[-1][1] += 1
+            elif char == closer:
+                stack[-1][1] -= 1
+                if stack[-1][1] == 0:
+                    stack.pop()
+            return self._emit(i, i + 1, "string")
+        return self._emit(i, i + 1, "code")
+
+
+def live_search(pattern: re.Pattern, line: str, code: str) -> bool:
+    """Whether `pattern` matches `line` at a position the masker left as code (not a comment or string)."""
+    return any(not code[m.start()].isspace() for m in pattern.finditer(line))

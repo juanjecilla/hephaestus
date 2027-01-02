@@ -70,7 +70,7 @@ Claude Code:
 
 Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, `device-toggles` and `contrast-check`, and `ui-design`, whose Android reference links to `a11y-audit`. Copy `a11y-audit` with those three too if you want `ui-design` to cover Android. Keep `a11y-audit` next to `ui-design` if you also want to run `ui-design`'s tests: `validate_kb.py` checks that link, so a copy without it fails validation.
 
-Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` (needs the `a11y-audit` folder beside `ui-design`, as above; uses headless Chrome when available for `audit_browser.js`, and skips that test if Chrome is missing).
+Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` from a checkout of this repo, or `python3 .agents/skills/ui-design/extras/test/run_tests.py` from the project root of a copied installation (use the folder you copied into, such as `~/.claude/skills/ui-design/extras/test/run_tests.py`). It needs the `a11y-audit` folder beside `ui-design`, as above. It uses headless Chrome when available for `audit_browser.js` and skips that test if Chrome is missing.
 
 Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`).
 

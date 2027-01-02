@@ -20,7 +20,6 @@ This is the map of what the `ui-design` skill knows: the canonical sources, the 
 
 Five one-minute videos posted 2026-12-24 through 2026-12-29, 10 tips each = **50 tips**, all reviewed frame-by-frame from downloaded copies. They are the backbone of the visual and interaction rules, with useful nuance added in replies:
 
-- The tips are strongest in parts 1–3, but parts 3–5 still matter even though they are less flashy ([P05](profile-tips.md#principles-and-design-advice)).
 - Rules are not blind bans. A left border on table rows is fine; the tell is the colored left accent on cards or rounded elements ([P02](profile-tips.md#principles-and-design-advice)).
 - The aim is intentional UI. If a pattern is really wanted, use it deliberately, not on autopilot ([P01](profile-tips.md#principles-and-design-advice)).
 

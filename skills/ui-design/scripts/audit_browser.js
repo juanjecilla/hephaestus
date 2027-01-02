@@ -47,6 +47,47 @@
     "behavior-09"
   ];
 
+  /* Whether a CSS aspect-ratio value holds a ratio: `16 / 9`, `1.5` or `auto 4/3`, not `auto`. */
+  function hasAspectRatio(value) {
+    return /\d/.test(String(value || ""));
+  }
+
+  /* Whether text-align puts text at the right edge. `start` and `end` are logical: in a right-to-left
+     box `start` is the right edge and `end` the left one. */
+  function alignsRight(align, direction) {
+    var rtl = direction === "rtl";
+    return (
+      align === "right" ||
+      align === "-webkit-right" ||
+      (align === "end" && !rtl) ||
+      (align === "start" && rtl)
+    );
+  }
+
+  /* CLS as the browser metric defines it: shifts are grouped into session windows (a window closes
+     after a 1 s gap or once it spans 5 s), and the score is the largest window's sum, not the sum of
+     every shift. Entries are { value, startTime } in start order. */
+  function sessionWindowCls(entries) {
+    var largest = 0;
+    var current = 0;
+    var first = null;
+    var previous = null;
+    entries.forEach(function (entry) {
+      if (
+        first === null ||
+        entry.startTime - previous >= 1000 ||
+        entry.startTime - first >= 5000
+      ) {
+        first = entry.startTime;
+        current = 0;
+      }
+      current += entry.value;
+      previous = entry.startTime;
+      if (current > largest) largest = current;
+    });
+    return largest;
+  }
+
   function clean(value) {
     return String(value == null ? "" : value).replace(/\s+/g, " ").trim();
   }
@@ -709,11 +750,10 @@
         el.matches("img, video, iframe") &&
         !(el.hasAttribute("width") && el.hasAttribute("height"))
       ) {
-        var inlineRatio = el.style && el.style.aspectRatio ? el.style.aspectRatio : "";
-        var computedRatio = String(style.aspectRatio || "auto");
-        var explicitRatio =
-          inlineRatio || (computedRatio && !/^auto(?:\s|$)/.test(computedRatio));
-        if (!explicitRatio) {
+        /* The computed value reflects an inline declaration and a stylesheet one alike. A ratio
+           reserves space whether or not `auto` comes with it (`auto 16 / 9` uses 16/9 until the
+           media loads); `auto` alone reserves nothing before then. */
+        if (!hasAspectRatio(style.aspectRatio) && !hasAspectRatio(el.style && el.style.aspectRatio)) {
           push("layout-10", el, "no width/height attributes or aspect-ratio");
         }
       }
@@ -944,8 +984,7 @@
         ) {
           var bad = column.numeric.filter(function (cell) {
             var style = cs(cell);
-            var align = style.textAlign;
-            var right = align === "right" || align === "end";
+            var right = alignsRight(style.textAlign, style.direction);
             var tabular = /tabular-nums/i.test(style.fontVariantNumeric || "");
             return !right || !tabular;
           });
@@ -1064,7 +1103,7 @@
     }
     pageMatches(
       "copy-11",
-      /\b(?:\d[\d,.]*\+?\s*(?:happy\s+)?(?:customers|users|teams|businesses|companies|countries|reviews|ratings?)|\d+(?:\.\d+)?x\s+(?:faster|better|more\s+productive|cheaper|higher|lower)|(?:trusted|loved)\s+by\s+\d[\d,.]*\+?|\d+(?:\.\d+)?\s*%\s+(?:faster|uptime|satisfaction|less\s+churn)|\d[\d,.]*\+?\s+(?:five|5)[- ]star\s+reviews)\b/i
+      /\b(?:(?<!\d[,.])\d[\d,.]{0,31}\+?\s*(?:happy\s+)?(?:customers|users|teams|businesses|companies|countries|reviews|ratings?)|\d+(?:\.\d+)?x\s+(?:faster|better|more\s+productive|cheaper|higher|lower)|(?:trusted|loved)\s+by\s+\d[\d,.]{0,31}\+?|\d+(?:\.\d+)?\s*%\s+(?:faster|uptime|satisfaction|less\s+churn)|(?<!\d[,.])\d[\d,.]{0,31}\+?\s+(?:five|5)[- ]star\s+reviews)\b/i
     );
     pageMatches(
       "copy-12",
@@ -1148,14 +1187,14 @@
         resolve({ supported: false, cls: 0, entries: [] });
         return;
       }
-      var cls = 0;
+      var shifts = [];
       var entries = [];
       var observer;
       try {
         observer = new PerformanceObserver(function (list) {
           list.getEntries().forEach(function (entry) {
             if (!entry.hadRecentInput) {
-              cls += entry.value;
+              shifts.push({ value: entry.value, startTime: entry.startTime });
               entries.push({
                 value: Math.round(entry.value * 10000) / 10000,
                 startTime: Math.round(entry.startTime)
@@ -1174,9 +1213,12 @@
         } catch (err) {
           /* ignore */
         }
+        shifts.sort(function (a, b) {
+          return a.startTime - b.startTime;
+        });
         resolve({
           supported: true,
-          cls: Math.round(cls * 10000) / 10000,
+          cls: Math.round(sessionWindowCls(shifts) * 10000) / 10000,
           entries: entries
         });
       }, ms || 1500);
