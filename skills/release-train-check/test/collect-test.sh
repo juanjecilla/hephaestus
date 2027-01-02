@@ -14,7 +14,10 @@ expect_not() { if ! grep -qF -- "$3" <<<"$2"; then ok "$1"; else bad "$1: '$3' u
 TMPS=()
 trap 'rm -rf "${TMPS[@]}"' EXIT
 
-# setup: a fake gh on PATH, and a clone of a bare origin that has the live release/hotfix heads
+# setup: a fake gh on PATH, and a clone of a bare origin that has the live release/hotfix heads.
+# Every branch has its own commit: main and develop share the seed (S), release/1.7.0 is R and
+# hotfix/1.7.1 is H, both children of S. So a run on one branch's head never matches another's.
+# RELEASE_SHA and HOTFIX_SHA are set for the tests that need the head commits.
 setup() {
   T="$(mktemp -d)"; TMPS+=("$T")
   FAKE_DIR="$T/fake"; export FAKE_DIR; mkdir -p "$FAKE_DIR/bin"
@@ -22,9 +25,13 @@ setup() {
   git init -q --bare "$T/origin.git"
   git init -q "$T/seed"
   git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m seed
-  for b in main develop release/1.7.0 hotfix/1.7.1 feat/x; do
-    git -C "$T/seed" push -q "$T/origin.git" "HEAD:refs/heads/$b"
-  done
+  S="$(git -C "$T/seed" rev-parse HEAD)"
+  R="$(git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit-tree "$S^{tree}" -p "$S" -m release-head)"
+  H="$(git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit-tree "$S^{tree}" -p "$S" -m hotfix-head)"
+  RELEASE_SHA="$R"; HOTFIX_SHA="$H"; export RELEASE_SHA HOTFIX_SHA
+  git -C "$T/seed" push -q "$T/origin.git" "$S:refs/heads/main" "$S:refs/heads/develop" "$S:refs/heads/feat/x"
+  git -C "$T/seed" push -q "$T/origin.git" "$R:refs/heads/release/1.7.0"
+  git -C "$T/seed" push -q "$T/origin.git" "$H:refs/heads/hotfix/1.7.1"
   git clone -q "$T/origin.git" "$T/work" 2>/dev/null
   W="$T/work"
   github_origin "$W" "$T/origin.git"
@@ -48,6 +55,8 @@ run() { jq -nc --argjson id "$1" --arg b "$2" --arg t "${3:-Release}" \
 pr() { jq -nc --argjson n "$1" --arg b "$2" --arg t "$3" '{number:$n,baseRefName:$b,title:$t}'; }
 # section HEADER OUTPUT: the lines under "## HEADER", up to the next section
 section() { awk -v h="## $1" '$0 == h { f = 1; next } /^## / { f = 0 } f' <<<"$2"; }
+# branch_block BRANCH SECTION: the "BRANCH sha" line of a CI block and the indented lines under it
+branch_block() { awk -v b="$1" 'index($0, b " ") == 1 { f = 1; print; next } /^[^ ]/ { f = 0 } f' <<<"$2"; }
 
 echo "collect.sh: the release run at position 7 is found with N=5"
 setup
@@ -168,25 +177,34 @@ ci_run() { jq -nc --argjson id "$1" --arg s "$2" --arg w "$3" --arg c "$4" \
 
 echo "collect.sh: a failed CI run on the branch head is shown even behind four or more newer runs"
 setup
-head_sha="$(git -C "$T/origin.git" rev-parse refs/heads/release/1.7.0)"
-old_sha="0000000000000000000000000000000000000001"  # an older commit: every branch here starts at the seed
+old_sha="0000000000000000000000000000000000000001"  # an older commit: no branch here has it
 put ci-release_1.7.0 \
-  "$(ci_run 401 "$head_sha" ci success)" "$(ci_run 402 "$head_sha" lint success)" \
-  "$(ci_run 403 "$head_sha" codeql success)" "$(ci_run 404 "$head_sha" release-tests failure)" \
-  "$(ci_run 405 "$old_sha" ci success)"
+  "$(ci_run 401 "$RELEASE_SHA" ci success)" "$(ci_run 402 "$RELEASE_SHA" lint success)" \
+  "$(ci_run 403 "$RELEASE_SHA" codeql success)" "$(ci_run 404 "$RELEASE_SHA" release-tests failure)" \
+  "$(ci_run 405 "$old_sha" ci success)" "$(ci_run 406 "$HOTFIX_SHA" ci success)"
 out="$(collect 5)"
 sec="$(section "live release branches: head vs CI" "$out")"
-expect_has "the failed head run is listed, with its workflow and conclusion" "$sec" "release-tests completed/failure (id 404)"
-expect_has "the runs of the head commit are all listed" "$sec" "(id 401)"
-expect_not "a run of an older commit is not listed under the head" "$sec" "(id 405)"
+blk="$(branch_block release/1.7.0 "$sec")"
+expect_has "the failed head run is listed, with its workflow and conclusion" "$blk" "release-tests completed/failure (id 404)"
+expect_has "the runs of the head commit are all listed" "$blk" "(id 401)"
+expect_not "a run of an older commit is not listed under the head" "$blk" "(id 405)"
+expect_not "a run on another branch's head is not listed under this one" "$blk" "(id 406)"
 expect_not "no cap reports a truncated list for a short history" "$sec" "only the newest"
+expect "the hotfix branch keeps its own block line" \
+  "$(grep -c '^hotfix/1.7.1 ' <<<"$sec")" "1"
 
 echo "collect.sh: a head commit with no CI runs says so for that commit"
 setup
-put ci-release_1.7.0 "$(ci_run 411 "$(git -C "$T/origin.git" rev-parse refs/heads/main)" ci success)"
+# the runs here are on the main commit and the hotfix head: neither is the release head
+put ci-release_1.7.0 "$(ci_run 411 "$(git -C "$T/origin.git" rev-parse refs/heads/main)" ci success)" \
+  "$(ci_run 412 "$HOTFIX_SHA" ci success)" "$(ci_run 413 "$(git -C "$T/origin.git" rev-parse refs/heads/main)" lint success)"
 out="$(collect 5)"
 sec="$(section "live release branches: head vs CI" "$out")"
-expect_has "the empty result names the commit" "$sec" "no CI runs for commit $(git -C "$T/origin.git" rev-parse --short=8 refs/heads/release/1.7.0) on this branch"
+blk="$(branch_block release/1.7.0 "$sec")"
+expect_has "the empty result names the release head commit" "$blk" "no CI runs for commit ${RELEASE_SHA:0:8} on this branch"
+expect_not "no run of another commit is listed under the release head" "$blk" "(id 411)"
+expect_not "and neither is the hotfix head's run" "$blk" "(id 412)"
+expect_not "and neither is the second main run" "$blk" "(id 413)"
 
 echo "collect.sh: an origin URL with userinfo never reaches any output"
 setup
