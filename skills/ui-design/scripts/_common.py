@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -88,6 +89,21 @@ def line_evidence(line: str) -> str:
     return truncate(line.strip())
 
 
+def _walk_pruned(root: Path) -> list[Path]:
+    """Every file below `root`, sorted as `sorted(root.rglob("*"))` would sort them.
+
+    An excluded directory (`node_modules`, `build`, a dot directory...) is pruned before it is
+    entered, so its files are never listed, stat'ed or sorted. Symlinked directories are not
+    followed, as `rglob` does not follow them.
+    """
+    found: list[Path] = []
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS and not d.startswith(".")]
+        base = Path(current)
+        found.extend(base / name for name in filenames)
+    return sorted(found)
+
+
 def iter_files(paths: list[str], suffixes: set[str]):
     """Yield existing files deterministically, skipping common generated dirs."""
     seen: set[Path] = set()
@@ -96,7 +112,7 @@ def iter_files(paths: list[str], suffixes: set[str]):
         if not root.exists():
             raise FileNotFoundError(raw)
         explicit_file = root.is_file()
-        candidates = [root] if explicit_file else sorted(root.rglob("*"))
+        candidates = [root] if explicit_file else _walk_pruned(root)
         for path in candidates:
             if not path.is_file():
                 continue

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -321,6 +322,7 @@ POSITIVE_LOCATIONS = {
 
 def assert_static_scanner(scanner: str, positive: str, negative: str, expected_rules: set[str]) -> None:
     code, payload = json_scan(scanner, positive)
+    full_findings = payload["findings"]
     locations = {(Path(f["path"]).name, f["line"], f["rule"]) for f in payload["findings"]}
     expected_locations = POSITIVE_LOCATIONS[positive]
     assert locations == expected_locations, (
@@ -367,11 +369,33 @@ def assert_static_scanner(scanner: str, positive: str, negative: str, expected_r
     assert payload["only"] == ["copy-05", "visual-02"]
     assert payload["findings"], f"{scanner} --only run listed no findings"
     assert_findings_match_summary(payload, f"{scanner} --only")
+    # --only filters, it never truncates: every finding of the selected rules in the full run is
+    # listed, each as often, so a filter that kept one finding per rule or per file fails here.
+    def finding_key(f: dict) -> tuple:
+        return (f["path"], f["line"], f["rule"], f["evidence"])
+
+    for selected in ({"copy-05", "visual-02"}, {"copy-05"}):
+        expected_only = Counter(finding_key(f) for f in full_findings if f["rule"] in selected)
+        if selected == {"copy-05", "visual-02"}:
+            only_payload = payload
+        else:
+            code, only_payload = json_scan(scanner, positive, ["--only", "copy-05"])
+            assert code == 0
+        got_only = Counter(finding_key(f) for f in only_payload["findings"])
+        assert got_only == expected_only, (
+            f"{scanner} --only {sorted(selected)}: missing {sorted((expected_only - got_only).elements())}, "
+            f"unexpected {sorted((got_only - expected_only).elements())}"
+        )
 
     proc = run_scanner(scanner, positive, ["--strict", "--only", "copy-05"])
     assert proc.returncode == 1, f"{scanner} strict --only should exit 1"
-    assert "[copy-05]" in proc.stdout
     assert "[visual-02]" not in proc.stdout
+    # The text report lists every copy-05 finding too, one line each.
+    copy05_lines = [line for line in proc.stdout.splitlines() if "[copy-05]" in line]
+    expected_copy05 = sum(1 for f in full_findings if f["rule"] == "copy-05")
+    assert len(copy05_lines) == expected_copy05, (
+        f"{scanner} strict --only copy-05 printed {len(copy05_lines)} findings, expected {expected_copy05}"
+    )
 
     proc = run_scanner(scanner, positive, ["--only", "copy-99"])
     assert proc.returncode == 2, f"{scanner} unknown --only should exit 2, got {proc.returncode}"
@@ -654,6 +678,36 @@ def test_explicit_file_ignores_parent_directory_names() -> None:
         assert code == 0 and payload["summary"]["total"] == 0, payload["summary"]
 
 
+def test_directory_walk_prunes_excluded_dirs() -> None:
+    common = load_common()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "src"
+        for rel in ("a.css", "a/b.css", "a/z.css", "b.tsx", "node_modules/x/y.css", ".git/h.css", "a/build/c.css"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("x\n", encoding="utf-8")
+        entered: list[str] = []
+        real_walk = common.os.walk
+
+        def spy(top, *args, **kwargs):
+            for current, dirnames, filenames in real_walk(top, *args, **kwargs):
+                entered.append(Path(current).relative_to(root).as_posix())
+                yield current, dirnames, filenames
+
+        common.os.walk = spy
+        try:
+            listed = [p.relative_to(root).as_posix() for p in common.iter_files([str(root)], {".css", ".tsx"})]
+        finally:
+            common.os.walk = real_walk
+        # Excluded trees are never entered, and the order is the one sorted(rglob) gave.
+        assert not any(part in ("node_modules", ".git", "build") for d in entered for part in d.split("/")), entered
+        oracle = [
+            p.relative_to(root).as_posix()
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and not ({"node_modules", ".git", "build"} & set(p.relative_to(root).parts[:-1]))
+        ]
+        assert listed == oracle == ["a/b.css", "a/z.css", "a.css", "b.tsx"], (listed, oracle)
+
+
 def test_web_button_labels() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / "buttons.jsx"
@@ -914,7 +968,8 @@ WEB_MASKING_CASES = [
     (
         "JS strings in an attribute expression are kept",
         "<button onClick={() => log(\"/* no */\", '// no', `<!-- no --> // no`)}>Submit</button>\n",
-        "<button onClick={() => log(\"/* no */\", '// no', `<!-- no --> // no`)}>Submit</button>\n",
+        # A template embeds markup or CSS: its closed comment is masked, a mid-line `//` is text.
+        "<button onClick={() => log(\"/* no */\", '// no', `" + B("<!-- no -->") + " // no`)}>Submit</button>\n",
         [(1, 'button label "Submit"')],
     ),
     (
@@ -1073,6 +1128,141 @@ def test_web_comment_masking_table() -> None:
             assert hits == sorted(expected_hits), f"{name}: {hits}"
 
 
+# (context, file suffix, source, expected sorted (rule, line) findings): the dialect table of
+# scan_web.mask_markup_comments, end to end through scan_file. Each context masks its own comment forms
+# only; a marker of another dialect is inert in it. Every rule of the table fails one of these rows
+# when it is removed.
+GRADIENT = ".g { background: linear-gradient(red, blue); }"
+EYEBROW = ".e { text-transform: uppercase; letter-spacing: 1px; }"
+WEB_DIALECT_CASES = [
+    # Script code (.js/.ts/.jsx/.tsx, <script> bodies, Astro frontmatter).
+    ("script: a trailing // after code is a comment", ".tsx",
+     "foo(); // strip <!-- Submit\nexport const F = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a mid-line /* after code is a comment", ".tsx",
+     "foo(); /* note\n * <!-- old\n */\nexport const F = () => <button>Submit</button>;\n", [("copy-05", 4)]),
+    ("script: a /* right after a name is a comment too", ".tsx",
+     "const a = b/*c <!-- */;\nconst F = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a mid-line /* in JSX text is text", ".tsx",
+     "const F = () => <p>a /* b <!-- c */ <button>Submit</button></p>;\n", []),
+    ("script: a // right after a URL scheme is not a comment", ".tsx",
+     "x = y ?? https://a; <button>Submit</button>\n", [("copy-05", 1)]),
+    ("script: a comparison is code, so a // after it is a comment", ".tsx",
+     "if (a <b) { // <!-- x\n}\n<button>Submit</button>\n", [("copy-05", 3)]),
+    ("script: a type argument is code, so a // after it is a comment", ".tsx",
+     'const [s, set] = useState<string>(""); // <!-- x\nconst F = () => <button>Submit</button>;\n', [("copy-05", 2)]),
+    ("script: a self-closing element leaves JSX text closed", ".tsx",
+     "const F = () => <Icon />; // <!-- x\nconst G = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a void element leaves JSX text closed", ".jsx",
+     "const F = () => <input>; // <!-- x\nconst G = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a closing tag ends JSX text", ".tsx",
+     "const F = () => <p>x</p>; // <!-- y\nconst G = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a fragment opens and closes JSX text", ".tsx",
+     "const F = () => <><p>x</p></>; // <!-- y\nconst G = () => <button>Submit</button>;\n", [("copy-05", 2)]),
+    ("script: a fragment's children are JSX text", ".tsx",
+     "const F = () => <>a // b <button>Submit</button></>;\n", [("copy-05", 1)]),
+    ("script: a mid-line // in JSX text is text", ".tsx",
+     "const F = () => <p>a // b <button>Submit</button></p>;\n", [("copy-05", 1)]),
+    ("script: a comment before a string does not stop it being one", ".tsx",
+     'const a = /* c */ "<!--";\nconst F = () => <button>Submit</button>;\n', [("copy-05", 2)]),
+    ("script: comments inside a styled-components template are masked", ".tsx",
+     "const H = styled.div`\n  /* background: linear-gradient(red, blue); */\n  /*\n   * animation: pulse 1s infinite;\n"
+     "   */\n  // background-image: linear-gradient(red, blue);\n  " + GRADIENT + "\n`;\n", [("visual-02", 7)]),
+    ("script: an HTML comment inside an innerHTML template is masked", ".tsx",
+     'el.innerHTML = `\n  <!-- <div class="bg-gradient-to-r"><button>Submit</button></div> -->\n  <button>OK</button>\n`;\n',
+     [("copy-05", 3)]),
+    ("script: comments in a template inside an attribute expression are masked", ".tsx",
+     "const X = () => <div css={css`\n  /* background: linear-gradient(red, blue); */\n  " + GRADIENT + "\n`}>x</div>;\n",
+     [("visual-02", 3)]),
+    ("script: an unclosed opener in a template is text", ".tsx",
+     "const a = `/* <!--`; const F = () => <button>Submit</button>;\nx = `\n  // a\n  url(//cdn) " + GRADIENT + "\n`;\n",
+     [("copy-05", 1), ("visual-02", 4)]),
+    ("script: a .ts type assertion opens no element", ".ts",
+     'const el = <HTMLInputElement>document.getElementById("q"); // <!-- old\nel.innerHTML = "<button>Submit</button>";\n',
+     [("copy-05", 2)]),
+    ("script: a <style> element's body is CSS", ".tsx",
+     'const F = () => <div><style>{".a { color: red } /* <!-- */"}</style><button>Submit</button></div>;\n',
+     [("copy-05", 1)]),
+    ("script: a <style> element keeps JSX depth balanced", ".tsx",
+     "const F = () => <div><style>{css}</style></div>; // <!-- x\nconst G = () => <button>Submit</button>;\n",
+     [("copy-05", 2)]),
+    ("script: a <style> with no closing tag is not spliced to the end", ".tsx",
+     "const F = () => <style>\n<button>Submit</button>\n", [("copy-05", 2)]),
+    ("markup: a <style> with no closing tag runs to the end, as in HTML", ".html",
+     "<style>\n<button>Submit</button>\n", []),
+    ("markup: a <script> inside a template script is a plain tag", ".html",
+     '<script type="text/x-template">\n<script>\n// <button>Submit</button>\n</script>\n', [("copy-05", 3)]),
+    # Markup (.html/.htm/.vue/.svelte/.astro top level).
+    ("markup: /* in text is text, so the button in it is live", ".html",
+     "/* <button>Submit</button> */\n", [("copy-05", 1)]),
+    ("markup: a quote in text opens no string, so <!-- in it is a comment", ".html",
+     '<p>x = "<!--</p>\n<button>Submit</button>\n-->"\n', []),
+    ("markup: a // in text is text", ".html",
+     "<p>\n// <button>Submit</button>\n</p>\n", [("copy-05", 2)]),
+    ("markup: an HTML comment hides a button", ".html",
+     "<!-- <button>Submit</button> -->\n<button>OK</button>\n", [("copy-05", 2)]),
+    ("markup: a CSS comment in <style> holds an inert <!--", ".html",
+     "<style>\n.x { color: red; /* <!-- Submit */ }\n" + GRADIENT + "\n</style>\n<button>Submit</button>\n",
+     [("copy-05", 5), ("visual-02", 3)]),
+    ("markup: a <style> inside an HTML comment is commented out", ".html",
+     "<!--\n<style>\n" + GRADIENT + "\n</style>\n-->\n", []),
+    ("markup: plain CSS in <style> has no // comments", ".html",
+     "<style>\n// note\n" + GRADIENT + "\n</style>\n", [("visual-02", 3)]),
+    ("markup: <style lang=scss> has // comments", ".vue",
+     '<style lang="scss">\n// ' + EYEBROW + "\n" + GRADIENT + "\n</style>\n<button>Submit</button>\n",
+     [("copy-05", 5), ("visual-02", 3)]),
+    ("markup: <style lang=less> has // comments too", ".svelte",
+     '<style lang="less">\n// ' + GRADIENT + "\n</style>\n", []),
+    ("markup: a <script> body is script code", ".html",
+     "<script>\nfoo(); // <!-- x\n</script>\n<button>Submit</button>\n", [("copy-05", 4)]),
+    ("markup: an unterminated comment in a <script> ends with the script", ".html",
+     "<script>\n/* x\n</script>\n<button>Submit</button>\n", [("copy-05", 4)]),
+    ("markup: a template <script> is markup", ".html",
+     '<script type="text/x-template">\n// <button>Submit</button>\n</script>\n', [("copy-05", 2)]),
+    ("markup: a JSON <script> has no comments", ".html",
+     '<script type="application/ld+json">\n{"a": "<!--"}\n</script>\n<button>Submit</button>\n', [("copy-05", 4)]),
+    ("markup: a JSON <script> is data, not markup", ".html",
+     '<script type="application/json">\n{"html": "<button>Submit</button>"}\n</script>\n', []),
+    ("markup: Astro frontmatter is script code", ".astro",
+     "---\nconst a = 1; // <!-- x\n---\n<button>Submit</button>\n", [("copy-05", 4)]),
+    # Stylesheets.
+    ("css: a CSS comment holds an inert <!--", ".css",
+     ".x { color: red; /* <!-- Submit */ }\n" + GRADIENT + "\n", [("visual-02", 2)]),
+    ("css: a universal selector is not a comment line", ".css",
+     "* { background: linear-gradient(red, blue); }\n", [("visual-02", 1)]),
+    ("css: a * line inside a block comment is commented out", ".css",
+     "/*\n * " + GRADIENT + "\n */\n", []),
+    ("css: // is not a comment, so a /* after it opens one", ".css",
+     "// shared by components/*\n" + GRADIENT + "\n", []),
+    ("css: an unquoted url() keeps its /*", ".css",
+     ".a { background: url(a/*b.png); }\n" + GRADIENT + "\n", [("visual-02", 2)]),
+    ("scss: a // comment hides a rule", ".scss", "// " + EYEBROW + "\n", []),
+    ("scss: a /* inside a // comment opens nothing", ".scss",
+     "// shared by components/*\n" + GRADIENT + "\n", [("visual-02", 2)]),
+    ("scss: a // in a string is text", ".scss",
+     '.q { content: "//"; }\n' + GRADIENT + "\n", [("visual-02", 2)]),
+    ("scss: an unquoted url() keeps its //", ".scss",
+     ".a { background: url(//cdn.example/a.png); }\n" + GRADIENT + "\n", [("visual-02", 2)]),
+    ("less: a // comment hides a rule", ".less", "// " + GRADIENT + "\n", []),
+    ("sass: a /* comment ends where the indentation does", ".sass",
+     "/* note\n   still the comment .x\n.g\n  background: linear-gradient(red, blue)\n", [("visual-02", 4)]),
+    ("sass: a closed /* comment ends at its */", ".sass",
+     "/* note */ .g\n  background: linear-gradient(red, blue)\n", [("visual-02", 2)]),
+]
+
+
+def test_web_dialect_table() -> None:
+    scan_web = load_script("scan_web")
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, suffix, source, expected in WEB_DIALECT_CASES:
+            page = Path(tmp) / f"case{suffix}"
+            page.write_text(source, encoding="utf-8")
+            got = sorted((f["rule"], f["line"]) for f in scan_web.scan_file(page))
+            if got != sorted(expected):
+                failures.append(f"{name}: got {got}, expected {sorted(expected)}")
+    assert not failures, "\n".join(failures)
+
+
 def test_web_comment_masking_is_linear_on_openers() -> None:
     # Pathological inputs: each must finish in bounded time and still mask what it should.
     scan_web = load_script("scan_web")
@@ -1088,7 +1278,30 @@ def test_web_comment_masking_is_linear_on_openers() -> None:
         "long tag name": "<" + "a" * 8000,
         "button openers": "<button " * 4000,
         "long unterminated comment": "/*" + " <button>Submit</button>\n" * 4000,
+        "unclosed style elements": "x = <style>" * 20000,
+        "unclosed script elements": "x = <script>" * 5000,
+        "trailing comments after code": "foo(); // <!-- x\n" * 8000,
+        "blank chunks before tags": "/**/ <a" * 5000,
+        "unclosed openers in a template": "x = `" + "/* <!-- " * 30000 + "`",
     }
+    markup_cases = {
+        "unclosed style elements in markup": "<style>" * 5000,
+        "unclosed script elements in markup": "<script>" * 5000,
+        "nested scripts in markup": "<script type=text/x-template>" * 3000,
+    }
+    for name, source in markup_cases.items():
+        started = time.monotonic()
+        masked = scan_web.mask_markup_comments(source, scan_web.MARKUP)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{name}: masking rescans ({elapsed:.2f}s)"
+        assert len(masked) == len(source), name
+    for suffix in (".css", ".scss", ".sass"):
+        source = "/* x\n" * 4000 + "url(" * 4000 + '"' * 4000 + "//" * 4000
+        started = time.monotonic()
+        masked = scan_web.mask_css_comments(source, scan_web.STYLE_DIALECTS[suffix])
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{suffix} stylesheet masking rescans ({elapsed:.2f}s)"
+        assert len(masked) == len(source), suffix
     for name, source in cases.items():
         started = time.monotonic()
         masked = scan_web.mask_markup_comments(source)
@@ -1386,6 +1599,76 @@ def test_browser_aspect_ratio_and_rtl_alignment() -> None:
     # In a right-to-left table, `start` is the right edge and `end` the left one: only column 1 is reported.
     numeric = [f["evidence"] for f in report["findings"] if f["rule"] == "layout-12"]
     assert len(numeric) == 1 and numeric[0].startswith("numeric column 1:"), numeric
+
+
+# Appended to a fixture: once the harness writes its report, every finding's selector is resolved in
+# the page, and `resolved` (selector -> [match count, data-k of the first match]) joins the report.
+RESOLVE_SELECTORS_SCRIPT = (
+    "<script>new MutationObserver(function(_, obs){"
+    "var pre=document.getElementById('__ui_audit_result__');if(!pre)return;obs.disconnect();"
+    "var raw=pre.textContent.replace('AUDIT_JSON_START','').replace('AUDIT_JSON_END','');"
+    "var report=JSON.parse(raw);report.resolved={};"
+    "report.findings.forEach(function(f){var all=document.querySelectorAll(f.selector);"
+    "report.resolved[f.selector]=[all.length,all.length?all[0].getAttribute('data-k'):null];});"
+    "pre.textContent='AUDIT_JSON_START'+JSON.stringify(report)+'AUDIT_JSON_END';"
+    "}).observe(document.documentElement,{childList:true,subtree:true});</script>"
+)
+
+
+def test_browser_svg_selector_and_sized_media() -> None:
+    chrome = find_chrome()
+    if not chrome:
+        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
+    box = "width:40px;height:20px;background-image:linear-gradient(red,blue)"
+    media = (
+        # (data-k, attributes): which of them reserve both dimensions before the image loads.
+        ("inline-both", 'style="display:block;width:40px;height:20px"'),
+        ("sheet-both", 'class="sized"'),
+        ("calc-both", 'style="display:block;width:calc(10px + 1em);height:2em"'),
+        ("attr-width-css-height", 'width="40" style="display:block;height:20px"'),
+        ("inline-width-only", 'style="display:block;width:40px"'),
+        ("sheet-height-only", 'class="tall"'),
+        ("auto-both", 'style="display:block;width:auto;height:auto"'),
+        ("percent-height", 'style="display:block;width:40px;height:50%"'),
+    )
+    def page_with(prelude: str) -> str:
+        return (
+            "<!doctype html><html><head><style>"
+            ".sized{display:block;width:40px;height:20px} .tall{display:block;height:20px}"
+            f"</style>{prelude}</head><body>"
+            '<svg width="200" height="100"><foreignObject width="200" height="100">'
+            f'<div data-k="fo-div" style="{box}"></div></foreignObject></svg>'
+            + "".join(f'<img data-k="{k}" {attrs} src="{PIXEL}" alt="">' for k, attrs in media)
+            + RESOLVE_SELECTORS_SCRIPT
+            + "</body></html>"
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "svg-media.html"
+        page.write_text(page_with(""), encoding="utf-8")
+        report = run_browser_audit(chrome, str(page))
+        # Without computedStyleMap (an older engine, a mock DOM) only the inline declarations are read.
+        page.write_text(page_with("<script>delete Element.prototype.computedStyleMap;</script>"), encoding="utf-8")
+        fallback = run_browser_audit(chrome, str(page))
+    fallback_flagged = sorted(
+        fallback["resolved"][f["selector"]][1] for f in fallback["findings"] if f["rule"] == "layout-10"
+    )
+    assert fallback_flagged == [
+        "auto-both", "inline-width-only", "percent-height", "sheet-both", "sheet-height-only"
+    ], fallback_flagged
+    assert_browser_findings_match_summary(report, "svg/media page")
+    resolved = report["resolved"]
+    # SVG type selectors are case-sensitive: `foreignObject` keeps its case, and the selector finds
+    # the element the finding is about.
+    gradient = [f["selector"] for f in report["findings"] if f["rule"] == "visual-02"]
+    assert gradient == ["body > svg > foreignObject > div"], gradient
+    assert resolved[gradient[0]] == [1, "fo-div"], resolved
+    # Every reported selector resolves to exactly one element.
+    assert all(count == 1 for count, _ in resolved.values()), resolved
+    flagged = sorted(resolved[f["selector"]][1] for f in report["findings"] if f["rule"] == "layout-10")
+    # Both dimensions fixed by CSS (inline, stylesheet, calc) or attribute plus CSS: space is reserved.
+    # One fixed dimension, `auto`, or a percentage height of an auto-height parent: it is not.
+    assert flagged == ["auto-both", "inline-width-only", "percent-height", "sheet-height-only"], flagged
 
 
 def test_browser_scrollbar_zero_dimension() -> None:
@@ -1838,8 +2121,8 @@ def test_validate_kb_checks_skill_links() -> None:
         skills = Path(tmp) / "skills"
         dest = skills / "ui-design"
         shutil.copytree(SKILL_ROOT, dest, ignore=shutil.ignore_patterns("__pycache__", "extras"))
-        # The Android reference links to the companion skill, so the copy needs it to validate.
-        shutil.copytree(SKILL_ROOT.parent / "a11y-audit", skills / "a11y-audit")
+        # SKILL.md names the companion folders, so the copy needs them to validate.
+        _copy_companions(skills)
         control = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
         assert control.returncode == 0, control.stderr
         skill_md = dest / "SKILL.md"
@@ -1852,12 +2135,21 @@ def test_validate_kb_checks_skill_links() -> None:
         assert "SKILL.md" in bad.stderr and "missing-rules.md" in bad.stderr, bad.stderr
 
 
+# The sibling folders SKILL.md tells an agent to copy with the skill.
+COMPANIONS = ("a11y-audit", "talkback-speak", "device-toggles", "contrast-check")
+
+
+def _copy_companions(skills: Path) -> None:
+    for name in COMPANIONS:
+        shutil.copytree(SKILL_ROOT.parent / name, skills / name, ignore=shutil.ignore_patterns("__pycache__"))
+
+
 def _kb_copy(tmp: str) -> Path:
     """A copy of the skill (and the companion it links to) that validates clean before any mutation."""
     skills = Path(tmp) / "skills"
     dest = skills / "ui-design"
     shutil.copytree(SKILL_ROOT, dest, ignore=shutil.ignore_patterns("__pycache__", "extras"))
-    shutil.copytree(SKILL_ROOT.parent / "a11y-audit", skills / "a11y-audit")
+    _copy_companions(skills)
     control = run_cmd([sys.executable, str(dest / "scripts" / "validate_kb.py")])
     assert control.returncode == 0, f"unmutated KB copy must validate: {control.stderr}"
     return dest
@@ -1932,6 +2224,44 @@ KB_NEGATIVE_CASES = [
         "unknown rule ID declared by the browser audit",
         lambda dest: _replace_once(dest / "scripts" / "audit_browser.js", '\n    "copy-05",\n', '\n    "copy-05",\n    "copy-999",\n'),
         "audit_browser: malformed rule ID 'copy-999'",
+    ),
+    (
+        "a Python scanner's commented-out rule is not declared",
+        lambda dest: _replace_once(dest / "scripts" / "scan_web.py", '    "copy-05",\n', '    # "copy-05",\n'),
+        "rules.md: copy-05 says scan_web checks it, but scan_web does not implement it",
+    ),
+    (
+        "a browser rule commented out with // is not declared",
+        lambda dest: _replace_once(dest / "scripts" / "audit_browser.js", '\n    "copy-05",\n', '\n    // "copy-05",\n'),
+        "rules.md: copy-05 says audit_browser checks it, but audit_browser does not implement it",
+    ),
+    (
+        "a browser rule commented out with /* */ is not declared",
+        lambda dest: _replace_once(dest / "scripts" / "audit_browser.js", '\n    "copy-05",\n', '\n    /* "copy-05", */\n'),
+        "rules.md: copy-05 says audit_browser checks it, but audit_browser does not implement it",
+    ),
+    (
+        "a Check cell of `script:` with no checker and no agent",
+        lambda dest: _replace_once(dest / "references" / "rules.md", "| GW-04 | agent |", "| GW-04 | script: |"),
+        "rules.md: copy-02 has no check path",
+    ),
+    (
+        "a Check cell naming only an unknown checker",
+        lambda dest: _replace_once(dest / "references" / "rules.md", "| GW-04 | agent |", "| GW-04 | script: nothing |"),
+        "rules.md: copy-02 has no check path",
+    ),
+    *(
+        (
+            f"companion folder {name} missing beside the skill",
+            lambda dest, name=name: shutil.rmtree(dest.parent / name),
+            f"companion folder {name!r} is not installed",
+        )
+        for name in COMPANIONS
+    ),
+    (
+        "a folder a companion calls is not named in SKILL.md",
+        lambda dest: _replace_once(dest / "SKILL.md", "`<skill-dir>/../talkback-speak/`", "`talkback-speak`"),
+        "companion 'a11y-audit' calls 'talkback-speak', which SKILL.md does not name",
     ),
     (
         "link fragment with no heading in its target",
@@ -2039,6 +2369,7 @@ TESTS = [
     ("scanner edge cases", test_scanner_edge_cases),
     ("findings match summary", test_findings_match_summary),
     ("explicit file path is scanned", test_explicit_file_ignores_parent_directory_names),
+    ("directory walk prunes excluded dirs before entering them", test_directory_walk_prunes_excluded_dirs),
     ("web button labels (tags, arrows, aria-label)", test_web_button_labels),
     ("web multi-line button tags", test_web_multiline_button_tags),
     ("web button tag pattern is linear", test_button_tag_pattern_is_linear),
@@ -2047,6 +2378,8 @@ TESTS = [
     ("web commented-out buttons are not candidates", test_web_commented_out_buttons),
     ("web button text pattern is linear on whitespace", test_button_text_pattern_is_linear_on_whitespace),
     ("browser scrollbar zero dimension (0, 0px, 0.0 vs 0.5em)", test_browser_scrollbar_zero_dimension),
+    ("browser selector keeps SVG case; CSS-sized media reserve space", test_browser_svg_selector_and_sized_media),
+    ("web comment dialect table (script, markup, style bodies, stylesheets)", test_web_dialect_table),
     ("layout shift reports the largest session window, not the sum", test_layout_shift_reports_the_largest_session_window),
     ("layout shift reads late records before disconnecting", test_layout_shift_drains_late_records),
     ("browser selector reads the id attribute, not a form's named control", test_browser_selector_reads_the_id_attribute),

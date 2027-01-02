@@ -52,6 +52,39 @@
     return /\d/.test(String(value || ""));
   }
 
+  /* Whether `prop` ("width" or "height") of a media element is fixed before it loads: by its
+     attribute, or by a CSS length. getComputedStyle cannot tell, since it returns used pixels for
+     `auto` too; computedStyleMap keeps `auto` (and min-content, fit-content...) as a keyword, and
+     it sees inline declarations, stylesheet rules and the attributes' presentational hints alike.
+     A length or a calc() counts. A percentage counts for width only: a percentage height of a box
+     whose own height is auto behaves as auto, so it reserves nothing. Without computedStyleMap
+     (a mock DOM), the inline declaration is read instead. */
+  function reservesDimension(el, prop) {
+    if (el.hasAttribute && el.hasAttribute(prop)) return true;
+    if (typeof el.computedStyleMap === "function") {
+      try {
+        var value = el.computedStyleMap().get(prop);
+        if (!value) return false;
+        if (typeof CSSKeywordValue !== "undefined" && value instanceof CSSKeywordValue) return false;
+        if (typeof CSSUnitValue !== "undefined" && value instanceof CSSUnitValue) {
+          return value.unit !== "percent" || prop === "width";
+        }
+        return typeof CSSMathValue !== "undefined" && value instanceof CSSMathValue;
+      } catch (err) {
+        /* fall through to the inline declaration */
+      }
+    }
+    return isFixedLength(el.style && el.style[prop], prop);
+  }
+
+  function isFixedLength(value, prop) {
+    var text = String(value || "").trim().toLowerCase();
+    if (!text) return false;
+    if (/^calc\(/.test(text)) return true;
+    if (/^-?[\d.]+%$/.test(text)) return prop === "width";
+    return /^-?[\d.]+[a-z]+$/.test(text) || /^0$/.test(text);
+  }
+
   /* Whether text-align puts text at the right edge. `start` and `end` are logical: in a right-to-left
      box `start` is the right edge and `end` the left one. */
   function alignsRight(align, direction) {
@@ -143,6 +176,9 @@
   var getParentElement = protoGetter(NodeProto, "parentElement");
   var getNodeType = protoGetter(NodeProto, "nodeType");
   var getChildren = protoGetter(ElementProto, "children");
+  /* Chrome defines namespaceURI on Element.prototype; older engines had it on Node.prototype. */
+  var getNamespaceURI = protoGetter(ElementProto, "namespaceURI") || protoGetter(NodeProto, "namespaceURI");
+  var HTML_NS = "http://www.w3.org/1999/xhtml";
 
   function attrOf(el, name) {
     return ElementProto ? ElementProto.getAttribute.call(el, name) : el.getAttribute(name);
@@ -158,6 +194,18 @@
   }
   function childrenOf(el) {
     return getChildren ? getChildren.call(el) : el.children;
+  }
+  function namespaceOf(el) {
+    return getNamespaceURI ? getNamespaceURI.call(el) : el.namespaceURI;
+  }
+  /* A type selector as querySelector matches it. HTML element names match case-insensitively, but
+     `tagName` upper-cases them, so they are lower-cased. SVG and MathML names are case-sensitive
+     (`foreignObject`, `linearGradient`) and their `tagName` already has the right case: it is kept.
+     An element with no namespace (a mock DOM) is treated as HTML. */
+  function typeSelectorOf(el) {
+    var ns = namespaceOf(el);
+    var name = tagOf(el);
+    return !ns || ns === HTML_NS ? name.toLowerCase() : name;
   }
 
   function selectorFor(el) {
@@ -175,7 +223,7 @@
       guard < 8
     ) {
       guard += 1;
-      var part = tagOf(node).toLowerCase();
+      var part = typeSelectorOf(node);
       var classes = (attrOf(node, "class") || "")
         .trim()
         .split(/\s+/)
@@ -789,17 +837,18 @@
           push("visual-10", el, "always-bordered input inside table cell");
         }
 
-        /* layout-10: media without reserved dimensions/ratio. */
+        /* layout-10: media without reserved dimensions/ratio. A dimension is reserved by its
+           attribute or by a CSS length, inline or from a stylesheet; both must be. */
         if (
           el.matches &&
           el.matches("img, video, iframe") &&
-          !(el.hasAttribute("width") && el.hasAttribute("height"))
+          !(reservesDimension(el, "width") && reservesDimension(el, "height"))
         ) {
           /* The computed value reflects an inline declaration and a stylesheet one alike. A ratio
              reserves space whether or not `auto` comes with it (`auto 16 / 9` uses 16/9 until the
              media loads); `auto` alone reserves nothing before then. */
           if (!hasAspectRatio(style.aspectRatio) && !hasAspectRatio(el.style && el.style.aspectRatio)) {
-            push("layout-10", el, "no width/height attributes or aspect-ratio");
+            push("layout-10", el, "no fixed width and height (attributes or CSS lengths) or aspect-ratio");
           }
         }
 

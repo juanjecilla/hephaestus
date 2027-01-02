@@ -16,6 +16,7 @@ Exit 0 when valid, 1 with errors otherwise.
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -224,6 +225,11 @@ def checker_names(check: str) -> set[str]:
     return names
 
 
+def has_agent_check(check: str) -> bool:
+    """Whether a Check cell lists the `agent` path: one of its `;`-separated parts is `agent`."""
+    return any(part.strip() == "agent" for part in check.split(";"))
+
+
 def table_first_cells(text: str, heading: str) -> set[str]:
     """First cells of the table rows directly under `heading`, up to the next heading of any level.
 
@@ -243,18 +249,62 @@ def table_first_cells(text: str, heading: str) -> set[str]:
     return cells
 
 
+def python_rules(text: str) -> set[str]:
+    """The strings of a Python scanner's top-level `RULES = {...}`, read as Python reads them.
+
+    The assignment is parsed with `ast` and evaluated with `literal_eval`, so a commented-out entry
+    (`# "copy-05",`) is not declared, exactly as the scanner itself does not declare it.
+    """
+    for node in ast.parse(text).body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(target, ast.Name) and target.id == "RULES" for target in targets) and node.value is not None:
+            value = ast.literal_eval(node.value)
+            return {str(item) for item in value}
+    return set()
+
+
+# What `strip_js_comments` acts on: a comment opener or a string quote.
+JS_COMMENT_STOP_RE = re.compile(r"//|/\*|[\"'`]")
+
+
+def strip_js_comments(block: str) -> str:
+    """`block` without its `//` and `/* */` comments; a quoted string is kept whole, comment-like text and all."""
+    out: list[str] = []
+    i, n = 0, len(block)
+    while i < n:
+        stop = JS_COMMENT_STOP_RE.search(block, i)
+        if stop is None:
+            out.append(block[i:])
+            break
+        out.append(block[i : stop.start()])
+        i = stop.start()
+        if block.startswith("//", i):
+            end = block.find("\n", i)
+            i = n if end == -1 else end
+        elif block.startswith("/*", i):
+            end = block.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            quote, j = block[i], i + 1
+            while j < n and block[j] != quote:
+                j += 2 if block[j] == "\\" else 1
+            out.append(block[i : j + 1])
+            i = j + 1
+    return "".join(out)
+
+
 def parse_script_rules() -> dict[str, set[str]]:
     implemented: dict[str, set[str]] = {}
     for filename, short_name in SCRIPT_FILES.items():
         text = (SCRIPTS / filename).read_text(encoding="utf-8")
         if filename.endswith(".py"):
-            block_match = re.search(r"RULES\s*=\s*\{(.*?)\}", text, re.S)
-            block = block_match.group(1) if block_match else ""
-        else:
-            block_match = re.search(r"RULE_IDS\s*=\s*\[(.*?)\]", text, re.S)
-            block = block_match.group(1) if block_match else ""
+            implemented[short_name] = python_rules(text)
+            continue
+        block_match = re.search(r"RULE_IDS\s*=\s*\[(.*?)\]", text, re.S)
+        block = strip_js_comments(block_match.group(1)) if block_match else ""
         # Every quoted entry is read, not only the ones shaped like a rule ID: a filter here would
-        # drop `"copy-999"` or `"copy-1"` before the checks below could reject it.
+        # drop `"copy-999"` or `"copy-1"` before the checks below could reject it. Comments are
+        # gone first, so `// "copy-05",` declares nothing.
         implemented[short_name] = set(re.findall(r"""["']([^"'\n]*)["']""", block))
     return implemented
 
@@ -278,10 +328,11 @@ def check_script_coverage(errors: list[str], rules: dict[str, dict[str, str]]) -
                 errors.append(f"rules.md: {rid} says {script_name} checks it, but {script_name} does not implement it")
             if is_implemented and not mentions:
                 errors.append(f"rules.md: {rid} is implemented by {script_name} but its Check column does not mention it")
-    # Every rule needs at least one check path.
+    # Every rule needs at least one recognised check path: the `agent` token, or a known checker
+    # named after `script:`. A cell of `script:` alone, or of unknown names only, is no path.
     for rid, row in rules.items():
-        if not row["check"].strip():
-            errors.append(f"rules.md: {rid} has no check path")
+        if not (has_agent_check(row["check"]) or checker_names(row["check"]) & known):
+            errors.append(f"rules.md: {rid} has no check path (needs `agent` or a known checker)")
 
 
 def check_sources_metadata(errors: list[str]) -> None:
@@ -309,6 +360,39 @@ def check_sources_metadata(errors: list[str]) -> None:
             errors.append(f"sources.md: missing expected content {token!r}")
 
 
+# A companion skill SKILL.md tells the agent to keep beside this one: `<skill-dir>/../<name>/`.
+COMPANION_RE = re.compile(r"<skill-dir>/\.\./([a-z0-9][a-z0-9-]*)/")
+# A sibling skill a companion's own commands call: `skills/<name>/scripts/...`.
+COMPANION_CALL_RE = re.compile(r"\bskills/([a-z0-9][a-z0-9-]*)/")
+
+
+def check_companions(errors: list[str], skill_text: str) -> None:
+    """Every companion folder SKILL.md names exists beside the skill, and names every folder they call.
+
+    A companion's commands (`skills/talkback-speak/scripts/speak.py`) are followed one level, and
+    further from each folder they reach: a folder one of them needs, which SKILL.md does not tell
+    the agent to copy, leaves a copied install with steps that fail on a missing path.
+    """
+    named = set(COMPANION_RE.findall(skill_text))
+    pending = sorted(named)
+    reached: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        companion = ROOT.parent / name / "SKILL.md"
+        if not companion.exists():
+            errors.append(f"SKILL.md: companion folder {name!r} is not installed next to the skill ({companion.parent})")
+            continue
+        for called in COMPANION_CALL_RE.findall(companion.read_text(encoding="utf-8")):
+            if called == ROOT.name:
+                continue
+            if called not in named:
+                errors.append(f"SKILL.md: companion {name!r} calls {called!r}, which SKILL.md does not name as a folder to copy")
+            pending.append(called)
+
+
 def check_skill_and_links(errors: list[str]) -> None:
     skill = ROOT / "SKILL.md"
     if not skill.exists():
@@ -325,6 +409,8 @@ def check_skill_and_links(errors: list[str]) -> None:
         for ref in ("rules.md", "sources.md", "catalog.md", "web.md", "android.md", "ios.md", "profile-tips.md"):
             if ref not in text:
                 errors.append(f"SKILL.md: does not mention reference {ref}")
+
+        check_companions(errors, text)
 
     # SKILL.md links into references/ too, so a broken workflow link must fail as well.
     linked_docs = ([skill] if skill.exists() else []) + sorted(REFS.glob("*.md"))
