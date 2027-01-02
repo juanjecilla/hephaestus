@@ -49,6 +49,8 @@ MEDIA_SUFFIXES = {
 }
 # A data row of a canonical rule table: everything between the pipes of a `| ... |` line.
 TABLE_ROW_RE = re.compile(r"^\|(.*)\|\s*$")
+# A Check cell names its checkers after `script:`, separated by commas, up to a `;` (then `agent`).
+CHECK_SCRIPTS_RE = re.compile(r"\bscript\s*:\s*([^;|]*)")
 RULE_TABLE_HEADER = ["ID", "Rule and fix", "Exceptions", "Sources", "Check"]
 
 
@@ -211,6 +213,36 @@ def parse_source_maps(errors: list[str], rules: dict[str, dict[str, str]]) -> tu
     return set(video_map), set(gwevans_map)
 
 
+def checker_names(check: str) -> set[str]:
+    """The complete checker names a Check cell lists: `script: scan_web, audit_browser; agent`.
+
+    Names are compared whole, so `scan_web_typo` is not `scan_web`.
+    """
+    names: set[str] = set()
+    for listing in CHECK_SCRIPTS_RE.findall(check):
+        names.update(name.strip() for name in listing.split(",") if name.strip())
+    return names
+
+
+def table_first_cells(text: str, heading: str) -> set[str]:
+    """First cells of the table rows directly under `heading`, up to the next heading of any level.
+
+    A child heading ends the section too: `### Video media verified` under `## Source register`
+    has its own S1 row, which must not stand in for a missing register row.
+    """
+    cells: set[str] = set()
+    inside = False
+    for line in text.splitlines():
+        if re.match(r" {0,3}#{1,6}(?:[ \t]|$)", line):
+            inside = line.strip() == heading
+            continue
+        if inside:
+            row = TABLE_ROW_RE.match(line.strip())
+            if row:
+                cells.add(row.group(1).split("|")[0].strip())
+    return cells
+
+
 def parse_script_rules() -> dict[str, set[str]]:
     implemented: dict[str, set[str]] = {}
     for filename, short_name in SCRIPT_FILES.items():
@@ -229,6 +261,10 @@ def parse_script_rules() -> dict[str, set[str]]:
 
 def check_script_coverage(errors: list[str], rules: dict[str, dict[str, str]]) -> None:
     implemented = parse_script_rules()
+    known = set(SCRIPT_FILES.values())
+    for rid, row in rules.items():
+        for name in sorted(checker_names(row["check"]) - known):
+            errors.append(f"rules.md: {rid} names unknown checker {name!r} in its Check column")
     for script_name, ids in implemented.items():
         for rid in sorted(ids):
             if not RULE_RE.match(rid):
@@ -236,7 +272,7 @@ def check_script_coverage(errors: list[str], rules: dict[str, dict[str, str]]) -
             elif rid not in rules:
                 errors.append(f"{script_name}: implements unknown rule {rid}")
         for rid, row in rules.items():
-            mentions = script_name in row["check"]
+            mentions = script_name in checker_names(row["check"])
             is_implemented = rid in ids
             if mentions and not is_implemented:
                 errors.append(f"rules.md: {rid} says {script_name} checks it, but {script_name} does not implement it")
@@ -250,11 +286,14 @@ def check_script_coverage(errors: list[str], rules: dict[str, dict[str, str]]) -
 
 def check_sources_metadata(errors: list[str]) -> None:
     text = (REFS / "sources.md").read_text(encoding="utf-8")
+    # Each ID is looked up in its own table only: S1 also heads a row of "Video media verified".
+    register = table_first_cells(text, "## Source register")
     for sid in [f"S{i}" for i in range(1, 11)]:
-        if not re.search(rf"^\|\s*{sid}\s*\|", text, re.M):
+        if sid not in register:
             errors.append(f"sources.md: missing source register entry {sid}")
+    resources = table_first_cells(text, "### Linked resources (S10)")
     for rid in [f"R{i}" for i in range(1, 13)]:
-        if not re.search(rf"^\|\s*{rid}\s*\|", text, re.M):
+        if rid not in resources:
             errors.append(f"sources.md: missing linked resource entry {rid}")
     required = [
         "50 tips",

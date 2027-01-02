@@ -1567,6 +1567,19 @@ def _append(path: Path, extra: str) -> None:
     path.write_text(path.read_text(encoding="utf-8") + extra, encoding="utf-8")
 
 
+def _replace_first(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert old in text, f"{path.name}: no {old!r}"
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def _delete_row(path: Path, prefix: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [line for line in lines if not line.startswith(prefix)]
+    assert len(kept) == len(lines) - 1, f"{path.name}: expected one row starting {prefix!r}"
+    path.write_text("".join(kept), encoding="utf-8")
+
+
 def _rule_row(dest: Path, rule: str) -> str:
     return next(
         line for line in (dest / "references" / "rules.md").read_text(encoding="utf-8").splitlines()
@@ -1627,6 +1640,26 @@ KB_NEGATIVE_CASES = [
         "fragment-only link with no heading in the same file",
         lambda dest: _append(dest / "references" / "catalog.md", "\nSee [below](#no-such-heading).\n"),
         "'#no-such-heading' names no heading or anchor in catalog.md",
+    ),
+    (
+        "a misspelled checker name in a Check column (a substring of a real one is not enough)",
+        lambda dest: _replace_first(dest / "references" / "rules.md", "script: scan_web,", "script: scan_web_typo,"),
+        "names unknown checker 'scan_web_typo'",
+    ),
+    (
+        "a scanner's rule whose Check column only names a longer checker",
+        lambda dest: _replace_first(dest / "references" / "rules.md", "script: scan_web,", "script: scan_web_typo,"),
+        "is implemented by scan_web but its Check column does not mention it",
+    ),
+    (
+        "a source register row deleted while S1 still heads a row of another table",
+        lambda dest: _delete_row(dest / "references" / "sources.md", "| S1 | gkurt, [How to unslop"),
+        "missing source register entry S1",
+    ),
+    (
+        "a linked resource row deleted",
+        lambda dest: _delete_row(dest / "references" / "sources.md", "| R1 | [impeccable.style]"),
+        "missing linked resource entry R1",
     ),
     (
         "a rule cites a source whose map row names another rule",
