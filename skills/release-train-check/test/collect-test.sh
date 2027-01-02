@@ -162,6 +162,56 @@ sec="$(section "open PRs into release/* or hotfix/*" "$out")"
 expect_has "a PR into each live base is listed" "$sec" "#41 release/1.7.0 Fix in release"
 expect_has "the hotfix PR too" "$sec" "#42 hotfix/1.7.1 Hotfix in flight"
 
+# ci_run ID SHA WORKFLOW CONCLUSION: one CI run as gh run list --branch --json prints it
+ci_run() { jq -nc --argjson id "$1" --arg s "$2" --arg w "$3" --arg c "$4" \
+  '{databaseId:$id,headSha:$s,status:"completed",conclusion:$c,workflowName:$w,createdAt:"2026-12-01T09:00:00Z"}'; }
+
+echo "collect.sh: a failed CI run on the branch head is shown even behind four or more newer runs"
+setup
+head_sha="$(git -C "$T/origin.git" rev-parse refs/heads/release/1.7.0)"
+old_sha="0000000000000000000000000000000000000001"  # an older commit: every branch here starts at the seed
+put ci-release_1.7.0 \
+  "$(ci_run 401 "$head_sha" ci success)" "$(ci_run 402 "$head_sha" lint success)" \
+  "$(ci_run 403 "$head_sha" codeql success)" "$(ci_run 404 "$head_sha" release-tests failure)" \
+  "$(ci_run 405 "$old_sha" ci success)"
+out="$(collect 5)"
+sec="$(section "live release branches: head vs CI" "$out")"
+expect_has "the failed head run is listed, with its workflow and conclusion" "$sec" "release-tests completed/failure (id 404)"
+expect_has "the runs of the head commit are all listed" "$sec" "(id 401)"
+expect_not "a run of an older commit is not listed under the head" "$sec" "(id 405)"
+expect_not "no cap reports a truncated list for a short history" "$sec" "only the newest"
+
+echo "collect.sh: a head commit with no CI runs says so for that commit"
+setup
+put ci-release_1.7.0 "$(ci_run 411 "$(git -C "$T/origin.git" rev-parse refs/heads/main)" ci success)"
+out="$(collect 5)"
+sec="$(section "live release branches: head vs CI" "$out")"
+expect_has "the empty result names the commit" "$sec" "no CI runs for commit $(git -C "$T/origin.git" rev-parse --short=8 refs/heads/release/1.7.0) on this branch"
+
+echo "collect.sh: an origin URL with userinfo never reaches any output"
+setup
+git -C "$W" config remote.origin.url "https://deploy:s3cr3t-tok@127.0.0.1:9/nowhere.git"
+out="$(cd "$W" && GIT_TERMINAL_PROMPT=0 bash "$COLLECT" 5 2>&1)"
+expect_has "the repository line says it is not GitHub, with no URL" "$out" "# repository: (UNAVAILABLE: origin is not a GitHub repository)"
+expect_not "the token is not printed" "$out" "s3cr3t-tok"
+expect_not "the user name is not printed" "$out" "deploy:"
+expect_has "the failed fetch still says so" "$out" "(UNAVAILABLE: fetch of main and develop"
+
+echo "collect.sh: a git or gh error line carrying a credential URL is scrubbed"
+setup
+url="https://deploy:s3cr3t-tok@github.com/test/fixture.git"
+git -C "$W" config "url.$T/origin.git.insteadOf" "$url"
+git -C "$W" config remote.origin.url "$url"
+fail run-release-rc.yml "fatal: unable to access '$url/': HTTP 502"
+out="$(collect 5)"
+expect_not "the token never appears in any line" "$out" "s3cr3t-tok"
+expect "the error line is printed with the userinfo removed" "$(section release-rc.yml "$out")" \
+  "(UNAVAILABLE: run query for release-rc.yml: fatal: unable to access 'https://github.com/test/fixture.git/': HTTP 502)"
+
+echo "SKILL.md: every gh command it shows names the repository"
+expect "no gh run, issue, pr, release or api line lacks --repo" \
+  "$(grep -E 'gh (run|issue|pr|release|api) ' "$X/SKILL.md" | grep -vc -- '--repo')" "0"
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

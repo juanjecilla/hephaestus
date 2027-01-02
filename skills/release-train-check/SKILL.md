@@ -24,10 +24,11 @@ cycle do what the docs say, and is anything silently stuck?*
    branch's head against its CI. Override workflow file names with
    `TRAIN_WF PROMOTE_WF RC_WF RELEASE_WF RAMP_WF` if the repo differs. The first
    line names the repository (from `origin`), and every `gh` query and the fetch
-   go to that same repository. A `(UNAVAILABLE: …)` line means that query failed;
+   go to that same repository. The manual `gh` commands below take
+   `--repo <owner/name>` with that same name, so they read the same repository. A `(UNAVAILABLE: …)` line means that query failed;
    it does not mean the query returned nothing.
 3. **Read the decisions, not just the colours.** A green run can still have held
-   everything. Save logs to a scratchpad (`gh run view <id> --log > file`) and
+   everything. Save logs to a scratchpad (`gh run view <id> --repo <owner/name> --log > file`) and
    grep them; do not paste raw logs, they are huge and noisy. Look for:
    - promote: the per-version line (`1.7.0: done (production)`), `held`, the
      reason posted on the release issue;
@@ -35,7 +36,7 @@ cycle do what the docs say, and is anything silently stuck?*
      deleted" notice (fine);
    - ramp: `Production <code> is now inProgress at <fraction>`;
    - RC: which store steps ran and which printed `skipped` / `not set`.
-4. **Cross-check the release issue markers** (`gh issue view N --json body,comments`,
+4. **Cross-check the release issue markers** (`gh issue view N --repo <owner/name> --json body,comments`,
    so the comment bodies are in the output): each stage should read
    done/current/pending consistent with the dates, with a comment from the
    release bot for every promotion. A marker that says "current" for a

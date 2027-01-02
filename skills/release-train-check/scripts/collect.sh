@@ -14,9 +14,16 @@ RELEASE_WF="${RELEASE_WF:-release.yml}"
 RAMP_WF="${RAMP_WF:-play-rollout-ramp.yml}"
 # Runs fetched before any branch filter, so busy feature branches cannot push a release run out of the window.
 FETCH=200
+# CI runs read per branch, then filtered to the head commit: a cap on the branch's runs as a whole
+# would let the head's own runs fall out of the window when it triggers several workflows.
+CI_FETCH=200
 
 ERR=$(mktemp)
 trap 'rm -f "$ERR"' EXIT
+
+# scrub: strip URL userinfo (user:token@) from any text this script prints. Origin URLs and git or
+# gh error lines can carry a credential; the repository name is all the output needs from them.
+scrub() { sed -E 's#(://)[^[:space:]/]*@#\1#g'; }
 
 # The audited repository is origin, read once. Git and gh both use it: every gh call names it with
 # --repo, so a fork checkout cannot mix its git refs with the runs, PRs and issues of another repo.
@@ -28,7 +35,7 @@ fi
 if [ -n "$REPO" ]; then
   echo "# repository: $REPO (origin)"
 else
-  echo "# repository: (UNAVAILABLE: origin is not a GitHub repository${ORIGIN_URL:+: $ORIGIN_URL})"
+  echo "# repository: (UNAVAILABLE: origin is not a GitHub repository)"
 fi
 
 # gh against the audited repository; every call site below goes through this function
@@ -45,7 +52,7 @@ gh() {
 # unavailable LABEL: report a failed query with the first line of its stderr
 unavailable() {
   local msg
-  msg=$(head -n1 "$ERR" 2>/dev/null)
+  msg=$(head -n1 "$ERR" 2>/dev/null | scrub)
   echo "(UNAVAILABLE: $1${msg:+: $msg})"
 }
 
@@ -65,7 +72,7 @@ if LIVE=$(git ls-remote --heads origin 'release/*' 'hotfix/*' 2>"$ERR"); then
   LIVE_OK=1
 else
   LIVE_OK=0
-  LIVE_ERR=$(head -n1 "$ERR")
+  LIVE_ERR=$(head -n1 "$ERR" | scrub)
 fi
 
 runs() { # workflow, branch-filter (jq regex, optional)
@@ -149,12 +156,21 @@ else
   while read -r sha ref; do
     b=${ref#refs/heads/}
     echo "$b ${sha:0:8}"
-    if ! out=$(gh run list --branch "$b" --limit 3 --json headSha,status,conclusion,workflowName 2>"$ERR"); then
+    if ! out=$(gh run list --branch "$b" --limit "$CI_FETCH" \
+        --json databaseId,headSha,status,conclusion,workflowName 2>"$ERR"); then
       echo "  $(unavailable "CI query for $b")"
-    elif [ "$(printf '%s' "$out" | jq 'length')" = 0 ]; then
-      echo "  no CI runs for this branch (investigate)"
     else
-      printf '%s' "$out" | jq -r '.[]|"  run@\(.headSha[0:8]) \(.workflowName) \(.status)/\(.conclusion)"'
+      # every run of the head commit, whatever the workflow and however many there are: no row cap
+      mine=$(printf '%s' "$out" | jq -c --arg sha "$sha" '[.[] | select(.headSha == $sha)]')
+      if [ "$(jq 'length' <<<"$mine")" = 0 ]; then
+        echo "  no CI runs for commit ${sha:0:8} on this branch (investigate)"
+      else
+        jq -r '.[]|"  run@\(.headSha[0:8]) \(.workflowName) \(.status)/\(.conclusion // "-") (id \(.databaseId))"' <<<"$mine"
+      fi
+      # the branch's runs were read up to the limit: say so, rather than imply nothing older exists
+      if [ "$(printf '%s' "$out" | jq 'length')" -ge "$CI_FETCH" ]; then
+        echo "  (only the newest $CI_FETCH runs of this branch were read)"
+      fi
     fi
   done < <(printf '%s\n' "$LIVE")
 fi
