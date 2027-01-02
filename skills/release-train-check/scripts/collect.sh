@@ -12,8 +12,9 @@
 #   3. Every ref and ref pattern is fully qualified (refs/heads/..., refs/remotes/...), so a local
 #      branch named like a remote-tracking ref, or a branch that merely ends in release/..., never
 #      stands in for the one meant.
-# Writes: none on the remote. The only local change is the fetch into refs/remotes/origin/main and
-# refs/remotes/origin/develop.
+# Writes: none on the remote. Locally the only refs written are the two tracking refs,
+# refs/remotes/origin/main and refs/remotes/origin/develop (the fetch below). That fetch writes no tag
+# refs and leaves FETCH_HEAD alone; the objects it downloads are the only other local write.
 set -uo pipefail
 N="${1:-5}"
 TRAIN_WF="${TRAIN_WF:-release-train.yml}"
@@ -182,7 +183,14 @@ echo "## main commits not in develop (want 0)"
 # only develop would otherwise leave origin/main stale, and the count would print a false 0.
 # The count runs only after a successful fetch, and never on a shallow clone: a shallow boundary
 # makes commits look missing from develop when develop already has them.
-if ! git fetch -q origin "+refs/heads/main:refs/remotes/origin/main" \
+# The fetch writes the two tracking refs and nothing else: --no-tags stops tag auto-follow (a tag the
+# remote created since the last fetch would be imported), and --no-write-fetch-head leaves FETCH_HEAD,
+# the target of a user's next `git merge FETCH_HEAD`, as it was. Git before 2.29 has no such flag, so
+# there the fetch is not run at all: a fetch that would write FETCH_HEAD is not a read-only audit.
+FETCH_HELP=$(git fetch -h 2>&1)
+if [[ "$FETCH_HELP" != *write-fetch-head* ]]; then
+  echo "(UNAVAILABLE: this git cannot fetch without writing FETCH_HEAD (needs 2.29), containment not checked)"
+elif ! git fetch -q --no-tags --no-write-fetch-head origin "+refs/heads/main:refs/remotes/origin/main" \
     "+refs/heads/develop:refs/remotes/origin/develop" 2>"$ERR"; then
   unavailable "fetch of main and develop, containment not checked"
 elif ! shallow=$(git rev-parse --is-shallow-repository 2>"$ERR") ||

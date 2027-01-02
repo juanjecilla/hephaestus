@@ -7,9 +7,10 @@ description: Audit the last run of a staged GitHub Actions release train (cut, r
 
 Read-only audit of a train that cuts a `release/X.Y.Z` branch, builds an RC,
 promotes it internal → beta → production on a schedule, tags, back-merges and
-ramps. It changes nothing on the remote; the only local change is the
-collector's fetch into the tracking refs `refs/remotes/origin/main` and
-`refs/remotes/origin/develop`. It answers one question: *did every step of the
+ramps. It changes nothing on the remote. Locally it writes exactly two refs, the
+tracking refs `refs/remotes/origin/main` and `refs/remotes/origin/develop`, by the
+collector's fetch (which imports no tags and leaves `FETCH_HEAD` alone; the
+objects that fetch downloads are the only other local write). It answers one question: *did every step of the
 last cycle do what the docs say, and is anything silently stuck?*
 
 **Invariants** (the collector keeps them, and so do the manual reads below):

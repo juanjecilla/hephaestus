@@ -399,6 +399,74 @@ expect_not "the token never appears in any line" "$out" "s3cr3t-tok"
 expect "the error line is printed with the userinfo removed" "$(section release-rc.yml "$out")" \
   "(UNAVAILABLE: run query for release-rc.yml: fatal: unable to access 'https://github.com/test/fixture.git/': HTTP 502)"
 
+echo "collect.sh: the audit fetch imports no new remote tag and leaves FETCH_HEAD as it was"
+setup
+git -C "$W" fetch -q origin refs/heads/feat/x   # the clone's FETCH_HEAD now names feat/x
+FH="$(git -C "$W" rev-parse --absolute-git-dir)/FETCH_HEAD"
+fh_before="$(cat "$FH")"
+git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "main moves"
+git -C "$T/seed" push -q "$T/origin.git" "HEAD:refs/heads/main"
+git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid tag -a v9.9.9 -m "new tag" HEAD
+git -C "$T/seed" push -q "$T/origin.git" "refs/tags/v9.9.9"
+out="$(collect 5)"
+expect "the audit still fetches main (the count sees the new commit)" \
+  "$(section "main commits not in develop (want 0)" "$out")" "1"
+expect "a tag the remote created is not imported into the clone" "$(git -C "$W" tag -l v9.9.9)" ""
+expect "FETCH_HEAD is unchanged by the audit" "$(cat "$FH")" "$fh_before"
+
+echo "collect.sh: a git that cannot fetch without writing FETCH_HEAD is UNAVAILABLE, not clean"
+setup
+cat >"$FAKE_DIR/bin/git" <<SHIM
+#!/bin/bash
+if [ "\${1:-}" = fetch ] && [ "\${2:-}" = -h ]; then echo "    --[no-]tags"; exit 129; fi
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$FAKE_DIR/bin/git"
+out="$(collect 5)"
+expect_has "the count says the fetch could not run without FETCH_HEAD" \
+  "$(section "main commits not in develop (want 0)" "$out")" "(UNAVAILABLE: this git cannot fetch without writing FETCH_HEAD"
+expect_not "and it prints no count" "$(section "main commits not in develop (want 0)" "$out")" "0"
+rm -f "$FAKE_DIR/bin/git"   # PATH keeps this setup's bin dir for the tests after it: the shim must go
+
+echo "collect.sh: the release run past gh's default of 20 runs is found, so the workflow query sets a limit"
+setup
+rows=()
+for i in $(seq 1 21); do rows+=("$(run $((300 + i)) feat/a)"); done
+rows+=("$(run 399 release/1.7.0 'Release 1.7.0 RC')")   # the 22nd run: beyond gh's default of 20
+put run-release-rc.yml "${rows[@]}"
+out="$(collect 5)"
+expect_has "the run at position 22 is listed" "$(section release-rc.yml "$out")" "399 "
+
+echo "collect.sh: every gh list query names an explicit --limit"
+setup
+collect 5 >/dev/null
+calls="$(grep -E '^(run|issue|pr|release) list' "$FAKE_DIR/log")"
+if [ -n "$calls" ]; then ok "the list queries were made"; else bad "no list query was logged"; fi
+expect "every list query carries --limit" "$(grep -vc -- '--limit' <<<"$calls")" "0"
+
+echo "fake-gh: with no --limit it answers gh's real defaults (run list 20, issue and pr list 30)"
+setup
+jq -nc '[range(25) | {databaseId: (. + 1), headBranch: "feat/a"}]' >"$FAKE_DIR/out-run-w"
+jq -nc '[range(35) | {number: (. + 1), title: "t", state: "OPEN"}]' >"$FAKE_DIR/out-issue-label-l"
+jq -nc '[range(35) | {number: (. + 1), title: "t", baseRefName: "main"}]' >"$FAKE_DIR/out-pr-label-l"
+expect "run list without --limit gives 20" "$("$HERE/fake-gh" run list --workflow w --json databaseId | jq length)" "20"
+expect "issue list without --limit gives 30" "$("$HERE/fake-gh" issue list --label l --json number | jq length)" "30"
+expect "pr list without --limit gives 30" "$("$HERE/fake-gh" pr list --label l --json number | jq length)" "30"
+expect "an explicit --limit is still honoured" "$("$HERE/fake-gh" pr list --label l --limit 35 --json number | jq length)" "35"
+
+echo "fake-gh: --json answers only the named fields, and rejects a field gh does not list for the command"
+setup
+put pr-label-l "$(pr 7 main 'x')"
+expect "the object holds exactly the named fields" \
+  "$("$HERE/fake-gh" pr list --label l --json number,headRefName | jq -c '.[0] | keys')" '["headRefName","number"]'
+"$HERE/fake-gh" run list --workflow w --json databaseId,headRefName >/dev/null 2>&1
+expect "a run list asked for headRefName (a pr field) exits 1" "$?" "1"
+
+echo "collect.sh: a clean run asks only for fields gh lists, so no query is UNAVAILABLE"
+setup
+out="$(collect 5)"
+expect_not "no query fails on its field names or arguments" "$out" "(UNAVAILABLE: "
+
 echo "SKILL.md: every gh command it shows names the repository"
 # read the file first: a failed read must fail here, not count as "no line lacks --repo"
 if skill="$(cat "$X/SKILL.md")" && [ -n "$skill" ]; then
