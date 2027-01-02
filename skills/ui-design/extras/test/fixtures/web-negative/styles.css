@@ -1,0 +1,20 @@
+body {
+  background: #ffffff;
+  color: #111111;
+  font-family: Arial, sans-serif;
+}
+
+main {
+  padding: 24px;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+}
+
+input,
+button {
+  font: inherit;
+  margin-top: 8px;
+}

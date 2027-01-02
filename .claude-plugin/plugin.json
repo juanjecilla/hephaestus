@@ -1,7 +1,7 @@
 {
   "name": "hephaestus",
-  "version": "0.1.0",
-  "description": "Agent skills and tools for building with AI. Android accessibility (audit, fix, test, hear what a screen reader hears) and agent workflow (a CodeRabbit-paced merge queue).",
+  "version": "0.2.0",
+  "description": "Agent skills and tools for building with AI. Android accessibility (audit, fix, test, hear what a screen reader hears), UI design (source-backed audit for Web, Android and iOS with safe cleanup), and agent workflow (a CodeRabbit-paced merge queue).",
   "author": {
     "name": "Juanje Cilla",
     "url": "https://github.com/juanjecilla"
@@ -15,6 +15,11 @@
     "a11y",
     "jetpack-compose",
     "talkback",
+    "ui-design",
+    "web",
+    "ios",
+    "swiftui",
+    "design",
     "skills",
     "coderabbit",
     "merge-queue",
@@ -28,6 +33,7 @@
     "./skills/device-toggles",
     "./skills/talkback-speak",
     "./skills/contrast-check",
+    "./skills/ui-design",
     "./skills/coderabbit-merge-queue"
   ]
 }

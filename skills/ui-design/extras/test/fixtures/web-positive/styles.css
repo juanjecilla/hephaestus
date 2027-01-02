@@ -1,0 +1,34 @@
+.card {
+  border-left: 4px solid #e11d48;
+}
+
+.hero {
+  background-image: linear-gradient(90deg, #fff, #eee);
+}
+
+.pulse {
+  animation: pulse 1s infinite;
+}
+
+.grid {
+  background-image: repeating-linear-gradient(0deg, #eee 0 1px, transparent 1px 20px);
+}
+
+.eyebrow {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.fade {
+  animation: fadeIn 0.3s ease;
+}
+
+.inner {
+  scrollbar-width: none;
+}
+
+@keyframes pulse {
+  from { opacity: 1; }
+  to { opacity: 0.4; }
+}

@@ -1,8 +1,9 @@
 # hephaestus
 
-Skills and tools to build with AI agents. Two modules so far:
+Skills and tools to build with AI agents. Three modules so far:
 
 - **Android accessibility**: audit an app, fix what you find, test it so it stays fixed, and hear what a screen reader hears.
+- **UI design**: audit Web, Android, and iOS interfaces against a source-backed UI catalog, fix safe issues, and propose risky removals.
 - **Agent workflow**: merge a backlog of agent-written PRs behind a rate-limited AI reviewer, one at a time, and stop the moment something needs judgement.
 
 > Hephaestus, the Greek god of the forge, was lame, and built his own assistive technology: golden maidens who helped him walk (Iliad 18). Build what you need.
@@ -22,6 +23,14 @@ Built for the talk *a11y on Android? AI makes it easy* (DevFest Jerez 2026). Wor
 | [`device-toggles`](skills/device-toggles) | TalkBack, font scale, display size, animations, contrast, colour filters, screenshots, recordings, reset | adb |
 | [`talkback-speak`](skills/talkback-speak) | approximates what TalkBack says, as text | python3 |
 | [`contrast-check`](skills/contrast-check) | WCAG contrast of a pair, of Material colour schemes, of hard-coded colours | python3 |
+
+### UI design
+
+| Skill | Does | Needs |
+|---|---|---|
+| [`ui-design`](skills/ui-design) | audits Web, Android, and iOS UI against a source-backed catalog of 68 rules; fixes safe issues and proposes risky removals; supports `--report-only`, `--platform web\|android\|ios`, `--scope <path\|screen>`, and `--deep` | python3; optional browser for runtime web measurements (Chrome/Playwright/DevTools); for Android audits, the companion `a11y-audit` (with `talkback-speak`, `device-toggles` and `contrast-check`) |
+
+The canonical knowledge lives inside the skill: [catalog](skills/ui-design/references/catalog.md), [rules](skills/ui-design/references/rules.md), [source register and maps](skills/ui-design/references/sources.md), [profile notes](skills/ui-design/references/profile-tips.md), and platform layers for [Web](skills/ui-design/references/web.md), [Android](skills/ui-design/references/android.md), and [iOS](skills/ui-design/references/ios.md). The static scanners (`scan_web.py`, `scan_compose_ui.py`, `scan_swiftui.py`) are advisory by default and support `--json`, `--only`, and `--strict`. `audit_browser.js` returns advisory browser measurements; `validate_kb.py` checks catalog traceability.
 
 ### Agent workflow
 
@@ -57,9 +66,20 @@ Claude Code:
 /plugin marketplace add juanjecilla/hephaestus
 /plugin install hephaestus@hephaestus
 ```
-*Checked 2026-11-21: both lines install v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes.*
+*Checked 2026-11-21: both lines installed v0.1.0 from the public repo (`claude plugin marketplace add`, then `claude plugin install hephaestus@hephaestus`); `claude plugin validate .` passes. This tree declares v0.2.0 with the UI design module added.*
 
-Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`.
+Other agents: copy `skills/<name>` into the folder your agent reads (`.agents/skills/`, `~/.claude/skills/`…). Each skill is self-contained except `a11y-audit`, which also calls `talkback-speak`, `device-toggles` and `contrast-check`, and `ui-design`, whose Android reference links to `a11y-audit`. Copy `a11y-audit` with those three too if you want `ui-design` to cover Android. Keep `a11y-audit` next to `ui-design` if you also want to run `ui-design`'s tests: `validate_kb.py` checks that link, so a copy without it fails validation.
+
+The commands in `a11y-audit`'s `SKILL.md` (and in "Try it" below) are written from the root of this repo, as `skills/<name>/scripts/...`. In a copied installation, replace `skills/` with the folder you copied into, because the companions are siblings there too. From the project root of a `.agents/skills/` copy, `ui-design`'s Android checks run as:
+```bash
+python3 .agents/skills/a11y-audit/scripts/scan_compose.py <android-path>     # static scan
+.agents/skills/a11y-audit/scripts/dump_tree.sh out search                     # dynamic scan of one screen
+python3 .agents/skills/a11y-audit/scripts/tree_audit.py out/search.xml --density $(cat out/search.density)
+python3 .agents/skills/talkback-speak/scripts/speak.py out/search.xml
+```
+For any install location, the same scripts are `<skill-dir>/../a11y-audit/scripts/...` and `<skill-dir>/../talkback-speak/scripts/...`, where `<skill-dir>` is the `ui-design` folder.
+
+Test the UI design skill after changing it: `python3 skills/ui-design/extras/test/run_tests.py` from a checkout of this repo, or `python3 .agents/skills/ui-design/extras/test/run_tests.py` from the project root of a copied installation (use the folder you copied into, such as `~/.claude/skills/ui-design/extras/test/run_tests.py`). It needs the `a11y-audit` folder beside `ui-design`, as above. It uses headless Chrome when available for `audit_browser.js` and skips that test if Chrome is missing.
 
 Test the merge queue scripts after changing them: `skills/coderabbit-merge-queue/extras/test/queue-test.sh` (needs jq; it runs the scripts against a fake `gh` and a fake `claude`).
 
@@ -77,6 +97,8 @@ Then ask your agent: *"Use the a11y-audit skill on this app, then a11y-fix on th
 ## Honest limits
 
 The scripts are heuristics. They find missing labels, small targets, gesture-only controls and bad text sizes. They cannot judge whether a label is **good**, whether the reading order makes sense, or whether a person can finish a task. A clean run is not a pass: test with TalkBack and with people who use it.
+
+The `ui-design` checkers are heuristics too. Static scanners use text patterns; `audit_browser.js` reads computed styles and geometry, not intent. They find candidates, not verdicts, and cannot judge copy quality, hierarchy, or whether an exception is deliberate. The skill verifies findings in context and still requires agent review of states, accessibility, and platform fit.
 
 ## Roadmap
 
