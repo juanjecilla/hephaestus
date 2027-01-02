@@ -171,24 +171,64 @@ sec="$(section "open PRs into release/* or hotfix/*" "$out")"
 expect_has "a PR into each live base is listed" "$sec" "#41 release/1.7.0 Fix in release"
 expect_has "the hotfix PR too" "$sec" "#42 hotfix/1.7.1 Hotfix in flight"
 
+echo "collect.sh: the release issue list keeps six release issues, and a seventh or eighth is dropped"
+setup
+# eight release issues, plus one that is not a release: the cap of six applies to the release ones only
+put issue-search "$(jq -nc '{number:1,title:"Release 1.7.0 tracking",state:"OPEN"}')" \
+  "$(jq -nc '{number:2,title:"Release 1.7.1 tracking",state:"OPEN"}')" \
+  "$(jq -nc '{number:3,title:"Release 1.6.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:4,title:"Release 1.5.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:5,title:"Release 1.4.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:6,title:"Release 1.3.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:7,title:"Release 1.2.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:8,title:"Release 1.1.0 tracking",state:"CLOSED"}')" \
+  "$(jq -nc '{number:9,title:"Notes about the release process",state:"OPEN"}')"
+out="$(collect 5)"
+sec="$(section "release issues (state = in flight if open)" "$out")"
+expect "exactly six release issues are listed" "$(grep -c '^#' <<<"$sec")" "6"
+expect_has "the sixth release issue is listed" "$sec" "#6 CLOSED Release 1.3.0 tracking"
+expect_not "the seventh is dropped" "$sec" "#7 "
+expect_not "and so is the eighth" "$sec" "#8 "
+expect_not "a non-release issue is never listed" "$sec" "#9 "
+
+echo "collect.sh: the back-merge PR query asks for three and lists no more"
+setup
+put pr-search \
+  "$(jq -nc '{number:51,state:"MERGED",headRefName:"back-merge/1.7.0",mergedAt:"2026-12-01T09:00:00Z"}')" \
+  "$(jq -nc '{number:52,state:"MERGED",headRefName:"back-merge/1.6.0",mergedAt:"2026-11-01T09:00:00Z"}')" \
+  "$(jq -nc '{number:53,state:"MERGED",headRefName:"back-merge/1.5.0",mergedAt:"2026-10-01T09:00:00Z"}')" \
+  "$(jq -nc '{number:54,state:"MERGED",headRefName:"back-merge/1.4.0",mergedAt:"2026-09-01T09:00:00Z"}')"
+out="$(collect 5)"
+sec="$(section "back-merge PRs" "$out")"
+expect_has "the third back-merge PR is listed" "$sec" "#53 MERGED back-merge/1.5.0"
+expect_not "the fourth is not" "$sec" "#54 "
+expect "and exactly three rows are printed" "$(grep -c '^#' <<<"$sec")" "3"
+
 # ci_run ID SHA WORKFLOW CONCLUSION: one CI run as gh run list --branch --json prints it
 ci_run() { jq -nc --argjson id "$1" --arg s "$2" --arg w "$3" --arg c "$4" \
   '{databaseId:$id,headSha:$s,status:"completed",conclusion:$c,workflowName:$w,createdAt:"2026-12-01T09:00:00Z"}'; }
 
-echo "collect.sh: a failed CI run on the branch head is shown even behind four or more newer runs"
+echo "collect.sh: a failed CI run on the branch head is shown behind more than five newer runs"
 setup
 old_sha="0000000000000000000000000000000000000001"  # an older commit: no branch here has it
+# eight runs of the release head, so a cap of five (or three, or one) would drop some of them; the
+# failed one is seventh, beyond the fifth position. Older-commit and hotfix-head runs are interleaved.
 put ci-release_1.7.0 \
   "$(ci_run 401 "$RELEASE_SHA" ci success)" "$(ci_run 402 "$RELEASE_SHA" lint success)" \
-  "$(ci_run 403 "$RELEASE_SHA" codeql success)" "$(ci_run 404 "$RELEASE_SHA" release-tests failure)" \
-  "$(ci_run 405 "$old_sha" ci success)" "$(ci_run 406 "$HOTFIX_SHA" ci success)"
+  "$(ci_run 403 "$RELEASE_SHA" codeql success)" "$(ci_run 404 "$RELEASE_SHA" release-tests success)" \
+  "$(ci_run 405 "$old_sha" ci success)" "$(ci_run 406 "$RELEASE_SHA" lint success)" \
+  "$(ci_run 407 "$RELEASE_SHA" release-tests failure)" "$(ci_run 408 "$HOTFIX_SHA" ci success)" \
+  "$(ci_run 409 "$RELEASE_SHA" ci success)" "$(ci_run 410 "$RELEASE_SHA" codeql success)"
 out="$(collect 5)"
 sec="$(section "live release branches: head vs CI" "$out")"
 blk="$(branch_block release/1.7.0 "$sec")"
-expect_has "the failed head run is listed, with its workflow and conclusion" "$blk" "release-tests completed/failure (id 404)"
-expect_has "the runs of the head commit are all listed" "$blk" "(id 401)"
+expect_has "the failed head run is listed, with its workflow and conclusion" "$blk" "release-tests completed/failure (id 407)"
+for id in 401 402 403 404 406 407 409 410; do
+  expect_has "head run $id is listed, past the fifth position too" "$blk" "(id $id)"
+done
+expect "all eight runs of the head commit are listed" "$(grep -c '^  run@' <<<"$blk")" "8"
 expect_not "a run of an older commit is not listed under the head" "$blk" "(id 405)"
-expect_not "a run on another branch's head is not listed under this one" "$blk" "(id 406)"
+expect_not "a run on another branch's head is not listed under this one" "$blk" "(id 408)"
 expect_not "no cap reports a truncated list for a short history" "$sec" "only the newest"
 expect "the hotfix branch keeps its own block line" \
   "$(grep -c '^hotfix/1.7.1 ' <<<"$sec")" "1"
@@ -205,6 +245,18 @@ expect_has "the empty result names the release head commit" "$blk" "no CI runs f
 expect_not "no run of another commit is listed under the release head" "$blk" "(id 411)"
 expect_not "and neither is the hotfix head's run" "$blk" "(id 412)"
 expect_not "and neither is the second main run" "$blk" "(id 413)"
+
+echo "collect.sh: a branch whose CI window is full says it was read only up to the limit"
+setup
+# exactly the window size (CI_FETCH = 200) of runs on an older commit: the note must appear
+full=()
+for i in $(seq 1 200); do full+=("$(ci_run $((1000 + i)) "$old_sha" ci success)"); done
+put ci-release_1.7.0 "${full[@]}"
+out="$(collect 5)"
+sec="$(section "live release branches: head vs CI" "$out")"
+blk="$(branch_block release/1.7.0 "$sec")"
+expect_has "a full window is disclosed" "$blk" "(only the newest 200 runs of this branch were read)"
+expect_has "and the head commit, absent from the window, is reported as having no runs" "$blk" "no CI runs for commit ${RELEASE_SHA:0:8}"
 
 echo "collect.sh: an origin URL with userinfo never reaches any output"
 setup
