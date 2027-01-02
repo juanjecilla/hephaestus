@@ -126,37 +126,24 @@ SSR_OBJECT_CAPS_RE = re.compile(
 )
 # An opening <button>/<Button> tag, up to its real closing `>`. Attribute values may hold
 # `>` (`onClick={() => save()}`), so the tag is read as quoted strings, `{...}` expressions
-# (one level of nested braces) and plain characters. The three alternatives start with
-# different characters, so the match is linear and cannot backtrack exponentially.
-BUTTON_OPEN_TAG = r"<(?:button|Button)\b(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^>\"'{}])*>"
+# (one level of nested braces) and plain characters. The alternatives start with different
+# characters, so the match cannot backtrack exponentially, and a plain character is never `<`,
+# so an opener with no `>` stops at the next tag instead of rescanning the rest of the input.
+BUTTON_OPEN_TAG = r"<(?:button|Button)\b(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^<>\"'{}])*>"
 BUTTON_TAG_RE = re.compile(BUTTON_OPEN_TAG)
 # The text starts and ends on a non-space character, so the whitespace quantifiers around it never
 # overlap: the text group is `[^\s<{]` then anything, then one `[^\s<{]`. A `\s*([^<{]+?)\s*` form let
 # three quantifiers claim the same whitespace and backtracked cubically on a run of blank lines.
 BUTTON_TEXT_RE = re.compile(BUTTON_OPEN_TAG + r"\s*([^\s<{](?:[^<{]*[^\s<{])?)\s*<")
-# Masking invariant, for mask_markup_comments (every alternative below holds to it):
-#   1. Text inside a tag is never masked. A tag (`<name ...>`) is matched whole, quoted attribute
-#      values included, and returned unchanged, so `<button title="<!-- x -->">` keeps its button.
-#   2. A comment is masked only from its opener to its own terminator, never past it: a block
-#      body stops at the first `*/`, as a JS lexer does (`/* */` never nests). An unterminated
-#      comment runs to the end of the file, as in a browser, and that one scan consumes the rest
-#      of the file, so later openers are not rescanned.
-#   3. Matching is linear: line starts take horizontal whitespace only (`[ \t]`), so a run of
-#      blank lines is never rescanned from each of its newlines.
-# String literals outside a tag are not tokenised; a comment marker inside one is still masked.
-TAG_SPAN = (
-    r"<[A-Za-z][\w.:-]*"
-    r"(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^<>\"'{}])*>"
-)
-# Comments that can hold markup which is not rendered: `<!-- ... -->`, JSX `{/* ... */}`, and
-# block or line comments that start a line. A `//` mid-line is left alone: it is usually a URL.
-MARKUP_COMMENT_RE = re.compile(
-    rf"(?P<tag>{TAG_SPAN})"
-    r"|<!--[\s\S]*?(?:-->|\Z)"
-    r"|\{\s*/\*(?:(?!\*/)[\s\S])*(?:\*/|\Z)"
-    r"|(?m:^[ \t]*/\*[\s\S]*?(?:\*/|\Z))"
-    r"|(?m:^[ \t]*//[^\n]*)"
-)
+# A tag opener for mask_markup_comments: `<`, a letter, the rest of the name, then a delimiter.
+# The lookahead keeps `<aaaa...` from retrying the name at each of its characters.
+TAG_NAME_RE = re.compile(r"<[A-Za-z][\w.:-]*(?=[\s/>])")
+# A JSX comment child, `{/* ... */}`: the brace is masked with the comment, the closing `}` is not.
+JSX_COMMENT_OPEN_RE = re.compile(r"\{\s*/\*")
+# The characters each context of the masker can act on; a run of anything else is copied at once.
+TEXT_STOP_RE = re.compile(r"[<{/]")
+TAG_STOP_RE = re.compile(r"[<>\"'{/]")
+EXPRESSION_STOP_RE = re.compile(r"[{}\"'`/]")
 ARIA_LABEL_RE = re.compile(r"\baria-label\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 ATTR_RE = re.compile(r"\b([a-zA-Z:-]+)\s*=\s*[\"']([^\"']*)[\"']")
@@ -194,15 +181,196 @@ def display_fragments(line: str, file_suffix: str) -> list[str]:
     return [f for f in fragments if f.strip()]
 
 
-def _blank_comment(match: re.Match) -> str:
-    if match.group("tag") is not None:
-        return match.group(0)  # a tag is kept verbatim, its quoted markers included
-    return re.sub(r"[^\n]", " ", match.group(0))
+def _blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def _after_indent(text: str, index: int) -> bool:
+    """Whether only spaces and tabs stand between the line start and `index`."""
+    while index > 0 and text[index - 1] in " \t":
+        index -= 1
+    return index == 0 or text[index - 1] == "\n"
+
+
+class _UnclosedTag(Exception):
+    """A quote, string or `{` in a tag runs to the end of the file: the tag is not a tag."""
+
+
+class MarkupMasker:
+    """One left-to-right pass that blanks comments in web sources. See mask_markup_comments."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.out: list[str] = []
+
+    def run(self) -> str:
+        text, n = self.text, len(self.text)
+        read_tags = True
+        i = 0
+        while i < n:
+            i = self._copy_run(i, TEXT_STOP_RE)
+            if i >= n:
+                break
+            if text.startswith("<!--", i):
+                i = self._mask_until(i, "-->", 4)
+            elif text.startswith("/*", i) and _after_indent(text, i):
+                i = self._mask_until(i, "*/", 2)
+            elif text.startswith("//", i) and _after_indent(text, i):
+                i = self._mask_line(i)
+            elif (jsx := JSX_COMMENT_OPEN_RE.match(text, i)) is not None:
+                i = self._mask_until(i, "*/", jsx.end() - i)
+            elif read_tags and (opener := TAG_NAME_RE.match(text, i)) is not None:
+                mark = len(self.out)
+                try:
+                    self.out.append(opener.group(0))
+                    i = self._tag(opener.end())
+                except _UnclosedTag:
+                    # Read the rest as text, once: with tags off nothing after it is read twice.
+                    del self.out[mark:]
+                    read_tags = False
+                    self.out.append("<")
+                    i += 1
+            else:
+                self.out.append(text[i])
+                i += 1
+        return "".join(self.out)
+
+    def _copy_run(self, start: int, stops: re.Pattern) -> int:
+        """Copy everything before the next character in `stops`, and return its index."""
+        match = stops.search(self.text, start)
+        stop = len(self.text) if match is None else match.start()
+        if stop > start:
+            self.out.append(self.text[start:stop])
+        return stop
+
+    def _mask_until(self, start: int, close: str, skip: int) -> int:
+        """Blank from `start` through `close`, or to the end of the file when it never comes."""
+        end = self.text.find(close, start + skip)
+        stop = len(self.text) if end == -1 else end + len(close)
+        self.out.append(_blank(self.text[start:stop]))
+        return stop
+
+    def _mask_line(self, start: int) -> int:
+        end = self.text.find("\n", start)
+        stop = len(self.text) if end == -1 else end
+        self.out.append(_blank(self.text[start:stop]))
+        return stop
+
+    def _copy_until(self, start: int, close: str) -> int:
+        end = self.text.find(close, start + 1)
+        if end == -1:
+            raise _UnclosedTag
+        self.out.append(self.text[start : end + 1])
+        return end + 1
+
+    def _tag(self, i: int) -> int:
+        """Copy a tag's attributes, blanking comments outside quoted values. Returns where it ends.
+
+        It ends after its `>`, or at a `<` that cannot be inside it (the tag was never closed, and
+        that `<` is read next as text). Either way nothing before the returned index is read again.
+        """
+        text, n = self.text, len(self.text)
+        while i < n:
+            i = self._copy_run(i, TAG_STOP_RE)
+            if i >= n:
+                break
+            char = text[i]
+            if char == ">":
+                self.out.append(">")
+                return i + 1
+            if char == "<":
+                return i
+            if char in "\"'":
+                i = self._copy_until(i, char)  # an HTML attribute value: kept verbatim
+            elif char == "{":
+                i = self._expression(i)
+            elif text.startswith("/*", i) and text[i - 1].isspace():
+                # JSX allows a comment between attributes; `accept=image/*` is a value, not one.
+                i = self._mask_until(i, "*/", 2)
+            elif text.startswith("//", i) and _after_indent(text, i):
+                i = self._mask_line(i)
+            else:
+                self.out.append(char)
+                i += 1
+        return n
+
+    def _expression(self, i: int) -> int:
+        """Copy a `{...}` attribute expression, nested braces included, blanking its JS comments."""
+        text, n = self.text, len(self.text)
+        depth = 0
+        while i < n:
+            i = self._copy_run(i, EXPRESSION_STOP_RE)
+            if i >= n:
+                break
+            char = text[i]
+            if char in "\"'`":
+                i = self._js_string(i)
+                continue
+            if text.startswith("/*", i):
+                i = self._mask_until(i, "*/", 2)
+                continue
+            if text.startswith("//", i):
+                i = self._mask_line(i)
+                continue
+            self.out.append(char)
+            i += 1
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        raise _UnclosedTag
+
+    def _js_string(self, start: int) -> int:
+        """Copy a JS string literal. A quoted one ends at its line; a template may span lines."""
+        text, n = self.text, len(self.text)
+        quote = text[start]
+        i = start + 1
+        while i < n and text[i] != quote:
+            if text[i] == "\n" and quote != "`":
+                break
+            i += 2 if text[i] == "\\" else 1
+        if i >= n:
+            raise _UnclosedTag
+        stop = i + 1 if text[i] == quote else i
+        self.out.append(text[start:stop])
+        return stop
 
 
 def mask_markup_comments(content: str) -> str:
-    """Blank commented-out markup, keeping every newline so line numbers and columns stay put."""
-    return MARKUP_COMMENT_RE.sub(_blank_comment, content)
+    """Blank commented-out markup, keeping every newline so line numbers and columns stay put.
+
+    One pass, left to right. What each context masks and keeps:
+
+    ==========================  ===============================================  ==================
+    Context                     Masked (blanked to spaces, newlines kept)        Kept verbatim
+    ==========================  ===============================================  ==================
+    Text outside a tag          `<!-- ... -->`; JSX `{/* ... */`; a `/* ... */`  everything else,
+                                or `// ...` that starts a line (after spaces     string literals
+                                and tabs only: a mid-line `//` is usually a URL) and mid-line `//`
+    Inside a tag `<name ...>`   `/* ... */` between attributes; a `//` line      quoted values
+                                                                                 `"..."`, `'...'`
+    `{...}` in a tag (any       JS `/* ... */` and `// ...`                      JS strings
+    brace depth)                                                                 `"` `'` and `` ` ``
+    ==========================  ===============================================  ==================
+
+    Invariants:
+
+    1. The output has the input's length and its newlines at the same offsets, so a finding read
+       from the masked copy keeps its line and column.
+    2. A comment is masked from its opener to its own terminator and no further: a block stops at
+       the first `*/` (`/* */` never nests). An unterminated comment runs to the end of the file,
+       as a browser reads it.
+    3. Linear time: each character is read once, and a run with nothing to act on is copied whole. A tag that meets a `<` before its `>` ends there
+       and that `<` is read next, so nothing is rescanned. The one exception is a quote, JS string
+       or `{` in a tag that never closes: the tag is dropped and the rest of the file is read again
+       as text with tag reading off, so that happens at most once.
+
+    Known limit: JSX text nested in an expression is not lexed as JSX, so the apostrophe in
+    `render={() => <p>Don't</p>}` opens a JS string that runs to the end of its line.
+    """
+    return MarkupMasker(content).run()
 
 
 def scan_file(path: Path) -> list[dict]:
@@ -212,7 +380,8 @@ def scan_file(path: Path) -> list[dict]:
     file_suffix = path.suffix.lower()
     content = "\n".join(lines)
     # Button candidates are read from this copy, so commented-out markup never becomes a finding.
-    masked = mask_markup_comments(content)
+    # Style sheets have no buttons, so they are not masked.
+    masked = mask_markup_comments(content) if file_suffix in MARKUP_OR_SCRIPT else content
     masked_lines = masked.split("\n")
 
     for number, line in enumerate(lines, 1):

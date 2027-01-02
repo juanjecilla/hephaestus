@@ -69,7 +69,27 @@ LABEL_ARG_RE = re.compile(r"\s*label\s*:")
 TRAILING_BRACE_RE = re.compile(r"\s*\{")
 # A named label closure inside the argument list: `Button(action: { ... }, label: { ... })` or
 # `Label(title: { ... }, icon: { ... })`. The brace must directly follow the parameter name.
-LABEL_PARAM_RE = re.compile(r"\b(?:label|title)\s*:\s*$")
+LABEL_PARAMS = {"label", "title"}
+
+
+def follows_label_param(code: str, end: int) -> bool:
+    """Whether `code[:end]` ends in `label:` or `title:`, read backwards without copying the prefix.
+
+    The walk covers only the whitespace, the `:` and the name just before `end`, so checking every
+    argument brace of a long line stays linear.
+    """
+    i = end
+    while i > 0 and code[i - 1].isspace():
+        i -= 1
+    if i == 0 or code[i - 1] != ":":
+        return False
+    i -= 1
+    while i > 0 and code[i - 1].isspace():
+        i -= 1
+    name_end = i
+    while i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_"):
+        i -= 1
+    return code[i:name_end] in LABEL_PARAMS
 
 
 class LabelTracker:
@@ -130,7 +150,10 @@ class LabelTracker:
                     pending
                     and pending["state"] == "in_call"
                     and pending["parens"] == 1
-                    and LABEL_PARAM_RE.search(code[: match.start()])
+                    # Only a brace at the call's own argument level can open an argument's closure;
+                    # a brace inside the action closure is never a label, so its name is not read.
+                    and self.depth == pending["base"]
+                    and follows_label_param(code, match.start())
                 ):
                     # A named label closure in the argument list: the label is open from here.
                     self.base = pending["base"]

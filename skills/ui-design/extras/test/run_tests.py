@@ -683,22 +683,215 @@ def test_web_blank_line_masking_is_linear() -> None:
     assert any(f["rule"] == "copy-05" for f in findings), findings
 
 
+def _blank(text: str) -> str:
+    return "".join("\n" if char == "\n" else " " for char in text)
+
+
+# (name, source, expected masked copy, expected copy-05 hits) for scan_web.mask_markup_comments.
+# Every comment-masking case raised in review is a row; each branch of the masker fails one of them.
+B = _blank
+WEB_MASKING_CASES = [
+    (
+        "HTML comment on one line",
+        '<!-- <button aria-label="Confirm">Submit</button> -->\n<button>Submit</button>\n',
+        B('<!-- <button aria-label="Confirm">Submit</button> -->') + "\n<button>Submit</button>\n",
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "HTML comment across lines keeps its newlines",
+        '<!--\n<button aria-label="Y">Submit</button>\n-->\n',
+        B('<!--\n<button aria-label="Y">Submit</button>\n-->') + "\n",
+        [],
+    ),
+    (
+        "unterminated HTML comment runs to the end",
+        "<!-- open <button>Submit</button>",
+        B("<!-- open <button>Submit</button>"),
+        [],
+    ),
+    (
+        "JSX comment child",
+        "{/* <button>Confirm</button> */}\n<button>Submit</button>\n",
+        B("{/* <button>Confirm</button> */") + "}\n<button>Submit</button>\n",
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "JSX comment stops at its first block close",
+        "  /* intro */\n  <button>\n    Submit\n  </button>\n  {/* end */}\n",
+        "  " + B("/* intro */") + "\n  <button>\n    Submit\n  </button>\n  " + B("{/* end */") + "}\n",
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "block comment at a line start, unterminated",
+        "/* x\n<button>Submit</button>",
+        B("/* x\n<button>Submit</button>"),
+        [],
+    ),
+    (
+        "indented block comment keeps the code after it",
+        "\t  /* <button>Submit</button> */ <button>Submit</button>\n",
+        "\t  " + B("/* <button>Submit</button> */") + " <button>Submit</button>\n",
+        [],  # the line loop skips a line that opens with a comment, so only the masked copy is pinned
+    ),
+    (
+        "line comment at a line start",
+        "  // <button>Submit</button>\n<button>OK</button>\n",
+        "  " + B("// <button>Submit</button>") + "\n<button>OK</button>\n",
+        [(2, 'button label "OK"')],
+    ),
+    (
+        "mid-line // is a URL, not a comment",
+        'const u = "http://x"; <button>Submit</button>\n',
+        'const u = "http://x"; <button>Submit</button>\n',
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "comment markers in a quoted attribute value",
+        '<button title="<!-- x -->">Submit</button>\n<button title=\'a /* y */\'>OK</button>\n',
+        '<button title="<!-- x -->">Submit</button>\n<button title=\'a /* y */\'>OK</button>\n',
+        [(1, 'button label "Submit"'), (2, 'button label "OK"')],
+    ),
+    (
+        "block comment inside an attribute expression",
+        "<div data-config={{ /* <button>Submit</button> */ }} />\n",
+        "<div data-config={{ " + B("/* <button>Submit</button> */") + " }} />\n",
+        [],
+    ),
+    (
+        "block comment inside an arrow-function attribute",
+        '<Button label="Submit" onClick={() => { /* <button>Submit</button> */ }} />\n',
+        '<Button label="Submit" onClick={() => { ' + B("/* <button>Submit</button> */") + " }} />\n",
+        [],
+    ),
+    (
+        "line comment inside a three-level attribute expression",
+        "<Button onClick={() => {\n  if (a) {\n    // <button>Submit</button>\n  }\n}} />\n",
+        "<Button onClick={() => {\n  if (a) {\n    " + B("// <button>Submit</button>") + "\n  }\n}} />\n",
+        [],
+    ),
+    (
+        "comment between attributes",
+        "<Button /* <button>Submit</button> */ disabled />\n",
+        "<Button " + B("/* <button>Submit</button> */") + " disabled />\n",
+        [],
+    ),
+    (
+        "a /* inside an unquoted attribute value is not a comment",
+        "<input accept=image/* name=q>\n<button>Submit</button>\n",
+        "<input accept=image/* name=q>\n<button>Submit</button>\n",
+        [(2, 'button label "Submit"')],
+    ),
+    (
+        "line comment between attributes",
+        "<Button\n  // <button>Submit</button>\n  disabled\n/>\n",
+        "<Button\n  " + B("// <button>Submit</button>") + "\n  disabled\n/>\n",
+        [],
+    ),
+    (
+        "mid-line line comment after a nested brace in an expression",
+        "<Button onClick={() => { if (a) { b() } // <button>Submit</button>\n}} />\n",
+        "<Button onClick={() => { if (a) { b() } " + B("// <button>Submit</button>") + "\n}} />\n",
+        [],
+    ),
+    (
+        "an unclosed JS quote ends at its line, not at the next quote",
+        '<Button onClick={() => f(\'a)\n} title="<!-- x -->">OK</Button>\n',
+        '<Button onClick={() => f(\'a)\n} title="<!-- x -->">OK</Button>\n',
+        [(1, 'button label "OK"')],
+    ),
+    (
+        "JS strings in an attribute expression are kept",
+        "<button onClick={() => log(\"/* no */\", '// no', `<!-- no --> // no`)}>Submit</button>\n",
+        "<button onClick={() => log(\"/* no */\", '// no', `<!-- no --> // no`)}>Submit</button>\n",
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "URL string in an attribute expression",
+        '<a href={"http://x"}>x</a> <button>Submit</button>\n',
+        '<a href={"http://x"}>x</a> <button>Submit</button>\n',
+        [(1, 'button label "Submit"')],
+    ),
+    (
+        "a tag cut short by the next tag does not hide what follows",
+        "a <b c <!-- <button>Submit</button> -->\n",
+        "a <b c " + B("<!-- <button>Submit</button> -->") + "\n",
+        [],
+    ),
+    (
+        "an unclosed quote in a tag is read again as text",
+        'x <b title="\n<!-- <button>Submit</button> -->\n',
+        'x <b title="\n' + B("<!-- <button>Submit</button> -->") + "\n",
+        [],
+    ),
+    (
+        "a comparison is not a tag, so its string is read as text",
+        'if (a <b) s = "<!-- <button>Submit</button> -->";\n',
+        'if (a <b) s = "' + B("<!-- <button>Submit</button> -->") + '";\n',
+        [],
+    ),
+    (
+        "blank lines are left alone",
+        " \n" * 3 + "\t\n<button>Submit</button>\n",
+        " \n" * 3 + "\t\n<button>Submit</button>\n",
+        [(5, 'button label "Submit"')],
+    ),
+]
+
+
+def test_web_comment_masking_table() -> None:
+    scan_web = load_script("scan_web")
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Case.tsx"
+        for name, source, expected, expected_hits in WEB_MASKING_CASES:
+            masked = scan_web.mask_markup_comments(source)
+            assert masked == expected, f"{name}: masked {masked!r}, expected {expected!r}"
+            assert len(masked) == len(source), name
+            newlines = [i for i, char in enumerate(source) if char == "\n"]
+            assert newlines == [i for i, char in enumerate(masked) if char == "\n"], name
+            page.write_text(source, encoding="utf-8")
+            hits = sorted((f["line"], f["evidence"]) for f in scan_web.scan_file(page) if f["rule"] == "copy-05")
+            assert hits == sorted(expected_hits), f"{name}: {hits}"
+
+
 def test_web_comment_masking_is_linear_on_openers() -> None:
-    # Many openers with no terminator, or with one far terminator, must not rescan the file from each opener.
+    # Pathological inputs: each must finish in bounded time and still mask what it should.
     scan_web = load_script("scan_web")
     cases = {
         "quoted markers in tags": '<button title="<!-- ' * 5000,
         "unterminated HTML comments": "<!-- x\n" * 8000,
         "unterminated block comments": "/* x\n" * 8000,
         "JSX openers before one close": "{/* x " * 8000 + "*/",
+        "many blank lines": " \n" * 20000 + "/* <button>Submit</button> */\n",
+        "many braces": "{" * 20000,
+        "many tag braces": "<a {" * 5000 + "}" * 5000 + "<",
+        "unclosed expressions": "<a {x " * 8000,
+        "long tag name": "<" + "a" * 8000,
+        "button openers": "<button " * 4000,
+        "long unterminated comment": "/*" + " <button>Submit</button>\n" * 4000,
     }
     for name, source in cases.items():
         started = time.monotonic()
-        scan_web.mask_markup_comments(source)
+        masked = scan_web.mask_markup_comments(source)
+        list(scan_web.BUTTON_TEXT_RE.finditer(masked))
         elapsed = time.monotonic() - started
         assert elapsed < 1.0, f"{name}: comment masking backtracks ({elapsed:.2f}s)"
-    # An unterminated comment is masked to the end of the file, as a browser reads it.
-    assert scan_web.mask_markup_comments("<!-- open <button>Submit</button>").strip() == ""
+        assert len(masked) == len(source), name
+        assert masked.count("\n") == source.count("\n"), name
+    # The results, not only the timings.
+    assert scan_web.mask_markup_comments(cases["unterminated block comments"]).strip() == ""
+    assert scan_web.mask_markup_comments(cases["long unterminated comment"]).strip() == ""
+    assert scan_web.mask_markup_comments(cases["many blank lines"]).strip() == ""
+    assert scan_web.mask_markup_comments(cases["long tag name"]) == cases["long tag name"]
+
+
+def test_swift_argument_braces_are_linear() -> None:
+    # Braces inside the action closure are not argument boundaries, so no prefix is searched for them.
+    source = 'Button(action: { ' + "if true {}; " * 10000 + '}, label: { Text("Submit") })\n'
+    started = time.monotonic()
+    hits = swift_copy05_hits(source)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"swift label tracking is quadratic ({elapsed:.2f}s)"
+    assert hits == [(1, 'Text("Submit")')], hits
 
 
 def test_browser_scrollbar_zero_dimension() -> None:
@@ -935,6 +1128,8 @@ TESTS = [
     ("web JSX comment stops at its first block close", test_web_jsx_comment_stops_at_first_block_close),
     ("web comment masking is linear on blank lines", test_web_blank_line_masking_is_linear),
     ("web comment masking is linear on openers", test_web_comment_masking_is_linear_on_openers),
+    ("web comment masking table (masked copy and findings)", test_web_comment_masking_table),
+    ("swift argument braces are linear", test_swift_argument_braces_are_linear),
     ("swift comments and strings do not move label braces", test_swift_comments_do_not_move_label_braces),
     ("swift label depth is taken at the Button token", test_swift_label_depth_is_taken_at_the_button_token),
     ("swift Label(...) call does not leak into siblings", test_swift_label_call_does_not_leak_into_siblings),
