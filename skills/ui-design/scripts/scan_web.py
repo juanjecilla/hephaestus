@@ -134,13 +134,28 @@ BUTTON_TAG_RE = re.compile(BUTTON_OPEN_TAG)
 # overlap: the text group is `[^\s<{]` then anything, then one `[^\s<{]`. A `\s*([^<{]+?)\s*` form let
 # three quantifiers claim the same whitespace and backtracked cubically on a run of blank lines.
 BUTTON_TEXT_RE = re.compile(BUTTON_OPEN_TAG + r"\s*([^\s<{](?:[^<{]*[^\s<{])?)\s*<")
+# Masking invariant, for mask_markup_comments (every alternative below holds to it):
+#   1. Text inside a tag is never masked. A tag (`<name ...>`) is matched whole, quoted attribute
+#      values included, and returned unchanged, so `<button title="<!-- x -->">` keeps its button.
+#   2. A comment is masked only from its opener to its own terminator, never past it: a block
+#      body stops at the first `*/`, as a JS lexer does (`/* */` never nests). An unterminated
+#      comment runs to the end of the file, as in a browser, and that one scan consumes the rest
+#      of the file, so later openers are not rescanned.
+#   3. Matching is linear: line starts take horizontal whitespace only (`[ \t]`), so a run of
+#      blank lines is never rescanned from each of its newlines.
+# String literals outside a tag are not tokenised; a comment marker inside one is still masked.
+TAG_SPAN = (
+    r"<[A-Za-z][\w.:-]*"
+    r"(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^<>\"'{}])*>"
+)
 # Comments that can hold markup which is not rendered: `<!-- ... -->`, JSX `{/* ... */}`, and
 # block or line comments that start a line. A `//` mid-line is left alone: it is usually a URL.
 MARKUP_COMMENT_RE = re.compile(
-    r"<!--[\s\S]*?-->"
-    r"|\{\s*/\*[\s\S]*?\*/\s*\}"
-    r"|(?m:^\s*/\*[\s\S]*?\*/)"
-    r"|(?m:^\s*//[^\n]*)"
+    rf"(?P<tag>{TAG_SPAN})"
+    r"|<!--[\s\S]*?(?:-->|\Z)"
+    r"|\{\s*/\*(?:(?!\*/)[\s\S])*(?:\*/|\Z)"
+    r"|(?m:^[ \t]*/\*[\s\S]*?(?:\*/|\Z))"
+    r"|(?m:^[ \t]*//[^\n]*)"
 )
 ARIA_LABEL_RE = re.compile(r"\baria-label\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
@@ -179,9 +194,15 @@ def display_fragments(line: str, file_suffix: str) -> list[str]:
     return [f for f in fragments if f.strip()]
 
 
+def _blank_comment(match: re.Match) -> str:
+    if match.group("tag") is not None:
+        return match.group(0)  # a tag is kept verbatim, its quoted markers included
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
 def mask_markup_comments(content: str) -> str:
     """Blank commented-out markup, keeping every newline so line numbers and columns stay put."""
-    return MARKUP_COMMENT_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), content)
+    return MARKUP_COMMENT_RE.sub(_blank_comment, content)
 
 
 def scan_file(path: Path) -> list[dict]:

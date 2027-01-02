@@ -67,6 +67,9 @@ LABEL_OPEN_RE = re.compile(r"\s*([({])")
 LABEL_ARG_RE = re.compile(r"\s*label\s*:")
 # The trailing closure of `Button(...) {`: it must follow the `)` on the same line.
 TRAILING_BRACE_RE = re.compile(r"\s*\{")
+# A named label closure inside the argument list: `Button(action: { ... }, label: { ... })` or
+# `Label(title: { ... }, icon: { ... })`. The brace must directly follow the parameter name.
+LABEL_PARAM_RE = re.compile(r"\b(?:label|title)\s*:\s*$")
 
 
 class LabelTracker:
@@ -122,6 +125,15 @@ class LabelTracker:
                 elif pending and pending["state"] == "after_call":
                     if self.depth == pending["base"]:
                         self.base = pending["base"]
+                    self.pending = None
+                elif (
+                    pending
+                    and pending["state"] == "in_call"
+                    and pending["parens"] == 1
+                    and LABEL_PARAM_RE.search(code[: match.start()])
+                ):
+                    # A named label closure in the argument list: the label is open from here.
+                    self.base = pending["base"]
                     self.pending = None
                 self.depth += 1
             elif token == "}":

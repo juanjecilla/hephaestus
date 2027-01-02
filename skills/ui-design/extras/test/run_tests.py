@@ -573,21 +573,6 @@ def test_web_button_labels() -> None:
     assert (2, 'button label "Submit"') in hits, hits
 
 
-def test_browser_scrollbar_zero_dimension() -> None:
-    chrome = find_chrome()
-    if not chrome:
-        raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
-    report = run_browser_audit(chrome, "browser-scrollbar.html")
-    hidden = sorted(f["selector"] for f in report["findings"] if f["rule"] == "behavior-09")
-    # 0.5em, 0.75rem and max-width: 0 leave the bar visible; 0px, 0, 0.0 and display:none hide it.
-    assert hidden == [
-        ".hidden-bare::-webkit-scrollbar",
-        ".hidden-decimal::-webkit-scrollbar",
-        ".hidden-display::-webkit-scrollbar",
-        ".hidden-px::-webkit-scrollbar",
-    ], hidden
-
-
 def test_web_multiline_button_tags() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / "Toolbar.tsx"
@@ -648,6 +633,74 @@ def test_button_text_pattern_is_linear_on_whitespace() -> None:
     assert match and match.group(1) == "Submit", match and match.group(1)
 
 
+def test_web_comment_markers_in_attribute_values() -> None:
+    # Comment markers inside a quoted attribute value are text, so the live button keeps its candidate.
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Marker.html"
+        page.write_text('<button title="<!-- x -->">Submit</button>\n', encoding="utf-8")
+        _, payload = scan_target("scan_web.py", page)
+    hits = sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+    assert hits == [(1, 'button label "Submit"')], hits
+
+
+def test_web_jsx_comment_stops_at_first_block_close() -> None:
+    # A block comment opening a function body must not run on to a later JSX comment and blank the button.
+    source = (
+        "export function F() {\n"
+        "  /* intro */\n"
+        "  return (\n"
+        "    <button>\n"
+        "      Submit\n"
+        "    </button>\n"
+        "    {/* end */}\n"
+        "  );\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Jsx.tsx"
+        page.write_text(source, encoding="utf-8")
+        _, payload = scan_target("scan_web.py", page)
+    hits = sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
+    assert hits == [(4, 'button label "Submit"')], hits
+
+
+def test_web_blank_line_masking_is_linear() -> None:
+    # Many blank lines before a live button: each line start must scan only its own indentation.
+    scan_web = load_script("scan_web")
+    worst = " \n" * 20000 + "<button>Submit</button>\n"
+    started = time.monotonic()
+    masked = scan_web.mask_markup_comments(worst)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"comment masking backtracks: {elapsed:.2f}s on 20000 blank lines"
+    assert masked == worst, "masking changed text with no comment in it"
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "Blank.html"
+        page.write_text(worst, encoding="utf-8")
+        started = time.monotonic()
+        findings = scan_web.scan_file(page)
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"web scan backtracks: {elapsed:.2f}s on 20000 blank lines"
+    assert any(f["rule"] == "copy-05" for f in findings), findings
+
+
+def test_web_comment_masking_is_linear_on_openers() -> None:
+    # Many openers with no terminator, or with one far terminator, must not rescan the file from each opener.
+    scan_web = load_script("scan_web")
+    cases = {
+        "quoted markers in tags": '<button title="<!-- ' * 5000,
+        "unterminated HTML comments": "<!-- x\n" * 8000,
+        "unterminated block comments": "/* x\n" * 8000,
+        "JSX openers before one close": "{/* x " * 8000 + "*/",
+    }
+    for name, source in cases.items():
+        started = time.monotonic()
+        scan_web.mask_markup_comments(source)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"{name}: comment masking backtracks ({elapsed:.2f}s)"
+    # An unterminated comment is masked to the end of the file, as a browser reads it.
+    assert scan_web.mask_markup_comments("<!-- open <button>Submit</button>").strip() == ""
+
+
 def test_browser_scrollbar_zero_dimension() -> None:
     chrome = find_chrome()
     if not chrome:
@@ -687,6 +740,26 @@ def test_compose_commented_out_labels_are_not_candidates() -> None:
     hits = sorted((f["line"], f["evidence"]) for f in payload["findings"] if f["rule"] == "copy-05")
     # The char literal '"' does not open a string, so the Text after it is still a candidate.
     assert hits == [(2, 'Text("Submit")'), (3, 'Text("Submit")')], hits
+
+
+def test_swift_named_label_closures_in_argument_list() -> None:
+    # `label:` and `title:` closures inside the call's own argument list are labels.
+    button = 'Button(action: { save() }, label: { Text("Submit") })\n'
+    assert swift_copy05_hits(button) == [(1, 'Text("Submit")')], swift_copy05_hits(button)
+    label = 'Label(title: { Text("Submit") }, icon: { Image(systemName: "xmark") })\n'
+    assert swift_copy05_hits(label) == [(1, 'Text("Submit")')], swift_copy05_hits(label)
+    multi = (
+        "Button(\n"
+        "    action: { save() },\n"
+        "    label: {\n"
+        '        Text("Submit")\n'
+        "    }\n"
+        ")\n"
+    )
+    assert swift_copy05_hits(multi) == [(4, 'Text("Submit")')], swift_copy05_hits(multi)
+    # The action closure is not a label, and a sibling Text after the call is not either.
+    action = 'Button(action: { Text("Submit") }, label: { Text("OK") })\nText("Submit")\n'
+    assert swift_copy05_hits(action) == [(1, 'Text("OK")')], swift_copy05_hits(action)
 
 
 def test_swift_comments_do_not_move_label_braces() -> None:
@@ -857,6 +930,11 @@ TESTS = [
     ("web commented-out buttons are not candidates", test_web_commented_out_buttons),
     ("web button text pattern is linear on whitespace", test_button_text_pattern_is_linear_on_whitespace),
     ("browser scrollbar zero dimension (0, 0px, 0.0 vs 0.5em)", test_browser_scrollbar_zero_dimension),
+    ("swift named label closures in the argument list", test_swift_named_label_closures_in_argument_list),
+    ("web comment markers in attribute values stay intact", test_web_comment_markers_in_attribute_values),
+    ("web JSX comment stops at its first block close", test_web_jsx_comment_stops_at_first_block_close),
+    ("web comment masking is linear on blank lines", test_web_blank_line_masking_is_linear),
+    ("web comment masking is linear on openers", test_web_comment_masking_is_linear_on_openers),
     ("swift comments and strings do not move label braces", test_swift_comments_do_not_move_label_braces),
     ("swift label depth is taken at the Button token", test_swift_label_depth_is_taken_at_the_button_token),
     ("swift Label(...) call does not leak into siblings", test_swift_label_call_does_not_leak_into_siblings),
