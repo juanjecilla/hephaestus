@@ -150,9 +150,9 @@ def segments_in_quotes(line: str, quotes: str = "\"'`") -> list[str]:
     character after it (`\"` does not close), and a backslash at the end of the text closes nothing.
     A quote with no partner opens nothing and the scan goes on from the character after it.
 
-    Linear: once a quote character `c` has no partner from one position, no later `c` has one either
-    (a later `c` the failed scan passed over was escaped, and from just after it the scan is the same
-    one), so `c` is not tried again. Each character is read at most once per quote character, where
+    `line` is one line, as every caller passes. Linear: once a quote character `c` has no partner
+    from one position, no later `c` has one either (a later `c` the failed scan passed over was
+    escaped, and from just after it the scan is the same one), so `c` is not tried again. Each character is read at most once per quote character, where
     a regex search restarted at every later escaped quote and rescanned the rest of the line.
     """
     out: list[str] = []

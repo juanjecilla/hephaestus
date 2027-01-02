@@ -1118,7 +1118,8 @@ def test_css_comments_are_masked_in_both_passes() -> None:
             "*/\n"
             '.quote { content: "/*"; }\n'
             ".live { background: linear-gradient(red, blue); } /* .off { animation: pulse 1s; } */\n"
-            ".e { text-transform: uppercase; /* letter-spacing: 2px; */ }\n",
+            ".e { text-transform: uppercase; /* letter-spacing: 2px; */ }\n"
+            ".b { text-transform: uppercase; /* } */ letter-spacing: 1px }\n",
             encoding="utf-8",
         )
         sheet_hits = sorted((f["rule"], f["line"]) for f in scan_web.scan_file(sheet))
@@ -1139,7 +1140,8 @@ def test_css_comments_are_masked_in_both_passes() -> None:
         page_hits = sorted((f["rule"], f["line"]) for f in scan_web.scan_file(page))
     # A comment in a style sheet, a style block in an HTML comment and a CSS comment in a <style>
     # element hide what they hold; a `/*` in a CSS string opens nothing, so the live rule is found.
-    assert sheet_hits == [("visual-02", 9)], sheet_hits
+    # A `}` in a comment does not end a block: `.b` keeps its letter-spacing.
+    assert sheet_hits == [("copy-07", 11), ("visual-02", 9)], sheet_hits
     assert page_hits == [("copy-07", 9)], page_hits
     # Offsets and newlines are kept, and an unterminated comment runs to the end.
     source = 'a { b: "/*" } /* x\ny */ c\n/* open'
@@ -1312,8 +1314,10 @@ const entry = ([startTime, value, input]) => ({ startTime, value, hadRecentInput
 
 
 def test_browser_selector_reads_the_id_attribute() -> None:
-    # A form's named controls shadow its properties: `<input name="id">` makes form.id the input
-    # element, so a selector built from it named `[object HTMLInputElement]`, not the form.
+    # A form's named controls shadow its members: `<input name="id">` makes form.id the input element,
+    # so a selector built from it named `[object HTMLInputElement]`, not the form. Controls named after
+    # what the audit reads on the way (tagName, getAttribute, parentElement, children) must not stop
+    # it, and one that shadows a member it cannot route around (matches) skips only that element.
     chrome = find_chrome()
     if not chrome:
         raise SkipTest("headless Chrome not found; set CHROME_BIN to run browser tests")
@@ -1324,17 +1328,21 @@ def test_browser_selector_reads_the_id_attribute() -> None:
             "<!doctype html><html><body>"
             f'<form id="invoice" style="{box}"><input name="id"></form>'
             f'<section class="shell"><form class="plain" style="{box}"><input name="id"><input name="name">'
+            '<input name="tagName"><input name="getAttribute"><input name="parentElement"><input name="children">'
             f'<div class="inner" style="{box}"></div></form></section>'
+            f'<form class="odd" style="{box}"><input name="matches"></form>'
+            f'<div class="after" style="{box}"></div>'
             "</body></html>",
             encoding="utf-8",
         )
         report = run_browser_audit(chrome, str(page))
     selectors = sorted(f["selector"] for f in report["findings"] if f["rule"] == "visual-02")
-    assert selectors == [
-        "#invoice",
-        "body > section.shell > form.plain",
-        "body > section.shell > form.plain > div.inner",
-    ], selectors
+    assert selectors[:2] == ["#invoice", "body > div.after"], selectors
+    assert "body > section.shell > form.plain" in selectors, selectors
+    assert "body > section.shell > form.plain > div.inner" in selectors, selectors
+    facts = report["facts"]
+    assert facts["skippedElements"] == ["body > form.odd:nth-of-type(2)"] and facts["skippedElementCount"] == 1, facts
+    assert all("[object" not in sel for sel in selectors + facts["skippedElements"]), (selectors, facts)
 
 
 PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"

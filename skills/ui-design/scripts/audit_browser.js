@@ -299,8 +299,8 @@
   }
 
   function isVisible(el) {
-    if (!el || el.nodeType !== 1) return false;
-    var tag = el.tagName.toLowerCase();
+    if (!el || nodeTypeOf(el) !== 1) return false;
+    var tag = tagOf(el).toLowerCase();
     if (
       tag === "script" ||
       tag === "style" ||
@@ -322,7 +322,7 @@
     ) {
       return false;
     }
-    var rect = el.getBoundingClientRect();
+    var rect = Element.prototype.getBoundingClientRect.call(el);
     return rect.width >= 1 && rect.height >= 1;
   }
 
@@ -492,7 +492,15 @@
     }
 
     var all = Array.prototype.slice.call(document.querySelectorAll("*"));
-    var visible = all.filter(isVisible);
+    var skippedElements = [];
+    var visible = all.filter(function (node) {
+      try {
+        return isVisible(node);
+      } catch (err) {
+        skippedElements.push(selectorFor(node));
+        return false;
+      }
+    });
     var styleCache = new Map();
     function cs(el) {
       var cached = styleCache.get(el);
@@ -530,339 +538,345 @@
     var hasLucide = false;
 
     for (var i = 0; i < visible.length; i += 1) {
-      var el = visible[i];
-      var style = cs(el);
-      var tag = el.tagName.toLowerCase();
-      var rect = el.getBoundingClientRect();
-      var classAttr = el.getAttribute("class") || "";
+      /* A form's named controls can shadow any member of the form (`<input name="matches">`), and a
+         shadowed one throws. The element is then skipped and counted, not the whole audit lost. */
+      try {
+        var el = visible[i];
+        var style = cs(el);
+        var tag = tagOf(el).toLowerCase();
+        var rect = el.getBoundingClientRect();
+        var classAttr = attrOf(el, "class") || "";
 
-      if (hasOwnText(el) && tag !== "svg") {
-        var size = parsePx(style.fontSize);
-        if (size) fontSizes.add(Math.round(size * 10) / 10);
-        var family = firstFamily(style.fontFamily);
-        if (family) fontFamilies.add(family);
-      }
-
-      if (/lucide/i.test(classAttr) || /lucide/i.test(el.getAttribute("id") || "")) {
-        hasLucide = true;
-      }
-
-      /* visual-02: gradients, colored shadow/glow, text glow. */
-      var v2 = [];
-      var bgImage = style.backgroundImage || "";
-      if (/gradient\(/i.test(bgImage)) v2.push("gradient background");
-      if (/gradient\(/i.test(style.borderImageSource || "")) v2.push("gradient border");
-      if (hasColoredShadow(style.boxShadow)) v2.push("colored box-shadow");
-      if (hasColoredShadow(style.textShadow)) v2.push("colored text-shadow");
-      if (v2.length) push("visual-02", el, v2.join("; "));
-
-      /* visual-01: colored/thick left border that differs from the other sides. */
-      var leftWidth = parsePx(style.borderLeftWidth);
-      if (
-        leftWidth >= 2 &&
-        style.borderLeftStyle !== "none" &&
-        alphaOf(style.borderLeftColor) > 0
-      ) {
-        var allSidesSame =
-          parsePx(style.borderTopWidth) === leftWidth &&
-          parsePx(style.borderRightWidth) === leftWidth &&
-          parsePx(style.borderBottomWidth) === leftWidth &&
-          sameColor(style.borderTopColor, style.borderLeftColor) &&
-          sameColor(style.borderRightColor, style.borderLeftColor) &&
-          sameColor(style.borderBottomColor, style.borderLeftColor);
-        if (!allSidesSame) {
-          push(
-            "visual-01",
-            el,
-            "left border " + style.borderLeftWidth + " " + style.borderLeftColor
-          );
+        if (hasOwnText(el) && tag !== "svg") {
+          var size = parsePx(style.fontSize);
+          if (size) fontSizes.add(Math.round(size * 10) / 10);
+          var family = firstFamily(style.fontFamily);
+          if (family) fontFamilies.add(family);
         }
-      }
 
-      /* visual-03: pulse/ping indicators. */
-      var animNames = String(style.animationName || "none")
-        .split(",")
-        .map(clean)
-        .filter(function (n) { return n && n !== "none"; });
-      var iterations = String(style.animationIterationCount || "")
-        .split(",")
-        .map(clean);
-      var hasInfinite = iterations.indexOf("infinite") !== -1;
-      if (
-        /\banimate-(?:pulse|ping)\b/.test(classAttr) ||
-        animNames.some(function (n) { return /pulse|ping|blink|throb|breathe/i.test(n); }) ||
-        (hasInfinite && rect.width <= 24 && rect.height <= 24 && radiusPx(style.borderRadius) >= rect.width / 2 - 1)
-      ) {
-        push(
-          "visual-03",
-          el,
-          "animations=" + animNames.join(",") + " iterations=" + iterations.join(",")
-        );
-      }
-
-      /* behavior-07: collect finite animations for a page-level heuristic. */
-      if (
-        animNames.length &&
-        !hasInfinite &&
-        parseFloat(style.animationDuration) > 0
-      ) {
-        finiteAnimated.push(el);
-      }
-
-      /* visual-05: sparkle icon references. */
-      var href =
-        el.getAttribute("href") ||
-        el.getAttribute("xlink:href") ||
-        el.getAttribute("data-icon") ||
-        "";
-      var sparkleHaystack = [
-        classAttr,
-        el.getAttribute("id") || "",
-        el.getAttribute("aria-label") || "",
-        el.getAttribute("title") || "",
-        href
-      ].join(" ");
-      var own = ownText(el);
-      var leafText = el.children.length === 0 ? clean(el.textContent) : own;
-      if (
-        /sparkle|auto[-_ ]?awesome/i.test(sparkleHaystack) ||
-        (el.children.length === 0 && /^(?:auto_awesome|sparkles?|✨)$/i.test(leafText))
-      ) {
-        push("visual-05", el, "sparkle icon reference: " + (sparkleHaystack || leafText));
-      }
-
-      /* visual-11: decorative repeating/grid backgrounds. */
-      if (
-        /repeating-(?:linear|radial)-gradient\(/i.test(bgImage) ||
-        /\b(?:bg-grid|grid-bg|bg-dots|dot-grid|grid-pattern)\b/.test(classAttr)
-      ) {
-        push("visual-11", el, "grid/repeating background pattern");
-      }
-
-      /* visual-04: emoji in controls/navigation. */
-      if (
-        el.matches &&
-        el.matches('button, a, [role="button"], summary, label, nav')
-      ) {
-        var controlText = clean(el.innerText || el.textContent || el.value || "");
-        if (controlText && /\p{Extended_Pictographic}/u.test(controlText)) {
-          push("visual-04", el, 'emoji in control: "' + controlText + '"');
+        if (/lucide/i.test(classAttr) || /lucide/i.test(attrOf(el, "id") || "")) {
+          hasLucide = true;
         }
-      }
 
-      /* copy-05: vague button labels. */
-      if (
-        el.matches &&
-        el.matches(
-          'button, a, [role="button"], input[type="submit"], input[type="button"], input[type="reset"]'
-        )
-      ) {
-        var buttonLabel =
-          tag === "input"
-            ? clean(el.value || "")
-            : clean(el.innerText || el.getAttribute("aria-label") || "");
-        if (isVagueButton(buttonLabel)) {
-          push("copy-05", el, 'vague button label "' + buttonLabel + '"');
-        }
-      }
+        /* visual-02: gradients, colored shadow/glow, text glow. */
+        var v2 = [];
+        var bgImage = style.backgroundImage || "";
+        if (/gradient\(/i.test(bgImage)) v2.push("gradient background");
+        if (/gradient\(/i.test(style.borderImageSource || "")) v2.push("gradient border");
+        if (hasColoredShadow(style.boxShadow)) v2.push("colored box-shadow");
+        if (hasColoredShadow(style.textShadow)) v2.push("colored text-shadow");
+        if (v2.length) push("visual-02", el, v2.join("; "));
 
-      /* copy-07: tiny tracked uppercase eyebrow. */
-      if (hasOwnText(el)) {
-        var eyebrowText = ownText(el);
-        var ls = parseFloat(style.letterSpacing);
+        /* visual-01: colored/thick left border that differs from the other sides. */
+        var leftWidth = parsePx(style.borderLeftWidth);
         if (
-          eyebrowText &&
-          eyebrowText.length <= 40 &&
-          style.textTransform === "uppercase" &&
-          parsePx(style.fontSize) <= 14 &&
-          !isNaN(ls) &&
-          ls > 0.2
+          leftWidth >= 2 &&
+          style.borderLeftStyle !== "none" &&
+          alphaOf(style.borderLeftColor) > 0
         ) {
-          push("copy-07", el, 'uppercase tracked label "' + eyebrowText + '"');
-        }
-      }
-
-      /* copy-09: standalone zero-padded numbering. */
-      if (hasOwnText(el) && /^0[1-9][.)]?$/.test(ownText(el))) {
-        push("copy-09", el, 'zero-padded number "' + ownText(el) + '"');
-      }
-
-      /* copy-08: separator characters joining words. */
-      if (hasOwnText(el) && !el.closest("pre, code")) {
-        var sepText = ownText(el);
-        if (
-          sepText.length >= 3 &&
-          sepText.length <= 140 &&
-          (/[·•¶§]/.test(sepText) || /\w\s*\|\s*\w/.test(sepText))
-        ) {
-          push("copy-08", el, 'separator copy "' + sepText + '"');
-        }
-      }
-
-      /* hierarchy-03: arrows appended to buttons. */
-      if (
-        el.matches &&
-        el.matches('button, [role="button"], input[type="submit"]')
-      ) {
-        var arrowLabel =
-          tag === "input" ? clean(el.value || "") : clean(el.innerText || "");
-        if (/[\u2192\u2794\u279C\u27A1\u279E]$|->$/.test(arrowLabel)) {
-          push("hierarchy-03", el, 'arrow in button "' + arrowLabel + '"');
-        }
-      }
-
-      /* hierarchy-02: collect filled primary-like controls. */
-      if (
-        el.matches &&
-        el.matches(
-          'button, [role="button"], input[type="submit"], input[type="button"]'
-        ) &&
-        !el.disabled &&
-        el.getAttribute("aria-disabled") !== "true"
-      ) {
-        var bg = colorInfo(style.backgroundColor);
-        if (bg && bg.a > 0.05) {
-          var bgSameAsPage = sameColor(style.backgroundColor, bodyBg, 4);
-          if (!bgSameAsPage || tag !== "button") {
-            filledButtons.push({
-              el: el,
-              label: clean(el.innerText || el.value || el.getAttribute("aria-label") || "")
-            });
+          var allSidesSame =
+            parsePx(style.borderTopWidth) === leftWidth &&
+            parsePx(style.borderRightWidth) === leftWidth &&
+            parsePx(style.borderBottomWidth) === leftWidth &&
+            sameColor(style.borderTopColor, style.borderLeftColor) &&
+            sameColor(style.borderRightColor, style.borderLeftColor) &&
+            sameColor(style.borderBottomColor, style.borderLeftColor);
+          if (!allSidesSame) {
+            push(
+              "visual-01",
+              el,
+              "left border " + style.borderLeftWidth + " " + style.borderLeftColor
+            );
           }
         }
-      }
 
-      /* visual-09: nested full borders on layout containers. */
-      if (
-        el.matches &&
-        el.matches("div, section, article, aside, form, fieldset, main, li") &&
-        hasFullBorder(style)
-      ) {
-        var ancestor = el.parentElement;
-        var depth = 0;
-        while (ancestor && ancestor !== document.body && depth < 6) {
-          if (ancestor.matches && ancestor.matches("table, tr, td, th")) {
+        /* visual-03: pulse/ping indicators. */
+        var animNames = String(style.animationName || "none")
+          .split(",")
+          .map(clean)
+          .filter(function (n) { return n && n !== "none"; });
+        var iterations = String(style.animationIterationCount || "")
+          .split(",")
+          .map(clean);
+        var hasInfinite = iterations.indexOf("infinite") !== -1;
+        if (
+          /\banimate-(?:pulse|ping)\b/.test(classAttr) ||
+          animNames.some(function (n) { return /pulse|ping|blink|throb|breathe/i.test(n); }) ||
+          (hasInfinite && rect.width <= 24 && rect.height <= 24 && radiusPx(style.borderRadius) >= rect.width / 2 - 1)
+        ) {
+          push(
+            "visual-03",
+            el,
+            "animations=" + animNames.join(",") + " iterations=" + iterations.join(",")
+          );
+        }
+
+        /* behavior-07: collect finite animations for a page-level heuristic. */
+        if (
+          animNames.length &&
+          !hasInfinite &&
+          parseFloat(style.animationDuration) > 0
+        ) {
+          finiteAnimated.push(el);
+        }
+
+        /* visual-05: sparkle icon references. */
+        var href =
+          attrOf(el, "href") ||
+          attrOf(el, "xlink:href") ||
+          attrOf(el, "data-icon") ||
+          "";
+        var sparkleHaystack = [
+          classAttr,
+          attrOf(el, "id") || "",
+          attrOf(el, "aria-label") || "",
+          attrOf(el, "title") || "",
+          href
+        ].join(" ");
+        var own = ownText(el);
+        var leafText = el.children.length === 0 ? clean(el.textContent) : own;
+        if (
+          /sparkle|auto[-_ ]?awesome/i.test(sparkleHaystack) ||
+          (el.children.length === 0 && /^(?:auto_awesome|sparkles?|✨)$/i.test(leafText))
+        ) {
+          push("visual-05", el, "sparkle icon reference: " + (sparkleHaystack || leafText));
+        }
+
+        /* visual-11: decorative repeating/grid backgrounds. */
+        if (
+          /repeating-(?:linear|radial)-gradient\(/i.test(bgImage) ||
+          /\b(?:bg-grid|grid-bg|bg-dots|dot-grid|grid-pattern)\b/.test(classAttr)
+        ) {
+          push("visual-11", el, "grid/repeating background pattern");
+        }
+
+        /* visual-04: emoji in controls/navigation. */
+        if (
+          el.matches &&
+          el.matches('button, a, [role="button"], summary, label, nav')
+        ) {
+          var controlText = clean(el.innerText || el.textContent || el.value || "");
+          if (controlText && /\p{Extended_Pictographic}/u.test(controlText)) {
+            push("visual-04", el, 'emoji in control: "' + controlText + '"');
+          }
+        }
+
+        /* copy-05: vague button labels. */
+        if (
+          el.matches &&
+          el.matches(
+            'button, a, [role="button"], input[type="submit"], input[type="button"], input[type="reset"]'
+          )
+        ) {
+          var buttonLabel =
+            tag === "input"
+              ? clean(el.value || "")
+              : clean(el.innerText || attrOf(el, "aria-label") || "");
+          if (isVagueButton(buttonLabel)) {
+            push("copy-05", el, 'vague button label "' + buttonLabel + '"');
+          }
+        }
+
+        /* copy-07: tiny tracked uppercase eyebrow. */
+        if (hasOwnText(el)) {
+          var eyebrowText = ownText(el);
+          var ls = parseFloat(style.letterSpacing);
+          if (
+            eyebrowText &&
+            eyebrowText.length <= 40 &&
+            style.textTransform === "uppercase" &&
+            parsePx(style.fontSize) <= 14 &&
+            !isNaN(ls) &&
+            ls > 0.2
+          ) {
+            push("copy-07", el, 'uppercase tracked label "' + eyebrowText + '"');
+          }
+        }
+
+        /* copy-09: standalone zero-padded numbering. */
+        if (hasOwnText(el) && /^0[1-9][.)]?$/.test(ownText(el))) {
+          push("copy-09", el, 'zero-padded number "' + ownText(el) + '"');
+        }
+
+        /* copy-08: separator characters joining words. */
+        if (hasOwnText(el) && !el.closest("pre, code")) {
+          var sepText = ownText(el);
+          if (
+            sepText.length >= 3 &&
+            sepText.length <= 140 &&
+            (/[·•¶§]/.test(sepText) || /\w\s*\|\s*\w/.test(sepText))
+          ) {
+            push("copy-08", el, 'separator copy "' + sepText + '"');
+          }
+        }
+
+        /* hierarchy-03: arrows appended to buttons. */
+        if (
+          el.matches &&
+          el.matches('button, [role="button"], input[type="submit"]')
+        ) {
+          var arrowLabel =
+            tag === "input" ? clean(el.value || "") : clean(el.innerText || "");
+          if (/[\u2192\u2794\u279C\u27A1\u279E]$|->$/.test(arrowLabel)) {
+            push("hierarchy-03", el, 'arrow in button "' + arrowLabel + '"');
+          }
+        }
+
+        /* hierarchy-02: collect filled primary-like controls. */
+        if (
+          el.matches &&
+          el.matches(
+            'button, [role="button"], input[type="submit"], input[type="button"]'
+          ) &&
+          !el.disabled &&
+          attrOf(el, "aria-disabled") !== "true"
+        ) {
+          var bg = colorInfo(style.backgroundColor);
+          if (bg && bg.a > 0.05) {
+            var bgSameAsPage = sameColor(style.backgroundColor, bodyBg, 4);
+            if (!bgSameAsPage || tag !== "button") {
+              filledButtons.push({
+                el: el,
+                label: clean(el.innerText || el.value || attrOf(el, "aria-label") || "")
+              });
+            }
+          }
+        }
+
+        /* visual-09: nested full borders on layout containers. */
+        if (
+          el.matches &&
+          el.matches("div, section, article, aside, form, fieldset, main, li") &&
+          hasFullBorder(style)
+        ) {
+          var ancestor = el.parentElement;
+          var depth = 0;
+          while (ancestor && ancestor !== document.body && depth < 6) {
+            if (ancestor.matches && ancestor.matches("table, tr, td, th")) {
+              ancestor = ancestor.parentElement;
+              depth += 1;
+              continue;
+            }
+            var ancestorStyle = cs(ancestor);
+            if (hasFullBorder(ancestorStyle)) {
+              push(
+                "visual-09",
+                el,
+                "nested border inside " + selectorFor(ancestor)
+              );
+              break;
+            }
             ancestor = ancestor.parentElement;
             depth += 1;
-            continue;
           }
-          var ancestorStyle = cs(ancestor);
-          if (hasFullBorder(ancestorStyle)) {
-            push(
-              "visual-09",
-              el,
-              "nested border inside " + selectorFor(ancestor)
-            );
-            break;
-          }
-          ancestor = ancestor.parentElement;
-          depth += 1;
         }
-      }
 
-      /* visual-10: bordered inputs repeated inside cells. */
-      if (
-        el.matches &&
-        el.matches("input, select, textarea") &&
-        el.closest("td, th, [role='cell'], [role='gridcell']") &&
-        document.activeElement !== el &&
-        (alphaOf(style.borderTopColor) > 0 ||
-          alphaOf(style.borderBottomColor) > 0 ||
-          alphaOf(style.borderLeftColor) > 0 ||
-          alphaOf(style.borderRightColor) > 0) &&
-        (parsePx(style.borderTopWidth) > 0 ||
-          parsePx(style.borderBottomWidth) > 0 ||
-          parsePx(style.borderLeftWidth) > 0 ||
-          parsePx(style.borderRightWidth) > 0)
-      ) {
-        push("visual-10", el, "always-bordered input inside table cell");
-      }
-
-      /* layout-10: media without reserved dimensions/ratio. */
-      if (
-        el.matches &&
-        el.matches("img, video, iframe") &&
-        !(el.hasAttribute("width") && el.hasAttribute("height"))
-      ) {
-        /* The computed value reflects an inline declaration and a stylesheet one alike. A ratio
-           reserves space whether or not `auto` comes with it (`auto 16 / 9` uses 16/9 until the
-           media loads); `auto` alone reserves nothing before then. */
-        if (!hasAspectRatio(style.aspectRatio) && !hasAspectRatio(el.style && el.style.aspectRatio)) {
-          push("layout-10", el, "no width/height attributes or aspect-ratio");
-        }
-      }
-
-      /* layout-11: squeezed/clipped text. */
-      if (
-        el.matches &&
-        el.matches(
-          "p, span, h1, h2, h3, h4, a, button, label, td, th, div, li"
-        ) &&
-        !el.querySelector("p, div, section, article, ul, ol, table")
-      ) {
-        var squeezedText = clean(el.innerText || el.textContent || "");
+        /* visual-10: bordered inputs repeated inside cells. */
         if (
-          squeezedText.length > 0 &&
-          ["auto", "scroll"].indexOf(style.overflowX) === -1 &&
-          el.clientWidth > 0 &&
-          el.scrollWidth > el.clientWidth + 1
+          el.matches &&
+          el.matches("input, select, textarea") &&
+          el.closest("td, th, [role='cell'], [role='gridcell']") &&
+          document.activeElement !== el &&
+          (alphaOf(style.borderTopColor) > 0 ||
+            alphaOf(style.borderBottomColor) > 0 ||
+            alphaOf(style.borderLeftColor) > 0 ||
+            alphaOf(style.borderRightColor) > 0) &&
+          (parsePx(style.borderTopWidth) > 0 ||
+            parsePx(style.borderBottomWidth) > 0 ||
+            parsePx(style.borderLeftWidth) > 0 ||
+            parsePx(style.borderRightWidth) > 0)
         ) {
-          push(
-            "layout-11",
-            el,
-            "content wider than box (" + el.scrollWidth + " > " + el.clientWidth + ")"
-          );
+          push("visual-10", el, "always-bordered input inside table cell");
         }
-      }
 
-      /* layout-13: concentric radius mismatch. */
-      if (hasVisibleSurface(style)) {
-        var childRadius = radiusPx(style.borderTopLeftRadius);
-        var parentEl = el.parentElement;
-        if (childRadius > 0 && parentEl && parentEl !== document.body) {
-          var parentStyle = cs(parentEl);
-          var parentRadius = radiusPx(parentStyle.borderTopLeftRadius);
-          if (parentRadius > 4 && hasVisibleSurface(parentStyle)) {
-            var parentRect = parentEl.getBoundingClientRect();
-            var gap = Math.min(
-              rect.left - parentRect.left,
-              parentRect.right - rect.right,
-              rect.top - parentRect.top,
-              parentRect.bottom - rect.bottom
+        /* layout-10: media without reserved dimensions/ratio. */
+        if (
+          el.matches &&
+          el.matches("img, video, iframe") &&
+          !(el.hasAttribute("width") && el.hasAttribute("height"))
+        ) {
+          /* The computed value reflects an inline declaration and a stylesheet one alike. A ratio
+             reserves space whether or not `auto` comes with it (`auto 16 / 9` uses 16/9 until the
+             media loads); `auto` alone reserves nothing before then. */
+          if (!hasAspectRatio(style.aspectRatio) && !hasAspectRatio(el.style && el.style.aspectRatio)) {
+            push("layout-10", el, "no width/height attributes or aspect-ratio");
+          }
+        }
+
+        /* layout-11: squeezed/clipped text. */
+        if (
+          el.matches &&
+          el.matches(
+            "p, span, h1, h2, h3, h4, a, button, label, td, th, div, li"
+          ) &&
+          !el.querySelector("p, div, section, article, ul, ol, table")
+        ) {
+          var squeezedText = clean(el.innerText || el.textContent || "");
+          if (
+            squeezedText.length > 0 &&
+            ["auto", "scroll"].indexOf(style.overflowX) === -1 &&
+            el.clientWidth > 0 &&
+            el.scrollWidth > el.clientWidth + 1
+          ) {
+            push(
+              "layout-11",
+              el,
+              "content wider than box (" + el.scrollWidth + " > " + el.clientWidth + ")"
             );
-            if (gap >= 0 && gap < parentRadius) {
-              var expected = Math.max(0, parentRadius - gap);
-              if (Math.abs(childRadius - expected) > 2.5) {
-                push(
-                  "layout-13",
-                  el,
-                  "parent radius " + parentRadius + "px, gap " + gap + "px, child radius " +
-                    childRadius + "px, expected " + expected + "px"
-                );
+          }
+        }
+
+        /* layout-13: concentric radius mismatch. */
+        if (hasVisibleSurface(style)) {
+          var childRadius = radiusPx(style.borderTopLeftRadius);
+          var parentEl = el.parentElement;
+          if (childRadius > 0 && parentEl && parentEl !== document.body) {
+            var parentStyle = cs(parentEl);
+            var parentRadius = radiusPx(parentStyle.borderTopLeftRadius);
+            if (parentRadius > 4 && hasVisibleSurface(parentStyle)) {
+              var parentRect = parentEl.getBoundingClientRect();
+              var gap = Math.min(
+                rect.left - parentRect.left,
+                parentRect.right - rect.right,
+                rect.top - parentRect.top,
+                parentRect.bottom - rect.bottom
+              );
+              if (gap >= 0 && gap < parentRadius) {
+                var expected = Math.max(0, parentRadius - gap);
+                if (Math.abs(childRadius - expected) > 2.5) {
+                  push(
+                    "layout-13",
+                    el,
+                    "parent radius " + parentRadius + "px, gap " + gap + "px, child radius " +
+                      childRadius + "px, expected " + expected + "px"
+                  );
+                }
               }
             }
           }
         }
-      }
 
-      /* alignment collection for layout-07. */
-      if (
-        el.matches &&
-        el.matches("h1, h2, h3, input, select, textarea, button") &&
-        (!document.querySelector("main") || el.closest("main"))
-      ) {
-        var kind =
-          /^H[1-3]$/.test(el.tagName)
-            ? "heading"
-            : tag === "button"
-            ? "button"
-            : "control";
-        targetsForAlignment.push({
-          el: el,
-          left: Math.round(rect.left * 10) / 10,
-          right: Math.round(rect.right * 10) / 10,
-          kind: kind
-        });
+        /* alignment collection for layout-07. */
+        if (
+          el.matches &&
+          el.matches("h1, h2, h3, input, select, textarea, button") &&
+          (!document.querySelector("main") || el.closest("main"))
+        ) {
+          var kind =
+            /^H[1-3]$/.test(tagOf(el))
+              ? "heading"
+              : tag === "button"
+              ? "button"
+              : "control";
+          targetsForAlignment.push({
+            el: el,
+            left: Math.round(rect.left * 10) / 10,
+            right: Math.round(rect.right * 10) / 10,
+            kind: kind
+          });
+        }
+      } catch (err) {
+        skippedElements.push(selectorFor(visible[i]));
       }
     }
 
@@ -1202,6 +1216,10 @@
         }),
         mainContentWidth: mainWidth,
         allTextSizeCount: sortedSizes.length,
+        /* Elements whose checks stopped part way (a form control shadowing a DOM member they
+           use): candidates found before the stop are listed, later checks did not run. */
+        skippedElements: skippedElements.slice(0, 10),
+        skippedElementCount: skippedElements.length,
         implementedRules: RULE_IDS
       }
     };
