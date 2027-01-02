@@ -12,6 +12,7 @@ expect_has() { if grep -qF -- "$3" <<<"$2"; then ok "$1"; else bad "$1: '$3' not
 expect_not() { if ! grep -qF -- "$3" <<<"$2"; then ok "$1"; else bad "$1: '$3' unexpectedly in: $2"; fi; }
 
 TMPS=()
+REAL_GIT="$(command -v git)"  # before any setup puts a shim on PATH
 trap 'rm -rf "${TMPS[@]}"' EXIT
 
 # setup: a fake gh on PATH, and a clone of a bare origin that has the live release/hotfix heads.
@@ -68,6 +69,28 @@ expect_has "the release run behind six feature runs is found (filter before cap)
 expect_not "the feature-branch runs are not listed" "$sec" "feat/"
 expect "and exactly one row is printed" "$(grep -c . <<<"$sec")" "1"
 
+echo "collect.sh: a full run window with fewer than N matching runs says INCOMPLETE"
+setup
+jq -nc '[range(200) | {databaseId: (. + 5000), createdAt: "2026-12-01T09:00:00Z", event: "push",
+  headBranch: "feat/a", status: "completed", conclusion: "failure", displayTitle: "RC"}]' \
+  >"$FAKE_DIR/out-run-release-rc.yml"
+out="$(collect 5)"
+expect "the empty match list is the incomplete note" "$(section release-rc.yml "$out")" \
+  "(INCOMPLETE: run query for release-rc.yml read only the newest 200 results; older matches may exist)"
+expect "a section that read everything has no note" "$(section release.yml "$out")" ""
+
+echo "collect.sh: an unreadable run answer is UNAVAILABLE, not an empty section"
+setup
+echo 'not json' >"$FAKE_DIR/out-run-release-rc.yml"
+out="$(collect 5)"
+expect_has "the section says it could not read the answer" "$(section release-rc.yml "$out")" \
+  "(UNAVAILABLE: run query for release-rc.yml (unreadable answer): jq: "
+setup
+echo '{"message": "rate limited"}' >"$FAKE_DIR/out-run-release-rc.yml"
+out="$(collect 5)"
+expect "an answer that is JSON but not a list is UNAVAILABLE too" "$(section release-rc.yml "$out")" \
+  "(UNAVAILABLE: run query for release-rc.yml (unreadable answer): jq: error (at <stdin>:1): the answer is not a JSON list)"
+
 echo "collect.sh: the N cap keeps the newest five matching runs and drops the rest"
 setup
 runs=()
@@ -108,6 +131,45 @@ out="$(collect 5)"
 sec="$(section "main commits not in develop (want 0)" "$out")"
 expect "the one commit main has and develop lacks is counted" "$sec" "1"
 
+echo "collect.sh: a local branch named origin/main does not stand in for the tracking ref"
+setup
+git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "main moves"
+git -C "$T/seed" push -q "$T/origin.git" "HEAD:refs/heads/main"
+git -C "$W" branch -q origin/main origin/develop
+out="$(collect 5)"
+expect "the count reads refs/remotes/origin/main, not refs/heads/origin/main" \
+  "$(section "main commits not in develop (want 0)" "$out")" "1"
+
+# git_shim OUTPUT STATUS: a git on PATH whose rev-parse --is-shallow-repository prints OUTPUT to
+# stdout (or to stderr when STATUS is not 0) and exits STATUS; every other call is the real git.
+# PATH keeps every earlier setup's bin dir, so the caller removes the shim once it has run.
+git_shim() {
+  local real="$REAL_GIT"
+  cat >"$FAKE_DIR/bin/git" <<SHIM
+#!/bin/bash
+if [ "\${1:-}" = rev-parse ] && [ "\${2:-}" = --is-shallow-repository ]; then
+  if [ "$2" = 0 ]; then echo "$1"; else echo "$1" >&2; fi
+  exit $2
+fi
+exec "$real" "\$@"
+SHIM
+  chmod +x "$FAKE_DIR/bin/git"
+}
+
+echo "collect.sh: a failed shallow-clone check is UNAVAILABLE, not 'not shallow'"
+setup
+git_shim "fatal: not a git repository" 128
+out="$(collect 5)"; rm -f "$FAKE_DIR/bin/git"
+sec="$(section "main commits not in develop (want 0)" "$out")"
+expect "the count is not checked, with the reason" "$sec" \
+  "(UNAVAILABLE: shallow-clone check, containment not checked: fatal: not a git repository)"
+setup
+git_shim "--is-shallow-repository" 0
+out="$(collect 5)"; rm -f "$FAKE_DIR/bin/git"
+sec="$(section "main commits not in develop (want 0)" "$out")"
+expect "an answer that is neither true nor false is not read as false" "$sec" \
+  "(UNAVAILABLE: shallow-clone check, containment not checked)"
+
 echo "collect.sh: a shallow clone reports the containment count as UNAVAILABLE"
 setup
 git -C "$T/seed" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "main moves"
@@ -141,6 +203,17 @@ expect "the issue query failure is printed in place of rows" "$(head -n1 <<<"$se
   "(UNAVAILABLE: release-blocker issue query: HTTP 502: bad gateway)"
 expect_has "and the PR query failure too" "$sec" "(UNAVAILABLE: release-blocker PR query: HTTP 500: internal error)"
 
+echo "collect.sh: release-blocker lists past gh's default of 30 are read, and a full window says INCOMPLETE"
+setup
+jq -nc '[range(40) | {number: (. + 1), title: "blocker"}]' >"$FAKE_DIR/out-pr-label-release-blocker"
+jq -nc '[range(1000) | {number: (. + 1), title: "blocker"}]' >"$FAKE_DIR/out-issue-label-release-blocker"
+out="$(collect 5)"
+sec="$(section "open release-blocker issues/PRs" "$out")"
+expect "all 40 blocker PRs are listed" "$(grep -c '^pr #' <<<"$sec")" "40"
+expect_not "and 40 is not a full window" "$sec" "release-blocker PR query read only"
+expect_has "the full issue window says INCOMPLETE" "$sec" \
+  "(INCOMPLETE: release-blocker issue query read only the newest 1000 results; older matches may exist)"
+
 echo "collect.sh: a failed fetch skips the containment count"
 setup
 git -C "$W" remote set-url origin "$T/nowhere.git"
@@ -170,19 +243,37 @@ expect_has "and so is the hotfix branch" "$(cat "$FAKE_DIR/log")" "pr list --rep
 sec="$(section "open PRs into release/* or hotfix/*" "$out")"
 expect_has "a PR into each live base is listed" "$sec" "#41 release/1.7.0 Fix in release"
 expect_has "the hotfix PR too" "$sec" "#42 hotfix/1.7.1 Hotfix in flight"
+expect_not "a short list is not called incomplete" "$sec" "INCOMPLETE"
+
+echo "collect.sh: a full window of PRs into a live base says INCOMPLETE"
+setup
+jq -nc '[range(1000) | {number: (. + 1), baseRefName: "release/1.7.0", title: "fix"}]' >"$FAKE_DIR/out-base-release_1.7.0"
+out="$(collect 5)"
+expect_has "the note names the base" "$(section "open PRs into release/* or hotfix/*" "$out")" \
+  "(INCOMPLETE: PRs into release/1.7.0 read only the newest 1000 results; older matches may exist)"
+
+echo "collect.sh: a branch that only ends in release/... is not a live release branch"
+setup
+git -C "$T/seed" push -q "$T/origin.git" "$S:refs/heads/feat/release/x" "$S:refs/heads/fix/hotfix/y"
+out="$(collect 5)"
+expect_not "no PR query for it" "$(cat "$FAKE_DIR/log")" "--base feat/release/x"
+expect_not "and none for the hotfix look-alike" "$(cat "$FAKE_DIR/log")" "--base fix/hotfix/y"
+expect_not "and no CI block" "$(section "live release branches: head vs CI" "$out")" "feat/release/x"
+expect_has "the real release branch is still there" "$(section "live release branches: head vs CI" "$out")" "release/1.7.0 "
 
 echo "collect.sh: the release issue list keeps six release issues, and a seventh or eighth is dropped"
 setup
 # eight release issues, plus one that is not a release: the cap of six applies to the release ones only
+# the non-release issue is third, inside the first six: without the title filter it would push #6 out
 put issue-search "$(jq -nc '{number:1,title:"Release 1.7.0 tracking",state:"OPEN"}')" \
   "$(jq -nc '{number:2,title:"Release 1.7.1 tracking",state:"OPEN"}')" \
+  "$(jq -nc '{number:9,title:"Notes about the release process",state:"OPEN"}')" \
   "$(jq -nc '{number:3,title:"Release 1.6.0 tracking",state:"CLOSED"}')" \
   "$(jq -nc '{number:4,title:"Release 1.5.0 tracking",state:"CLOSED"}')" \
   "$(jq -nc '{number:5,title:"Release 1.4.0 tracking",state:"CLOSED"}')" \
   "$(jq -nc '{number:6,title:"Release 1.3.0 tracking",state:"CLOSED"}')" \
   "$(jq -nc '{number:7,title:"Release 1.2.0 tracking",state:"CLOSED"}')" \
-  "$(jq -nc '{number:8,title:"Release 1.1.0 tracking",state:"CLOSED"}')" \
-  "$(jq -nc '{number:9,title:"Notes about the release process",state:"OPEN"}')"
+  "$(jq -nc '{number:8,title:"Release 1.1.0 tracking",state:"CLOSED"}')"
 out="$(collect 5)"
 sec="$(section "release issues (state = in flight if open)" "$out")"
 expect "exactly six release issues are listed" "$(grep -c '^#' <<<"$sec")" "6"
@@ -190,6 +281,26 @@ expect_has "the sixth release issue is listed" "$sec" "#6 CLOSED Release 1.3.0 t
 expect_not "the seventh is dropped" "$sec" "#7 "
 expect_not "and so is the eighth" "$sec" "#8 "
 expect_not "a non-release issue is never listed" "$sec" "#9 "
+expect_not "a short result is not called incomplete" "$sec" "INCOMPLETE"
+expect_has "the search asks for the newest first" "$(grep -- 'issue list .*--search' "$FAKE_DIR/log")" \
+  "sort:created-desc"
+
+echo "collect.sh: a release issue behind 100 non-release matches is still found"
+setup
+jq -nc '[range(100) | {number: (. + 1000), title: "Release process discussion", state: "OPEN"}]
+  + [{number: 7, title: "Release 1.7.0 tracking", state: "OPEN"}]' >"$FAKE_DIR/out-issue-search"
+out="$(collect 5)"
+sec="$(section "release issues (state = in flight if open)" "$out")"
+expect "the release issue at position 101 is listed" "$sec" "#7 OPEN Release 1.7.0 tracking"
+
+echo "collect.sh: a full release-issue search window with fewer than six releases says INCOMPLETE"
+setup
+jq -nc '[range(1000) | {number: (. + 1000), title: "Release process discussion", state: "OPEN"}]
+  + [{number: 7, title: "Release 1.7.0 tracking", state: "OPEN"}]' >"$FAKE_DIR/out-issue-search"
+out="$(collect 5)"
+sec="$(section "release issues (state = in flight if open)" "$out")"
+expect "the section is the incomplete note, not an empty list" "$sec" \
+  "(INCOMPLETE: release issue query read only the newest 1000 results; older matches may exist)"
 
 echo "collect.sh: the back-merge PR query asks for three and lists no more"
 setup
@@ -199,10 +310,12 @@ put pr-search \
   "$(jq -nc '{number:53,state:"MERGED",headRefName:"back-merge/1.5.0",mergedAt:"2026-10-01T09:00:00Z"}')" \
   "$(jq -nc '{number:54,state:"MERGED",headRefName:"back-merge/1.4.0",mergedAt:"2026-09-01T09:00:00Z"}')"
 out="$(collect 5)"
-sec="$(section "back-merge PRs" "$out")"
+sec="$(section "back-merge PRs (newest 3)" "$out")"
 expect_has "the third back-merge PR is listed" "$sec" "#53 MERGED back-merge/1.5.0"
 expect_not "the fourth is not" "$sec" "#54 "
 expect "and exactly three rows are printed" "$(grep -c '^#' <<<"$sec")" "3"
+expect_has "the newest three are asked for" "$(grep -- 'back-merge' "$FAKE_DIR/log")" "sort:created-desc"
+expect_has "the releases header says it is the newest five" "$out" "## GitHub releases (newest 5)"
 
 # ci_run ID SHA WORKFLOW CONCLUSION: one CI run as gh run list --branch --json prints it
 ci_run() { jq -nc --argjson id "$1" --arg s "$2" --arg w "$3" --arg c "$4" \
@@ -246,6 +359,14 @@ expect_not "no run of another commit is listed under the release head" "$blk" "(
 expect_not "and neither is the hotfix head's run" "$blk" "(id 412)"
 expect_not "and neither is the second main run" "$blk" "(id 413)"
 
+echo "collect.sh: an unreadable CI answer is UNAVAILABLE, not 'no CI runs'"
+setup
+echo 'not json' >"$FAKE_DIR/out-ci-release_1.7.0"
+out="$(collect 5)"
+blk="$(branch_block release/1.7.0 "$(section "live release branches: head vs CI" "$out")")"
+expect_has "the block says it could not read the answer" "$blk" "(UNAVAILABLE: CI query for release/1.7.0 (unreadable answer)"
+expect_not "and does not claim the head has no runs" "$blk" "no CI runs"
+
 echo "collect.sh: a branch whose CI window is full says it was read only up to the limit"
 setup
 # exactly the window size (CI_FETCH = 200) of runs on an older commit: the note must appear
@@ -279,8 +400,20 @@ expect "the error line is printed with the userinfo removed" "$(section release-
   "(UNAVAILABLE: run query for release-rc.yml: fatal: unable to access 'https://github.com/test/fixture.git/': HTTP 502)"
 
 echo "SKILL.md: every gh command it shows names the repository"
-expect "no gh run, issue, pr, release or api line lacks --repo" \
-  "$(grep -E 'gh (run|issue|pr|release|api) ' "$X/SKILL.md" | grep -vc -- '--repo')" "0"
+# read the file first: a failed read must fail here, not count as "no line lacks --repo"
+if skill="$(cat "$X/SKILL.md")" && [ -n "$skill" ]; then
+  ok "SKILL.md is read"
+  gh_lines="$(grep -E 'gh (run|issue|pr|release|api) ' <<<"$skill")"
+  if [ -n "$gh_lines" ]; then ok "it shows gh commands"; else bad "no gh command found in SKILL.md"; fi
+  expect "no gh run, issue, pr, release or api line lacks --repo" "$(grep -vc -- '--repo' <<<"$gh_lines")" "0"
+  expect_has "the containment count uses fully qualified refs" "$skill" \
+    "git rev-list --count refs/remotes/origin/develop..refs/remotes/origin/main"
+  expect_not "and never the short names" "$skill" "origin/develop..origin/main"
+  expect_has "the crash query narrows to the RC's new unresolved issues" "$skill" \
+    "--query 'is:unresolved firstRelease:<rc-release>'"
+else
+  bad "SKILL.md could not be read"
+fi
 
 echo
 echo "$pass passed, $fail failed"

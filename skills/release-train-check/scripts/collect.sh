@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
-# Collect the facts for a release-train check from GitHub, read-only.
+# Collect the facts for a release-train check from GitHub, read-only on the remote (see Writes below).
 # Usage: collect.sh [N_RUNS]   (run inside the repo; needs gh, jq, git)
 # Workflow file names are overridable for repos that name them differently:
 #   TRAIN_WF PROMOTE_WF RC_WF RELEASE_WF RAMP_WF  (defaults: release-train.yml ...)
-# A query that fails is printed as UNAVAILABLE with the first line of its stderr.
-# It is never shown as an empty section: "no rows" and "could not look" differ.
+#
+# Invariants (every read below keeps all three; a new read must too):
+#   1. A list read is either read to the end, or its output says INCOMPLETE. A deliberate
+#      "newest K" view says so in its header.
+#   2. A failed, truncated or unparseable read prints UNAVAILABLE (with the first line of its
+#      stderr) or INCOMPLETE, never an empty or clean section: "no rows" and "could not look" differ.
+#   3. Every ref and ref pattern is fully qualified (refs/heads/..., refs/remotes/...), so a local
+#      branch named like a remote-tracking ref, or a branch that merely ends in release/..., never
+#      stands in for the one meant.
+# Writes: none on the remote. The only local change is the fetch into refs/remotes/origin/main and
+# refs/remotes/origin/develop.
 set -uo pipefail
 N="${1:-5}"
 TRAIN_WF="${TRAIN_WF:-release-train.yml}"
@@ -17,6 +26,8 @@ FETCH=200
 # CI runs read per branch, then filtered to the head commit: a cap on the branch's runs as a whole
 # would let the head's own runs fall out of the window when it triggers several workflows.
 CI_FETCH=200
+# Issue and PR lists are read up to this many results (GitHub search returns at most 1000).
+LIST_FETCH=1000
 
 ERR=$(mktemp)
 trap 'rm -f "$ERR"' EXIT
@@ -67,8 +78,44 @@ show() {
   fi
 }
 
-# Live release and hotfix heads, read once: "<sha> refs/heads/<branch>" per line.
-if LIVE=$(git ls-remote --heads origin 'release/*' 'hotfix/*' 2>"$ERR"); then
+# emit LABEL JSON LIMIT WANT SELECT FORMAT [RE]: print the rows of a JSON array read with --limit
+# LIMIT. SELECT filters (jq, $re is RE), WANT caps the matches (0 = no cap) and FORMAT renders one.
+# An answer that is not an array is UNAVAILABLE. A full window (LIMIT results) that yields fewer than
+# WANT matches, or any full window when WANT is 0, says INCOMPLETE: older matches may exist.
+emit() {
+  local label="$1" json="$2" limit="$3" want="$4" sel="$5" fmt="$6" re="${7:-.}" n m rows
+  if ! n=$(jq -e 'if type == "array" then length else error("the answer is not a JSON list") end' \
+      <<<"$json" 2>"$ERR"); then
+    unavailable "$label (unreadable answer)"
+    return
+  fi
+  if ! m=$(jq --arg re "$re" "[.[] | select($sel)] | length" <<<"$json" 2>"$ERR") ||
+     ! rows=$(jq -r --arg re "$re" --argjson w "$want" \
+       "[.[] | select($sel)] | (if \$w > 0 then .[:\$w] else . end)[] | $fmt" <<<"$json" 2>"$ERR"); then
+    unavailable "$label (unreadable answer)"
+    return
+  fi
+  [ -n "$rows" ] && printf '%s\n' "$rows"
+  if [ "$n" -ge "$limit" ] && { [ "$want" = 0 ] || [ "$m" -lt "$want" ]; }; then
+    echo "(INCOMPLETE: $label read only the newest $limit results; older matches may exist)"
+  fi
+}
+
+# list LABEL LIMIT WANT SELECT FORMAT -- GH-ARGS...: run gh GH-ARGS --limit LIMIT, then emit
+list() {
+  local label="$1" limit="$2" want="$3" sel="$4" fmt="$5" out
+  shift 6
+  if out=$(gh "$@" --limit "$limit" 2>"$ERR"); then
+    emit "$label" "$out" "$limit" "$want" "$sel" "$fmt"
+  else
+    unavailable "$label"
+  fi
+}
+
+# Live release and hotfix heads, read once: "<sha> refs/heads/<branch>" per line. The patterns are
+# fully qualified: ls-remote matches a pattern against the tail of a ref, so 'release/*' alone would
+# also list refs/heads/feat/release/x as a live release branch.
+if LIVE=$(git ls-remote --heads origin 'refs/heads/release/*' 'refs/heads/hotfix/*' 2>"$ERR"); then
   LIVE_OK=1
 else
   LIVE_OK=0
@@ -87,10 +134,11 @@ runs() { # workflow, branch-filter (jq regex, optional)
     fi
     return
   fi
-  # the branch filter runs first, and the N cap applies to its matches only
-  printf '%s\n' "$out" | jq -r --arg re "${2:-.}" --argjson n "$N" \
-    '[.[] | select(.headBranch|test($re))] | .[:$n][]
-      | "\(.databaseId) \(.createdAt) \(.event) \(.headBranch) \(.status)/\(.conclusion) \(.displayTitle)"'
+  # the branch filter runs first, and the N cap applies to its matches only ($re is jq's, not bash's)
+  # shellcheck disable=SC2016
+  emit "run query for $1" "$out" "$FETCH" "$N" '.headBranch | test($re)' \
+    '"\(.databaseId) \(.createdAt) \(.event) \(.headBranch) \(.status)/\(.conclusion) \(.displayTitle)"' \
+    "${2:-.}"
 }
 
 runs "$TRAIN_WF"
@@ -101,14 +149,15 @@ runs "$RELEASE_WF"
 runs "$RAMP_WF"
 
 echo "## release issues (state = in flight if open)"
-show "release issue query" gh issue list --state all --search 'Release in:title' --limit 100 \
-  --json number,title,state --jq '[.[]|select(.title|test("^Release [0-9]"))][:6][]|"#\(.number) \(.state) \(.title)"'
+# the title filter runs on everything read, and the cap of six applies to its matches only
+list "release issue query" "$LIST_FETCH" 6 '.title | test("^Release [0-9]")' '"#\(.number) \(.state) \(.title)"' -- \
+  issue list --state all --search 'Release in:title sort:created-desc' --json number,title,state
 
 echo "## open release-blocker issues/PRs"
-show "release-blocker issue query" gh issue list --label release-blocker --json number,title \
-  --jq '.[]|"issue #\(.number) \(.title)"'
-show "release-blocker PR query" gh pr list --label release-blocker --json number,title \
-  --jq '.[]|"pr #\(.number) \(.title)"'
+list "release-blocker issue query" "$LIST_FETCH" 0 true '"issue #\(.number) \(.title)"' -- \
+  issue list --label release-blocker --json number,title
+list "release-blocker PR query" "$LIST_FETCH" 0 true '"pr #\(.number) \(.title)"' -- \
+  pr list --label release-blocker --json number,title
 
 echo "## open PRs into release/* or hotfix/*"
 if [ "$LIVE_OK" != 1 ]; then
@@ -119,13 +168,13 @@ else
   # one query per live base: a single list capped at N would miss an older PR into a release branch
   while read -r _ ref; do
     b=${ref#refs/heads/}
-    show "PRs into $b" gh pr list --base "$b" --state open --limit 1000 \
-      --json number,title,baseRefName --jq '.[]|"#\(.number) \(.baseRefName) \(.title)"'
+    list "PRs into $b" "$LIST_FETCH" 0 true '"#\(.number) \(.baseRefName) \(.title)"' -- \
+      pr list --base "$b" --state open --json number,title,baseRefName
   done < <(printf '%s\n' "$LIVE")
 fi
 
-echo "## back-merge PRs"
-show "back-merge PR query" gh pr list --state all --search 'back-merge in:title' --limit 3 \
+echo "## back-merge PRs (newest 3)"
+show "back-merge PR query" gh pr list --state all --search 'back-merge in:title sort:created-desc' --limit 3 \
   --json number,state,headRefName,mergedAt --jq '.[]|"#\(.number) \(.state) \(.headRefName) \(.mergedAt)"'
 
 echo "## main commits not in develop (want 0)"
@@ -136,15 +185,19 @@ echo "## main commits not in develop (want 0)"
 if ! git fetch -q origin "+refs/heads/main:refs/remotes/origin/main" \
     "+refs/heads/develop:refs/remotes/origin/develop" 2>"$ERR"; then
   unavailable "fetch of main and develop, containment not checked"
-elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
+elif ! shallow=$(git rev-parse --is-shallow-repository 2>"$ERR") ||
+     { [ "$shallow" != true ] && [ "$shallow" != false ]; }; then
+  # a failed check is not "not shallow"
+  unavailable "shallow-clone check, containment not checked"
+elif [ "$shallow" = true ]; then
   echo "(UNAVAILABLE: shallow clone, containment not checked: the history is incomplete)"
-elif ! count=$(git rev-list --count origin/develop..origin/main 2>"$ERR"); then
+elif ! count=$(git rev-list --count refs/remotes/origin/develop..refs/remotes/origin/main 2>"$ERR"); then
   unavailable "containment count (main/develop refs missing)"
 else
   echo "$count"
 fi
 
-echo "## GitHub releases"
+echo "## GitHub releases (newest 5)"
 show "release list" gh release list --limit 5
 echo
 echo "## live release branches: head vs CI"
@@ -159,16 +212,19 @@ else
     if ! out=$(gh run list --branch "$b" --limit "$CI_FETCH" \
         --json databaseId,headSha,status,conclusion,workflowName 2>"$ERR"); then
       echo "  $(unavailable "CI query for $b")"
+    elif ! total=$(jq -e 'if type == "array" then length else error("the answer is not a JSON list") end' \
+        <<<"$out" 2>"$ERR") ||
+        ! mine=$(jq -c --arg sha "$sha" '[.[] | select(.headSha == $sha)]' <<<"$out" 2>"$ERR"); then
+      echo "  $(unavailable "CI query for $b (unreadable answer)")"
     else
       # every run of the head commit, whatever the workflow and however many there are: no row cap
-      mine=$(printf '%s' "$out" | jq -c --arg sha "$sha" '[.[] | select(.headSha == $sha)]')
       if [ "$(jq 'length' <<<"$mine")" = 0 ]; then
         echo "  no CI runs for commit ${sha:0:8} on this branch (investigate)"
       else
         jq -r '.[]|"  run@\(.headSha[0:8]) \(.workflowName) \(.status)/\(.conclusion // "-") (id \(.databaseId))"' <<<"$mine"
       fi
       # the branch's runs were read up to the limit: say so, rather than imply nothing older exists
-      if [ "$(printf '%s' "$out" | jq 'length')" -ge "$CI_FETCH" ]; then
+      if [ "$total" -ge "$CI_FETCH" ]; then
         echo "  (only the newest $CI_FETCH runs of this branch were read)"
       fi
     fi

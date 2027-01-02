@@ -1,14 +1,21 @@
 ---
 name: release-train-check
-description: Audit the last run of a staged GitHub Actions release train (cut, release candidate, Sunday promote, tag, back-merge, rollout ramp) read-only and report what worked, what was held and what is only noise. Use when the user says "check the release train", "did the last release work", "verify the release", or asks whether the weekly cut/promote/ramp ran as expected.
+description: Audit the last run of a staged GitHub Actions release train (cut, release candidate, Sunday promote, tag, back-merge, rollout ramp) read-only on the remote and report what worked, what was held and what is only noise. Use when the user says "check the release train", "did the last release work", "verify the release", or asks whether the weekly cut/promote/ramp ran as expected.
 ---
 
 # Release train check
 
 Read-only audit of a train that cuts a `release/X.Y.Z` branch, builds an RC,
 promotes it internal → beta → production on a schedule, tags, back-merges and
-ramps. It changes nothing. It answers one question: *did every step of the last
-cycle do what the docs say, and is anything silently stuck?*
+ramps. It changes nothing on the remote; the only local change is the
+collector's fetch into the tracking refs `refs/remotes/origin/main` and
+`refs/remotes/origin/develop`. It answers one question: *did every step of the
+last cycle do what the docs say, and is anything silently stuck?*
+
+**Invariants** (the collector keeps them, and so do the manual reads below):
+every list read is either read to the end or says it is incomplete; a failed,
+truncated or unparseable read is `?`, never empty and never clean; every ref is
+fully qualified (`refs/remotes/origin/main`, not `origin/main`).
 
 ## Steps
 
@@ -25,11 +32,19 @@ cycle do what the docs say, and is anything silently stuck?*
    `TRAIN_WF PROMOTE_WF RC_WF RELEASE_WF RAMP_WF` if the repo differs. The first
    line names the repository (from `origin`), and every `gh` query and the fetch
    go to that same repository. The manual `gh` commands below take
-   `--repo <owner/name>` with that same name, so they read the same repository. A `(UNAVAILABLE: …)` line means that query failed;
-   it does not mean the query returned nothing.
+   `--repo <owner/name>` with that same name, so they read the same repository.
+   A `(UNAVAILABLE: …)` line means that query failed; it does not mean the query
+   returned nothing. An `(INCOMPLETE: …)` line means the query filled its window
+   (older matches may exist), so "none found" in that section is not proven.
+   The back-merge and GitHub release sections are the newest 3 and 5 by design,
+   and say so in their headers.
 3. **Read the decisions, not just the colours.** A green run can still have held
-   everything. Save logs to a scratchpad (`gh run view <id> --repo <owner/name> --log > file`) and
-   grep them; do not paste raw logs, they are huge and noisy. Look for:
+   everything. Save logs to a scratchpad
+   (`gh run view <id> --repo <owner/name> --log > file 2> file.err`) and grep
+   them; do not paste raw logs, they are huge and noisy. Check the command's exit
+   status before grepping: a failed read leaves the file empty or partial, and a
+   grep that finds nothing in it proves nothing. On a failure the row is `?`
+   with the first line of `file.err`. Look for:
    - promote: the per-version line (`1.7.0: done (production)`), `held`, the
      reason posted on the release issue;
    - release/tag job: tag pushed, `##[warning]`/`##[error]`, a branch "already
@@ -37,27 +52,39 @@ cycle do what the docs say, and is anything silently stuck?*
    - ramp: `Production <code> is now inProgress at <fraction>`;
    - RC: which store steps ran and which printed `skipped` / `not set`.
 4. **Cross-check the release issue markers** (`gh issue view N --repo <owner/name> --json body,comments`,
-   so the comment bodies are in the output): each stage should read
+   so the comment bodies are in the output; gh pages through every comment for
+   `--json comments`, and a failed call is `?`): each stage should read
    done/current/pending consistent with the dates, with a comment from the
    release bot for every promotion. A marker that says "current" for a
    step that logged "skipped" is stale, say so.
 5. **Check outcomes, not only runs**: GitHub Release exists with the expected
-   assets, back-merge PR merged, `git rev-list --count origin/develop..origin/main`
-   is 0, no open `release-blocker`, no PR still open into a live release branch,
+   assets, back-merge PR merged,
+   `git rev-list --count refs/remotes/origin/develop..refs/remotes/origin/main`
+   is 0 (fully qualified: a local branch named `origin/main` would otherwise
+   stand in for the tracking ref), no open `release-blocker`, no PR still open into a live release branch,
    release branch head equals the RC's commit and its CI is green.
 6. **Check what shipped for config the build depends on**: for secrets or flags
    the build bakes in, read the RC's build env in the log (empty value = not
    configured). A feature merged "dark behind a flag" that is also unconfigured
    cannot be switched on remotely.
-7. **Crash gate**: list unresolved crash-tracker issues first seen on the new RC
-   (Sentry: `sentry-cli issues list`, then the events API for the `release` tag).
-   Distinguish a new crash from an old issue recurring.
+7. **Crash gate**: list unresolved crash-tracker issues first seen on the new RC.
+   Sentry:
+   `sentry-cli issues list --project <project> --query 'is:unresolved firstRelease:<rc-release>'`,
+   with `<rc-release>` the release name the RC build reports. It reads at most
+   `--pages` pages of 100 (default 5): a result that fills them (500 rows by
+   default) is truncated, so the gate is `?`, not clean; narrow the query or
+   raise `--pages`. Then the events API for the `release` tag, followed through
+   every `cursor` page until `results="false"`; a read that stops early, or any
+   failed `sentry-cli` or API call, is `?` with its error. Distinguish a new
+   crash from an old issue recurring.
 
 ## Report
 
 Terse table, one row per step with ✓/✗/`?` and a number or run id. `?` means
-unknown: the collector printed `(UNAVAILABLE: …)` for that step, so the row
-carries that failure text. An unavailable query is never ✓ or ✗. Then a short
+unknown: the collector printed `(UNAVAILABLE: …)` or `(INCOMPLETE: …)` for that
+step, or a manual read (a log, a release issue, the crash tracker) failed or was
+truncated. The row carries that failure text, the command's error included. An
+unavailable or incomplete read is never ✓ or ✗. Then a short
 "not failures" list (noise that looks like failure) and a "to decide" list.
 Separate the three clearly:
 
@@ -80,7 +107,7 @@ Separate the three clearly:
 
 ## Proposed follow-ups
 
-The audit changes nothing, so it does not file issues. List each unresolved
+The audit changes nothing on the remote, so it does not file issues. List each unresolved
 problem in the report as a proposed follow-up (a title and a one-line reason).
 Create an issue only after the user approves that specific one. If the repo is
 public, describe the engineering gap only: no project refs, no key names beyond
